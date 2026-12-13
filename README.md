@@ -2,9 +2,11 @@
 
 # Introduction
 
-Research systems programming language focused on concurrency and memory safety.
+A strictly low-level systems programming language focused on concurrency and memory safety.
 
 **Linux x86_64 only for now.**
+
+<details> <summary>Dedicated example of zeta's syntax</summary>
 
 ```rs
 package input;
@@ -16,17 +18,17 @@ import zeta::file.FileReader;
 import zeta::result.Result;
 import zeta::io_error.IOError;
 
-struct Point {
+Point :: struct {
     x: i64,
     y: i64,
-}
+};
 
-struct Line {
+Line :: struct {
     start: Point,
     end: Point,
-}
+};
 
-func main(): i64 {
+main :: func(): i64 {
     io.stdout().writeln("=== uninit Success Suite ===");
 
     let mut scalar: i64 = uninit;
@@ -165,70 +167,81 @@ func fill(x: &mut i64) {
 func consume_pair(a: &mut i64, b: &mut i64) {
 }
 ```
+</details>
 
 ### Why Zeta?
-- Reliability: Ergonomic memory safety without a garbage collector like you have never seen
-- Performance: Build high performance no-gc applications that compile to machine code and utilize zero cost abstractions
+- Reliability: Robust applications that adhere to memory safe patterns by default.
+- Performance: Build high performance applications with no garbage collector, whether it's a low-level operating system, a kernel-level AC, a code editor or a backend for your website!
+- Ease of use: Thanks to Zeta's [state-of-the-art borrow checker](https://gist.github.com/FlameyosSnowy/a49a35ba006238be55d8c3e410c31061), you can write borrow-checked applications easily!
 
 # Install Zeta (Linux)
+#### Currently supported platform: Linux x86_64.
 
 The recommended way to install Zeta is through the official release archive.
 
-The archive contains the complete Zeta toolchain:
+The archive contains the complete Zeta toolchain, which is zeta-lang (the compiler), zeta-lsp, zetaup (toolchain updater) and the standard library.
 
-* `zeta-lang` -- Zeta compiler
-* `zeta-lsp` -- Language server for editor integrations
-* `zetaup` -- Zeta toolchain updater
-* `lib/` -- Zeta standard library
+(Build system coming in 0.4.0-alpha!)
 
 ## Quick Install
 
+<details> <summary>Install from release archive</summary>
+
 Download the latest release:
 
-```bash
+```
 curl -LO https://github.com/Voxon-Development/zeta-lang/releases/latest/download/zeta-linux-x86_64.tar.gz
 ```
 
 Extract it:
 
-```bash
+```
 tar -xzf zeta-linux-x86_64.tar.gz
 cd zeta-linux-x86_64
 ```
 
-Install Zeta:
 
-```bash
+```
 mkdir -p ~/.local/bin
 mkdir -p ~/.local/share/zeta
 
 cp zeta-lang zeta-lsp zetaup ~/.local/bin/
 cp -r ./lib ~/.local/share/zeta/
-cp -r ./zeta_rt.c ~/.local/share/zeta/
+cp ./zeta_rt.c ~/.local/share/zeta/
 ```
 
-Add `~/.local/bin` to your `PATH` if needed:
+## Configure PATH
 
-```bash
+If `~/.local/bin` is not already in your PATH, configure it using your shell:
+
+<details> <summary>Bash</summary>
+
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
+
+</details>
+
+<details>
+<summary>Fish</summary>
+
+fish_add_path $HOME/.local/bin
+
+</details>
+
+## Verify Installation
 ```
-
-Verify your installation:
-
-```bash
 zeta-lang --version
 zeta-lsp --version
 zetaup --version
 ```
 
-You are now ready to use Zeta.
+You are now ready to use Zeta!
 
----
+</details>
 
-## Updating Zeta
+# Updating Zeta
 
-Zeta includes a toolchain updater that keeps the compiler, language server, and standard library synchronized.
+Zeta includes a toolchain updater¹ that keeps the compiler, language server, and standard library synchronized.
 
 Run:
 
@@ -236,21 +249,13 @@ Run:
 zetaup upgrade
 ```
 
-The updater will:
-
-* Check for the latest Zeta release
-* Download updated binaries
-* Update `zeta-lang`
-* Update `zeta-lsp`
-* Update the standard library
-
 To see more details:
 
 ```bash
 zetaup --verbose upgrade
 ```
 
-**zetaup must be updated manually using the steps above, zetaup cannot update itself.
+¹ the toolchain updater (zetaup) must be updated manually using the steps above, zetaup cannot update itself.
 
 ---
 
@@ -260,13 +265,11 @@ Building from source is intended for contributors and compiler developers.
 
 ## Prerequisites
 
-* A recent nightly Rust toolchain: (Zeta depends on stuff such as allocator_api)
+This project requires a minimum of rustc 1.102.0-nightly.
 
 ```bash
 rustup install nightly
 ```
-
-* `git`
 
 ## Clone and Build
 
@@ -304,53 +307,5 @@ The standard library is available in the repository under:
 lib/
 ```
 
----
-
-# Contributing
-
-We’re excited you want to contribute to Zeta-Lang!
-
-## How to Contribute
-
-### Report Bugs
-
-Open an issue on GitHub if you encounter a bug or unexpected behavior.
-
-Please include:
-
-* A minimal reproducible example
-* Expected behavior
-* Actual behavior
-* Zeta version
-
-### Submit Pull Requests
-
-1. Fork the repository and create a feature branch:
-
-```bash
-git checkout -b feature/YourFeature
-```
-
-2. Write clear and documented code.
-
-3. Include tests for new features or bug fixes.
-
-4. Ensure existing tests pass before submitting.
-
-### Code Style
-
-Follow consistent formatting and naming conventions:
-
-* Use `snake_case` for variables and functions.
-* Use `PascalCase` for types.
-* Keep formatting consistent.
-
-### Documentation
-
-Update documentation when adding features or changing behavior.
-
-### Community Etiquette
-
-Be respectful and collaborative.
-
-Contributions of all sizes are welcome, from fixing typos to implementing major compiler features.
+# License
+Apache 2.0
