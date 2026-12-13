@@ -171,7 +171,7 @@ func consume_pair(a: &mut i64, b: &mut i64) {
 
 ### Why Zeta?
 - Reliability: Robust applications that adhere to memory safe patterns by default.
-- Performance: Build high performance applications with no garbage collector, whether it's a low-level operating system, a kernel-level AC, a code editor or a backend for your website!
+- Performance: Build high performance applications with no garbage collector.
 - Ease of use: Thanks to Zeta's [state-of-the-art borrow checker](https://gist.github.com/FlameyosSnowy/a49a35ba006238be55d8c3e410c31061), you can write borrow-checked applications easily!
 
 # Install Zeta (Linux)
