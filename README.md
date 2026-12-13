@@ -190,7 +190,7 @@ The archive contains the complete Zeta toolchain, which is zeta-lang (the compil
 Download the latest release:
 
 ```
-curl -LO https://github.com/Voxon-Development/zeta-lang/releases/latest/download/zeta-linux-x86_64.tar.gz
+curl -LO https://github.com/zeta-lang/zeta/releases/latest/download/zeta-linux-x86_64.tar.gz
 ```
 
 Extract it:
@@ -274,7 +274,7 @@ rustup install nightly
 ## Clone and Build
 
 ```bash
-git clone https://github.com/Voxon-Development/zeta-lang.git
+git clone https://github.com/zeta-lang/zeta.git
 cd zeta-lang
 
 cargo build --release --bin zeta-lang
