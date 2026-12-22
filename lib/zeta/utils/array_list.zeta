@@ -6,62 +6,61 @@ import zeta::io;
 import zeta::alloc::allocator.Allocator;
 import zeta::utils::mallocator.Mallocator;
 
-import zeta::lang::traits.Clone;
-
-public struct ArrayList<T, A: Allocator + Clone = Mallocator> {
+#[known]
+public DynamicArray<T, A: Allocator + Clone = Mallocator> :: struct {
     data: ^this.alloc []T,
     alloc: A,
-}
+};
 
-public struct ArrayListDrain<T, A: Allocator + Clone = Mallocator> {
-    data: ArrayList<T, A>,
+public DynamicArrayDrain<T, A: Allocator + Clone = Mallocator> :: struct {
+    data: DynamicArray<T, A>,
     index: usize,
-}
+};
 
-impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
-    public func new(): ArrayList<T, Mallocator> {
+impl<T, A: Allocator + Clone = Mallocator> DynamicArray<T, A> {
+    public new :: func(): DynamicArray<T, Mallocator> {
         let alloc: Mallocator = Mallocator {};
-        return ArrayList<T, Mallocator> {
+        return DynamicArray<T, Mallocator> {
             data: alloc.calloc<T>(16),
             alloc,
         };
     }
 
-    public func with_capacity(capacity: usize): ArrayList<T, Mallocator> {
+    public with_capacity :: func(capacity: usize): DynamicArray<T, Mallocator> {
         let alloc: Mallocator = Mallocator {};
-        return ArrayList<T, Mallocator> {
+        return DynamicArray<T, Mallocator> {
             data: alloc.calloc<T>(capacity),
             alloc,
         };
     }
 
-    public func new_in(alloc: A): ArrayList<T, A> {
-        return ArrayList<T, A> {
+    public new_in :: func(alloc: A): DynamicArray<T, A> {
+        return DynamicArray<T, A> {
             data: alloc.calloc<T>(16),
             alloc,
         };
     }
 
-    public func with_capacity_in(capacity: usize, alloc: A): ArrayList<T, A> {
-        return ArrayList<T, A> {
+    public with_capacity_in :: func(capacity: usize, alloc: A): DynamicArray<T, A> {
+        return DynamicArray<T, A> {
             data: alloc.calloc<T>(capacity),
             alloc,
         };
     }
 
-    public func len(&this): usize {
+    public len :: func(&this): usize {
         return this.data.len;
     }
 
-    public func cap(&this): usize {
+    public cap :: func(&this): usize {
         return this.data.cap;
     }
 
-    public func is_empty(&this): bool {
+    public is_empty :: func(&this): bool {
         return this.data.len == 0;
     }
 
-    public func push(&mut this, value: T) {
+    public push :: func(&mut this, value: T) {
         this.reserve(1);
 
         unsafe {
@@ -70,7 +69,7 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
         }
     }
 
-    public func pop(&mut this): ?T {
+    public pop :: func(&mut this): ?T {
         if (this.data.len == 0) {
             return null;
         }
@@ -82,15 +81,15 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
         };
     }
 
-    public func get(&this, index: usize): &T {
+    public get :: func(&this, index: usize): &T {
         return unsafe { &this.data[index] };
     }
 
-    public func get_mut(&mut this, index: usize): &mut T {
+    public get_mut :: func(&mut this, index: usize): &mut T {
         return &mut this.data[index];
     }
 
-    public func try_get(&this, index: usize): ?&T {
+    public try_get :: func(&this, index: usize): ?&T {
         return if (index >= this.data.len) {
             null
         } else {
@@ -98,25 +97,25 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
         };
     }
 
-    public func try_get_mut(&mut this, index: usize): ?&mut T {
+    public try_get_mut :: func(&mut this, index: usize): ?&mut T {
         return if (index >= this.data.len) {
             null
         } else {
-            unsafe { &mut this.data[index] }
+            this.get_mut(index) // FIXME: doesn't coerce to a nullable
         };
     }
 
-    public unsafe func get_unchecked(&this, index: usize): &T {
-        let ptr: *const T = this.data as *const T;
+    public get_unchecked :: unsafe func(&this, index: usize): &T {
+        let ptr: [*]const T = this.data as [*]const T;
         unsafe { return &ptr[index] };
     }
 
-    public unsafe func get_unchecked_mut(&mut this, index: usize): &mut T {
-        let ptr: *mut T = this.data as *mut T;
+    public get_unchecked_mut :: unsafe func(&mut this, index: usize): &mut T {
+        let ptr: [*]mut T = this.data as [*]mut T;
         unsafe { return &mut ptr[index] };
     }
 
-    public func reserve(&mut this, additional: usize) {
+    public reserve :: func(&mut this, additional: usize) {
         let required: usize = this.data.len + additional;
 
         if (required <= this.data.cap) {
@@ -141,9 +140,9 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
         }
     }
 
-    public func insert(&mut this, index: usize, value: T) {
+    public insert :: func(&mut this, index: usize, value: T) {
         if (index > this.data.len) {
-            debug.debug_panic("ArrayList::insert index out of bounds");
+            debug.debug_panic("DynamicArray::insert index out of bounds");
         }
 
         this.reserve(1);
@@ -157,7 +156,7 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
         }
     }
 
-    public func contains(&this, value: &T): bool {
+    public contains :: func(&this, value: &T): bool {
         let mut i: usize = 0;
 
         while (i < this.data.len) {
@@ -171,9 +170,9 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
         return false;
     }
 
-    public func remove(&mut this, index: usize): T {
+    public remove :: func(&mut this, index: usize): T {
         if (index >= this.data.len) {
-            debug.debug_panic("ArrayList::remove index out of bounds");
+            debug.debug_panic("DynamicArray::remove index out of bounds");
         }
 
         unsafe {
@@ -191,9 +190,9 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
         }
     }
 
-    public func swap_remove(&mut this, index: usize): T {
+    public swap_remove :: func(&mut this, index: usize): T {
         if (index >= this.data.len) {
-            debug.debug_panic("ArrayList::swap_remove index out of bounds");
+            debug.debug_panic("DynamicArray::swap_remove index out of bounds");
         }
 
         unsafe {
@@ -208,27 +207,28 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
         }
     }
 
-    public func drain(&mut this): ArrayListDrain<T, A> {
-        let mut drained: ArrayList<T, A> =
-            ArrayList.with_capacity_in<T, A>(this.data.len, this.alloc.clone());
+    public drain :: func(&mut this): DynamicArrayDrain<T, A> {
+        let mut drained: DynamicArray<T, A> =
+            DynamicArray.with_capacity_in<T, A>(this.data.len, this.alloc.clone());
 
         let mut i: usize = 0;
         while (i < this.data.len) {
-            drained.push(this.pop());
+            popped := this.pop() else { continue; };
+            drained.push(popped);
             i += 1;
         }
 
-        return ArrayListDrain<T, A> {
+        return DynamicArrayDrain<T, A> {
             data: drained,
             index: 0,
         };
     }
 
-    public func as_slice(&this): &[]T {
+    public as_slice :: func(&this): &[]T {
         return unsafe { this.data[0..<this.data.len] };
     }
 
-    public func clear(&mut this) {
+    public clear :: func(&mut this) {
         let ptr: [*]mut T = this.data as [*]mut T;
 
         while (this.data.len > 0) {
@@ -244,19 +244,19 @@ impl<T, A: Allocator + Clone = Mallocator> ArrayList<T, A> {
     }
 }
 
-impl<T, A: Allocator> ArrayListDrain<T, A> {
-    public func next(&mut this): ?T {
+impl<T, A: Allocator + Clone> DynamicArrayDrain<T, A> {
+    public next :: func(&mut this): ?T {
         if (this.index >= this.data.len()) {
             return null;
         }
 
-        let value: T = this.data.pop();
+        let value: ?T = this.data.pop();
         this.index += 1;
 
         return value;
     }
 
-    public func len(&this): usize {
+    public len :: func(&this): usize {
         if (this.index >= this.data.len()) {
             return 0;
         }

@@ -8,29 +8,6 @@ use ir::{
 use crate::midend::ir::mir_lowering::FunctionLowerer;
 
 impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
-    pub(super) fn coerce_into_tagged_nullable(&mut self, val: Value, expected: &SsaType) -> Value {
-        if !expected.is_tagged_nullable() {
-            return val; // pointer-optimized nullables share bits with the pointer
-        }
-        match self.value_type(val) {
-            Some(SsaType::Null) | Some(SsaType::Nullable(_)) | Some(SsaType::Void) | None => {
-                return val;
-            }
-            _ => {}
-        }
-        let slot = self.new_value();
-        self.emit(Instruction::StackAlloc {
-            dest: slot,
-            ty: expected.clone(),
-            count: 1,
-        });
-        self.current_block_data
-            .value_types
-            .insert(slot, expected.clone());
-        self.store_field_value(slot, 0, expected, val); // writes tag=1, then the payload
-        slot
-    }
-
     pub(super) fn null_compatible_with(ty: &SsaType) -> bool {
         match ty {
             SsaType::Pointer(_, _) => true,
@@ -81,7 +58,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         });
     }
 
-    pub(super) fn retype_nullable_ptr_bits(&mut self, val: Value, field_ty: &SsaType) -> Value {
+    pub(super) fn retype_nullable_ptr_bits(
+        &mut self,
+        val: Value,
+        field_ty: &SsaType,
+        span: ir::span::SourceSpan<'a>,
+    ) -> Value {
         let Some(pointee) = field_ty.nullable_pointer_repr() else {
             return val;
         };
@@ -95,7 +77,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 self.emit(Instruction::Cast {
                     dest,
                     value: Operand::Value(val),
-                    kind: cast_kind(&ptr_ty, &ptr_ty),
+                    kind: cast_kind(&ptr_ty, &ptr_ty, span),
                 });
                 self.current_block_data.value_types.insert(dest, ptr_ty);
                 dest
@@ -164,7 +146,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         v
     }
 
-    pub(super) fn unwrap_known_nonnull(&mut self, val: Value, ty: &SsaType) -> Value {
+    pub(super) fn unwrap_known_nonnull(
+        &mut self,
+        val: Value,
+        ty: &SsaType,
+        span: ir::span::SourceSpan<'a>,
+    ) -> Value {
         if let Some(pointee) = ty.nullable_pointer_repr() {
             // Pointer-optimized nullable: the bits are already exactly the
             // pointer we want, just re-typed without the Nullable wrapper.
@@ -174,7 +161,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             self.emit(Instruction::Cast {
                 dest,
                 value: Operand::Value(val),
-                kind: cast_kind(&ptr_ty, &ptr_ty),
+                kind: cast_kind(&ptr_ty, &ptr_ty, span),
             });
             self.current_block_data.value_types.insert(dest, ptr_ty);
             dest
@@ -205,6 +192,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         cond: &HirExpr<'a, 'bump>,
         branch_is_true: bool,
+        span: ir::span::SourceSpan<'a>,
     ) -> Option<(StrId, Value, Value)> {
         let HirExpr::Comparison {
             left, op, right, ..
@@ -250,7 +238,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         if !matches!(ty, SsaType::Nullable(_)) {
             return None;
         }
-        let unwrapped = self.unwrap_known_nonnull(cur, &ty);
+        let unwrapped = self.unwrap_known_nonnull(cur, &ty, span);
         self.var_map.insert(name, unwrapped);
         Some((name, cur, unwrapped))
     }
@@ -330,7 +318,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             return None;
         }
 
-        let unwrapped = self.unwrap_known_nonnull(val, &ty);
+        let unwrapped = self.unwrap_known_nonnull(val, &ty, *span);
         let (root, mut path) = self.static_field_path_mir(object)?;
         path.push(*field);
         self.narrowed_fields.insert((root, path.clone()), unwrapped);
@@ -364,7 +352,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
     /// `T` -> `T?`. Pointer-optimized: the bits already are the value.
     /// Tagged: fresh slot, tag = some, payload written after the tag.
-    pub(super) fn wrap_into_nullable(&mut self, val: Value, inner: &SsaType) -> Value {
+    pub(super) fn wrap_into_nullable(
+        &mut self,
+        val: Value,
+        inner: &SsaType,
+        span: ir::span::SourceSpan<'a>,
+    ) -> Value {
         let nullable_ty = SsaType::Nullable(Box::new(inner.clone()));
 
         if nullable_ty.nullable_pointer_repr().is_some() {
@@ -383,11 +376,15 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             .value_types
             .insert(slot, nullable_ty.clone());
 
-        self.store_field_value(slot, 0, &nullable_ty, val);
+        self.store_field_value(slot, 0, &nullable_ty, val, span);
         slot
     }
 
-    pub(super) fn auto_unwrap_receiver(&mut self, val: Value) -> Value {
+    pub(super) fn auto_unwrap_receiver(
+        &mut self,
+        val: Value,
+        span: ir::span::SourceSpan<'a>,
+    ) -> Value {
         let Some(ty) = self.current_block_data.value_types.get(&val).cloned() else {
             return val;
         };
@@ -398,7 +395,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     SsaType::Pointer(_, _) | SsaType::Owned(_) | SsaType::User(_, _, _)
                 ) =>
             {
-                self.unwrap_known_nonnull(val, &ty)
+                self.unwrap_known_nonnull(val, &ty, span)
             }
             _ => val,
         }

@@ -10,7 +10,7 @@ import zeta::strings;
 import zeta::libc;
 
 /// Debug panics
-public func debug_panic(msg: str): never {
+public debug_panic :: func(msg: str): never {
     let fd: i32 = 2;
     let prefix: &[]u8 = "panic: ".as_bytes();
     let body: &[]u8 = msg.as_bytes();
@@ -22,10 +22,10 @@ public func debug_panic(msg: str): never {
         libc.abort();
     }
     $unreachable();
-}
+};
 
-public func assert(cond: bool, msg: str) {
+public assert :: func(cond: bool, msg: str) {
     if (!cond) {
         debug_panic(msg);
     }
-}
+};

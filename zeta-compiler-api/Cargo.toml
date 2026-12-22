@@ -5,13 +5,16 @@ edition = "2024"
 
 [dependencies]
 scribe-parser = { path = "../scribe-parser" }
+scribe-hir-lowerer = { path = "../scribe-hir-lowerer" }
 emberforge-compiler = { path = "../emberforge-compiler" }
 codex-dependency-graph = { path = "../codex-dependency-graph" }
 zetaruntime = { path = "../zeta_utilities" }
 engraver-assembly-emit = { path = "../engraver-assembly-emit" }
 ir = { path = "../ir" }
 sentinel-typechecker = { path = "../sentinel-typechecker" }
+rayon = "1.12.0"
 walkdir = "2.5.0"
+target-lexicon = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"

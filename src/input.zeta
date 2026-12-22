@@ -6,6 +6,7 @@ import zeta::sys::args;
 import zeta::libc;
 import zeta::env.arg_string;
 import zeta::env.Args;
+import zeta::parse.ParseError;
 import zeta::thread::threads;
 import zeta::thread::scope.scope;
 import zeta::thread::scope.Scope;
@@ -13,7 +14,7 @@ import zeta::thread::scope.ScopedJoinHandle;
 import zeta::thread::threads.Thread;
 import zeta::thread::threads.JoinHandle;
 import zeta::file.FileWriter;
-import zeta::utils.ArrayList;
+import zeta::utils::array_list.DynamicArray;
 import zeta::utils::linked_list.LinkedList;
 import zeta::utils::mallocator.Mallocator;
 import zeta::file.File;
@@ -32,25 +33,35 @@ import zeta::sync::mutex.Mutex;
 import zeta::sync::mutex.MutexGuard;
 
 
-struct DroppableItem {
+DroppableItem :: struct {
     tag: str,
+};
+
+Printable :: interface {
+    print :: func(&this);
+};
+
+impl DroppableItem by Printable {
+    print :: func(&this) {
+        io.stdout().writeln(this.tag);
+    }
 }
 
 impl DroppableItem by Drop {
-    func drop(mut this): void {
+    drop :: func(mut this): void {
         let mut out: FileWriter = io.stdout();
-        out.writeln("  -> [DROP] ArrayList DroppableItem");
+        out.writeln("  -> [DROP] DynamicArray DroppableItem");
         out.writeln("  tag:");
         out.writeln(this.tag);
     }
 }
 
 
-func test_array_list_default_generic(): i64 {
+test_array_list_default_generic :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_default_generic ===");
 
     // The allocator should default to Mallocator.
-    let mut list: ArrayList<i64> = ArrayList.new();
+    let mut list: DynamicArray<i64> = DynamicArray.new();
 
     if (list.len() != 0) {
         io.stdout().writeln("[FAIL] new() should create empty list");
@@ -62,7 +73,7 @@ func test_array_list_default_generic(): i64 {
         return 2;
     }
 
-    io.stdout().writeln("[PASS] ArrayList<i64> uses default Mallocator");
+    io.stdout().writeln("[PASS] DynamicArray<i64> uses default Mallocator");
 
     list.push(10);
     io.stdout().writeln("[PASS] Pushed 10");
@@ -135,12 +146,12 @@ func test_array_list_default_generic(): i64 {
 }
 
 
-func test_array_list_explicit_allocator(): i64 {
+test_array_list_explicit_allocator :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_explicit_allocator ===");
 
     let alloc: Mallocator = Mallocator {};
-    let mut list: ArrayList<i64, Mallocator> =
-        ArrayList.new_in(alloc);
+    let mut list: DynamicArray<i64, Mallocator> =
+        DynamicArray.new_in(alloc);
 
     list.push(111);
     list.push(222);
@@ -158,17 +169,17 @@ func test_array_list_explicit_allocator(): i64 {
         return 2;
     }
 
-    io.stdout().writeln("[PASS] explicit ArrayList<i64, Mallocator>");
+    io.stdout().writeln("[PASS] explicit DynamicArray<i64, Mallocator>");
 
     return 0;
 }
 
 
-func test_array_list_with_capacity(): i64 {
+test_array_list_with_capacity :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_with_capacity ===");
 
-    let mut list: ArrayList<i64> =
-        ArrayList.with_capacity(4);
+    let mut list: DynamicArray<i64> =
+        DynamicArray.with_capacity(4);
 
     if (list.len() != 0) {
         io.stdout().writeln("[FAIL] with_capacity() should start empty");
@@ -226,11 +237,11 @@ func test_array_list_with_capacity(): i64 {
 }
 
 
-func test_array_list_growth(): i64 {
+test_array_list_growth :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_growth ===");
 
-    let mut list: ArrayList<i64> =
-        ArrayList.with_capacity(1);
+    let mut list: DynamicArray<i64> =
+        DynamicArray.with_capacity(1);
 
     let mut i: usize = 0;
 
@@ -261,11 +272,11 @@ func test_array_list_growth(): i64 {
 }
 
 
-func test_array_list_slice(): i64 {
+test_array_list_slice :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_slice ===");
 
-    let mut list: ArrayList<i64> =
-        ArrayList.with_capacity(8);
+    let mut list: DynamicArray<i64> =
+        DynamicArray.with_capacity(8);
 
     list.push(10);
     list.push(20);
@@ -294,11 +305,11 @@ func test_array_list_slice(): i64 {
 }
 
 
-func test_array_list_try_get_mut(): i64 {
+test_array_list_try_get_mut :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_try_get_mut ===");
 
-    let mut list: ArrayList<i64> =
-        ArrayList.with_capacity(4);
+    let mut list: DynamicArray<i64> =
+        DynamicArray.with_capacity(4);
 
     list.push(1);
     list.push(2);
@@ -342,15 +353,15 @@ func test_array_list_try_get_mut(): i64 {
 }
 
 
-func test_array_list_drop_elements(): i64 {
+test_array_list_drop_elements :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_drop_elements ===");
 
     io.stdout().writeln(
-        "Creating ArrayList<DroppableItem> with capacity 2..."
+        "Creating DynamicArray<DroppableItem> with capacity 2..."
     );
 
-    let mut list: ArrayList<DroppableItem> =
-        ArrayList.with_capacity(2);
+    let mut list: DynamicArray<DroppableItem> =
+        DynamicArray.with_capacity(2);
 
     list.push(DroppableItem { tag: "one" });
     list.push(DroppableItem { tag: "two" });
@@ -369,12 +380,12 @@ func test_array_list_drop_elements(): i64 {
         DroppableItem { tag: "replacement" };
 
     io.stdout().writeln(
-        "Leaving ArrayList<DroppableItem> scope..."
+        "Leaving DynamicArray<DroppableItem> scope..."
     );
 
     // IMPORTANT:
-    // This test is specifically intended to expose whether ArrayList
-    // correctly drops initialized elements when the ArrayList itself dies.
+    // This test is specifically intended to expose whether DynamicArray
+    // correctly drops initialized elements when the DynamicArray itself dies.
 
     // Expected:
     //   one/replacement, two, three
@@ -387,11 +398,11 @@ func test_array_list_drop_elements(): i64 {
 }
 
 
-func test_array_list_clear(): i64 {
+test_array_list_clear :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_clear ===");
 
-    let mut list: ArrayList<DroppableItem> =
-        ArrayList.with_capacity(4);
+    let mut list: DynamicArray<DroppableItem> =
+        DynamicArray.with_capacity(4);
 
     list.push(DroppableItem { tag: "clear_one" });
     list.push(DroppableItem { tag: "clear_two" });
@@ -422,11 +433,11 @@ func test_array_list_clear(): i64 {
 }
 
 
-func test_array_list_reuse_after_clear(): i64 {
+test_array_list_reuse_after_clear :: func(): i64 {
     io.stdout().writeln("=== Running: test_array_list_reuse_after_clear ===");
 
-    let mut list: ArrayList<i64> =
-        ArrayList.with_capacity(4);
+    let mut list: DynamicArray<i64> =
+        DynamicArray.with_capacity(4);
 
     list.push(10);
     list.push(20);
@@ -459,80 +470,80 @@ func test_array_list_reuse_after_clear(): i64 {
 }
 
 // TODO: this should be replaced with a testing framework.. as Node should preferrably stay private data
-// func test_linked_list_new(): i64 {
+// test_linked_list_new :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_linked_list_new ===");
-// 
+//
 //     let mut list: LinkedList<i64> = LinkedList.new();
-// 
+//
 //     if (list.len != 0) {
 //         io.stdout().writeln("[FAIL] new list was not empty");
 //         return 1;
 //     } else {
 //         io.stdout().writeln("[PASS] new list was empty");
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {
 //             io.stdout().writeln("[PASS] new list head was empty");
 //         },
-// 
+//
 //         case head_value -> {
 //             io.stdout().writeln("[FAIL] new list head was not null");
 //             return 2;
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[PASS] new list taill was empty");
 //         },
-// 
+//
 //         case tail_value -> {
 //             io.stdout().writeln("[FAIL] new list tail was not null");
 //             return 3;
 //         },
 //     }
-// 
+//
 //     io.stdout().writeln("[PASS] new list");
-// 
+//
 //     return 0;
 // }
-// 
-// func test_linked_list_dropping_test(): i64 {
+//
+// test_linked_list_dropping_test :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_linked_list_dropping_test ===");
-// 
+//
 //     let mut list: LinkedList<DroppableItem> = LinkedList.new();
-// 
+//
 //     list.push_back(DroppableItem { tag: "clear_one" });
 //     list.push_back(DroppableItem { tag: "clear_two" });
 //     list.push_back(DroppableItem { tag: "clear_three" });
-// 
+//
 //     io.stdout().writeln("Should see 3 drops after this println");
-// 
+//
 //     return 0;
 // }
-// 
-// 
-// func test_linked_list_push_back(): i64 {
+//
+//
+// test_linked_list_push_back :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_linked_list_push_back ===");
-// 
+//
 //     let mut list: LinkedList<i64> = LinkedList.new();
-// 
+//
 //     list.push_back(10);
 //     list.push_back(20);
 //     list.push_back(30);
-// 
+//
 //     if (list.len != 3) {
 //         io.stdout().writeln("[FAIL] push_back produced wrong len");
 //         return 1;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] head was null after push_back");
 //             return 2;
 //         },
-// 
+//
 //         case head_node -> {
 //             if (head_node.value != 10) {
 //                 io.stdout().writeln("[FAIL] head has wrong value");
@@ -540,40 +551,40 @@ func test_array_list_reuse_after_clear(): i64 {
 //             } else {
 //                 io.stdout().writeln("[PASS] head is 10");
 //             }
-// 
+//
 //             match (head_node.prev) {
 //                 case null -> {
 //                     io.stdout().writeln("[PASS] head.prev was null");
 //                 },
-// 
+//
 //                 case head_prev -> {
 //                     io.stdout().writeln("[FAIL] head.prev was not null");
 //                     return 4;
 //                 },
 //             }
-// 
+//
 //             match (head_node.next) {
 //                 case null -> {
 //                     io.stdout().writeln("[FAIL] head.next was null");
 //                     return 5;
 //                 },
-// 
+//
 //                 case second_node -> {
 //                     io.stdout().writeln("[PASS] head.next was not null");
-// 
+//
 //                     if (second_node.value != 20) {
 //                         io.stdout().writeln("[FAIL] head.next has wrong value");
 //                         return 6;
 //                     } else {
 //                         io.stdout().writeln("[PASS] head.next is 20");
 //                     }
-// 
+//
 //                     match (second_node.prev) {
 //                         case null -> {
 //                             io.stdout().writeln("[FAIL] second node.prev was null");
 //                             return 7;
 //                         },
-// 
+//
 //                         case second_prev -> {
 //                             io.stdout().writeln("[PASS] second node.prev not was null");
 //                             if (second_prev.value != 10) {
@@ -584,13 +595,13 @@ func test_array_list_reuse_after_clear(): i64 {
 //                             }
 //                         },
 //                     }
-// 
+//
 //                     match (second_node.next) {
 //                         case null -> {
 //                             io.stdout().writeln("[FAIL] second node.next was null");
 //                             return 9;
 //                         },
-// 
+//
 //                         case third_node -> {
 //                             if (third_node.value != 30) {
 //                                 io.stdout().writeln("[FAIL] third node has wrong value");
@@ -598,13 +609,13 @@ func test_array_list_reuse_after_clear(): i64 {
 //                             } else {
 //                                 io.stdout().writeln("[PASS] third node is 30");
 //                             }
-// 
+//
 //                             match (third_node.prev) {
 //                                 case null -> {
 //                                     io.stdout().writeln("[FAIL] third node.prev was null");
 //                                     return 11;
 //                                 },
-// 
+//
 //                                 case third_prev -> {
 //                                     io.stdout().writeln("[PASS] third node was not null");
 //                                     if (third_prev.value != 20) {
@@ -615,12 +626,12 @@ func test_array_list_reuse_after_clear(): i64 {
 //                                     }
 //                                 },
 //                             }
-// 
+//
 //                             match (third_node.next) {
 //                                 case null -> {
 //                                     io.stdout().writeln("[PASS] third node tail.next was null");
 //                                 },
-// 
+//
 //                                 case third_next -> {
 //                                     io.stdout().writeln("[FAIL] third node tail.next was not null");
 //                                     return 13;
@@ -632,13 +643,13 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] tail was null after push_back");
 //             return 14;
 //         },
-// 
+//
 //         case tail_node -> {
 //             if (tail_node.value != 30) {
 //                 io.stdout().writeln("[FAIL] tail has wrong value");
@@ -646,49 +657,49 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     io.stdout().writeln("[PASS] push_back");
-// 
+//
 //     return 0;
 // }
-// 
-// 
-// func test_linked_list_single_element(): i64 {
+//
+//
+// test_linked_list_single_element :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_linked_list_single_element ===");
-// 
+//
 //     let mut list: LinkedList<i64> = LinkedList.new();
-// 
+//
 //     list.push_back(42);
-// 
+//
 //     if (list.len != 1) {
 //         io.stdout().writeln("[FAIL] single-element list has wrong len");
 //         return 1;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] single-element list head was null");
 //             return 2;
 //         },
-// 
+//
 //         case head_node -> {
 //             if (head_node.value != 42) {
 //                 io.stdout().writeln("[FAIL] single-element head has wrong value");
 //                 return 3;
 //             }
-// 
+//
 //             match (head_node.prev) {
 //                 case null -> {},
-// 
+//
 //                 case head_prev -> {
 //                     io.stdout().writeln("[FAIL] single-element head.prev was not null");
 //                     return 4;
 //                 },
 //             }
-// 
+//
 //             match (head_node.next) {
 //                 case null -> {},
-// 
+//
 //                 case head_next -> {
 //                     io.stdout().writeln("[FAIL] single-element head.next was not null");
 //                     return 5;
@@ -696,13 +707,13 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] single-element list tail was null");
 //             return 6;
 //         },
-// 
+//
 //         case tail_node -> {
 //             if (tail_node.value != 42) {
 //                 io.stdout().writeln("[FAIL] single-element tail has wrong value");
@@ -710,91 +721,91 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     let removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (removed_value != 42) {
 //         io.stdout().writeln("[FAIL] remove_back returned wrong value");
 //         return 8;
 //     }
-// 
+//
 //     if (list.len != 0) {
 //         io.stdout().writeln("[FAIL] list len was not zero after removal");
 //         return 9;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {},
-// 
+//
 //         case remaining_head -> {
 //             io.stdout().writeln("[FAIL] head was not null after removing only element");
 //             return 10;
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {},
-// 
+//
 //         case remaining_tail -> {
 //             io.stdout().writeln("[FAIL] tail was not null after removing only element");
 //             return 11;
 //         },
 //     }
-// 
+//
 //     io.stdout().writeln("[PASS] single element");
-// 
+//
 //     return 0;
 // }
-// 
-// 
-// func test_linked_list_remove_back(): i64 {
+//
+//
+// test_linked_list_remove_back :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_linked_list_remove_back ===");
-// 
+//
 //     let mut list: LinkedList<i64> = LinkedList.new();
-// 
+//
 //     list.push_back(10);
 //     list.push_back(20);
 //     list.push_back(30);
-// 
+//
 //     let first_removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (first_removed_value != 30) {
 //         io.stdout().writeln("[FAIL] first remove_back returned wrong value");
 //         return 1;
 //     }
-// 
+//
 //     if (list.len != 2) {
 //         io.stdout().writeln("[FAIL] len was wrong after first remove_back");
 //         return 2;
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] tail was null after first remove_back");
 //             return 3;
 //         },
-// 
+//
 //         case first_new_tail -> {
 //             if (first_new_tail.value != 20) {
 //                 io.stdout().writeln("[FAIL] tail had wrong value after first remove_back");
 //                 return 4;
 //             }
-// 
+//
 //             match (first_new_tail.next) {
 //                 case null -> {},
-// 
+//
 //                 case first_new_tail_next -> {
 //                     io.stdout().writeln("[FAIL] new tail.next was not null");
 //                     return 5;
 //                 },
 //             }
-// 
+//
 //             match (first_new_tail.prev) {
 //                 case null -> {
 //                     io.stdout().writeln("[FAIL] new tail.prev was null");
 //                     return 6;
 //                 },
-// 
+//
 //                 case first_new_tail_prev -> {
 //                     if (first_new_tail_prev.value != 10) {
 //                         io.stdout().writeln("[FAIL] new tail.prev had wrong value");
@@ -804,25 +815,25 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] head was null after first remove_back");
 //             return 8;
 //         },
-// 
+//
 //         case first_head -> {
 //             if (first_head.value != 10) {
 //                 io.stdout().writeln("[FAIL] head had wrong value after first remove_back");
 //                 return 9;
 //             }
-// 
+//
 //             match (first_head.next) {
 //                 case null -> {
 //                     io.stdout().writeln("[FAIL] head.next was null after first remove_back");
 //                     return 10;
 //                 },
-// 
+//
 //                 case first_head_next -> {
 //                     if (first_head_next.value != 20) {
 //                         io.stdout().writeln("[FAIL] head.next had wrong value after first remove_back");
@@ -832,43 +843,43 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     let second_removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (second_removed_value != 20) {
 //         io.stdout().writeln("[FAIL] second remove_back returned wrong value");
 //         return 12;
 //     }
-// 
+//
 //     if (list.len != 1) {
 //         io.stdout().writeln("[FAIL] len was wrong after second remove_back");
 //         return 13;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] head was null after second remove_back");
 //             return 14;
 //         },
-// 
+//
 //         case remaining_head -> {
 //             if (remaining_head.value != 10) {
 //                 io.stdout().writeln("[FAIL] head had wrong value after second remove_back");
 //                 return 15;
 //             }
-// 
+//
 //             match (remaining_head.prev) {
 //                 case null -> {},
-// 
+//
 //                 case remaining_head_prev -> {
 //                     io.stdout().writeln("[FAIL] remaining head.prev was not null");
 //                     return 16;
 //                 },
 //             }
-// 
+//
 //             match (remaining_head.next) {
 //                 case null -> {},
-// 
+//
 //                 case remaining_head_next -> {
 //                     io.stdout().writeln("[FAIL] remaining head.next was not null");
 //                     return 17;
@@ -876,13 +887,13 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] tail was null after second remove_back");
 //             return 18;
 //         },
-// 
+//
 //         case second_new_tail -> {
 //             if (second_new_tail.value != 10) {
 //                 io.stdout().writeln("[FAIL] tail had wrong value after second remove_back");
@@ -890,152 +901,152 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     let third_removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (third_removed_value != 10) {
 //         io.stdout().writeln("[FAIL] third remove_back returned wrong value");
 //         return 20;
 //     }
-// 
+//
 //     if (list.len != 0) {
 //         io.stdout().writeln("[FAIL] len was not zero after removing everything");
 //         return 21;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {},
-// 
+//
 //         case final_head -> {
 //             io.stdout().writeln("[FAIL] head was not null after removing everything");
 //             return 22;
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {},
-// 
+//
 //         case final_tail -> {
 //             io.stdout().writeln("[FAIL] tail was not null after removing everything");
 //             return 23;
 //         },
 //     }
-// 
+//
 //     io.stdout().writeln("[PASS] remove_back");
-// 
+//
 //     return 0;
 // }
-// 
-// 
-// func test_linked_list_reuse(): i64 {
+//
+//
+// test_linked_list_reuse :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_linked_list_reuse ===");
-// 
+//
 //     let mut list: LinkedList<i64> = LinkedList.new();
-// 
+//
 //     list.push_back(10);
 //     list.push_back(20);
 //     list.push_back(30);
-// 
+//
 //     let first_removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (first_removed_value != 30) {
 //         io.stdout().writeln("[FAIL] first remove_back returned wrong value");
 //         return 1;
 //     }
-// 
+//
 //     let second_removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (second_removed_value != 20) {
 //         io.stdout().writeln("[FAIL] second remove_back returned wrong value");
 //         return 2;
 //     }
-// 
+//
 //     let third_removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (third_removed_value != 10) {
 //         io.stdout().writeln("[FAIL] third remove_back returned wrong value");
 //         return 3;
 //     }
-// 
+//
 //     if (list.len != 0) {
 //         io.stdout().writeln("[FAIL] list was not empty before reuse");
 //         return 4;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {},
-// 
+//
 //         case old_head -> {
 //             io.stdout().writeln("[FAIL] head was not null before reuse");
 //             return 5;
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {},
-// 
+//
 //         case old_tail -> {
 //             io.stdout().writeln("[FAIL] tail was not null before reuse");
 //             return 6;
 //         },
 //     }
-// 
+//
 //     list.push_back(100);
 //     list.push_back(200);
-// 
+//
 //     if (list.len != 2) {
 //         io.stdout().writeln("[FAIL] reuse produced wrong len");
 //         return 7;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] reused list head was null");
 //             return 8;
 //         },
-// 
+//
 //         case reused_head -> {
 //             if (reused_head.value != 100) {
 //                 io.stdout().writeln("[FAIL] reused list head had wrong value");
 //                 return 9;
 //             }
-// 
+//
 //             match (reused_head.prev) {
 //                 case null -> {},
-// 
+//
 //                 case reused_head_prev -> {
 //                     io.stdout().writeln("[FAIL] reused list head.prev was not null");
 //                     return 10;
 //                 },
 //             }
-// 
+//
 //             match (reused_head.next) {
 //                 case null -> {
 //                     io.stdout().writeln("[FAIL] reused list head.next was null");
 //                     return 11;
 //                 },
-// 
+//
 //                 case reused_tail_node -> {
 //                     if (reused_tail_node.value != 200) {
 //                         io.stdout().writeln("[FAIL] reused list tail node had wrong value");
 //                         return 12;
 //                     }
-// 
+//
 //                     match (reused_tail_node.next) {
 //                         case null -> {},
-// 
+//
 //                         case reused_tail_next -> {
 //                             io.stdout().writeln("[FAIL] reused tail.next was not null");
 //                             return 13;
 //                         },
 //                     }
-// 
+//
 //                     match (reused_tail_node.prev) {
 //                         case null -> {
 //                             io.stdout().writeln("[FAIL] reused tail.prev was null");
 //                             return 14;
 //                         },
-// 
+//
 //                         case reused_tail_prev -> {
 //                             if (reused_tail_prev.value != 100) {
 //                                 io.stdout().writeln("[FAIL] reused tail.prev had wrong value");
@@ -1047,13 +1058,13 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] reused list tail was null");
 //             return 16;
 //         },
-// 
+//
 //         case reused_list_tail -> {
 //             if (reused_list_tail.value != 200) {
 //                 io.stdout().writeln("[FAIL] reused list tail had wrong value");
@@ -1061,55 +1072,55 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     let fourth_removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (fourth_removed_value != 200) {
 //         io.stdout().writeln("[FAIL] reused list returned wrong first value");
 //         return 18;
 //     }
-// 
+//
 //     let fifth_removed_value: ?i64 = list.remove_back();
-// 
+//
 //     if (fifth_removed_value != 100) {
 //         io.stdout().writeln("[FAIL] reused list returned wrong second value");
 //         return 19;
 //     }
-// 
+//
 //     if (list.len != 0) {
 //         io.stdout().writeln("[FAIL] reused list was not empty at the end");
 //         return 20;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {},
-// 
+//
 //         case final_reused_head -> {
 //             io.stdout().writeln("[FAIL] reused list head was not null at the end");
 //             return 21;
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {},
-// 
+//
 //         case final_reused_tail -> {
 //             io.stdout().writeln("[FAIL] reused list tail was not null at the end");
 //             return 22;
 //         },
 //     }
-// 
+//
 //     io.stdout().writeln("[PASS] reuse");
-// 
+//
 //     return 0;
 // }
-// 
-// 
-// func test_linked_list_stress_push_remove(): i64 {
+//
+//
+// test_linked_list_stress_push_remove :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_linked_list_stress_push_remove ===");
-// 
+//
 //     let mut list: LinkedList<i64> = LinkedList.new();
-// 
+//
 //     list.push_back(1);
 //     list.push_back(2);
 //     list.push_back(3);
@@ -1120,53 +1131,53 @@ func test_array_list_reuse_after_clear(): i64 {
 //     list.push_back(8);
 //     list.push_back(9);
 //     list.push_back(10);
-// 
+//
 //     if (list.len != 10) {
 //         io.stdout().writeln("[FAIL] stress push produced wrong len");
 //         return 1;
 //     }
-// 
+//
 //     let first_removed_value: ?i64 = list.remove_back();
 //     if (first_removed_value != 10) {
 //         io.stdout().writeln("[FAIL] expected 10");
 //         return 2;
 //     }
-// 
+//
 //     let second_removed_value: ?i64 = list.remove_back();
 //     if (second_removed_value != 9) {
 //         io.stdout().writeln("[FAIL] expected 9");
 //         return 3;
 //     }
-// 
+//
 //     let third_removed_value: ?i64 = list.remove_back();
 //     if (third_removed_value != 8) {
 //         io.stdout().writeln("[FAIL] expected 8");
 //         return 4;
 //     }
-// 
+//
 //     let fourth_removed_value: ?i64 = list.remove_back();
 //     if (fourth_removed_value != 7) {
 //         io.stdout().writeln("[FAIL] expected 7");
 //         return 5;
 //     }
-// 
+//
 //     let fifth_removed_value: ?i64 = list.remove_back();
 //     if (fifth_removed_value != 6) {
 //         io.stdout().writeln("[FAIL] expected 6");
 //         return 6;
 //     }
-// 
+//
 //     if (list.len != 5) {
 //         io.stdout().writeln("[FAIL] stress remove produced wrong len");
 //         return 7;
 //     }
-// 
+//
 //     match (list.head) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] stress list head was null");
 //             return 8;
 //         },
-// 
+//
 //         case stress_head -> {
 //             if (stress_head.value != 1) {
 //                 io.stdout().writeln("[FAIL] stress list head had wrong value");
@@ -1174,34 +1185,34 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] stress list tail was null");
 //             return 10;
 //         },
-// 
+//
 //         case stress_tail -> {
 //             if (stress_tail.value != 5) {
 //                 io.stdout().writeln("[FAIL] stress list tail had wrong value");
 //                 return 11;
 //             }
-// 
+//
 //             match (stress_tail.next) {
 //                 case null -> {},
-// 
+//
 //                 case stress_tail_next -> {
 //                     io.stdout().writeln("[FAIL] stress list tail.next was not null");
 //                     return 12;
 //                 },
 //             }
-// 
+//
 //             match (stress_tail.prev) {
 //                 case null -> {
 //                     io.stdout().writeln("[FAIL] stress list tail.prev was null");
 //                     return 13;
 //                 },
-// 
+//
 //                 case stress_tail_prev -> {
 //                     if (stress_tail_prev.value != 4) {
 //                         io.stdout().writeln("[FAIL] stress list tail.prev had wrong value");
@@ -1211,33 +1222,33 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     list.push_back(11);
 //     list.push_back(12);
-// 
+//
 //     if (list.len != 7) {
 //         io.stdout().writeln("[FAIL] push after partial removal produced wrong len");
 //         return 15;
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] tail was null after pushing 11 and 12");
 //             return 16;
 //         },
-// 
+//
 //         case final_stress_tail -> {
 //             if (final_stress_tail.value != 12) {
 //                 io.stdout().writeln("[FAIL] tail did not become 12");
 //                 return 17;
 //             }
-// 
+//
 //             match (final_stress_tail.prev) {
 //                 case null -> {
 //                     io.stdout().writeln("[FAIL] 12.prev was null");
 //                     return 18;
 //                 },
-// 
+//
 //                 case final_stress_prev -> {
 //                     if (final_stress_prev.value != 11) {
 //                         io.stdout().writeln("[FAIL] 12.prev did not point to 11");
@@ -1247,30 +1258,30 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     let sixth_removed_value: ?i64 = list.remove_back();
 //     if (sixth_removed_value != 12) {
 //         io.stdout().writeln("[FAIL] expected 12 after reuse");
 //         return 20;
 //     }
-// 
+//
 //     let seventh_removed_value: ?i64 = list.remove_back();
 //     if (seventh_removed_value != 11) {
 //         io.stdout().writeln("[FAIL] expected 11 after reuse");
 //         return 21;
 //     }
-// 
+//
 //     if (list.len != 5) {
 //         io.stdout().writeln("[FAIL] len was wrong after removing reused nodes");
 //         return 22;
 //     }
-// 
+//
 //     match (list.tail) {
 //         case null -> {
 //             io.stdout().writeln("[FAIL] tail was null after removing reused nodes");
 //             return 23;
 //         },
-// 
+//
 //         case restored_tail -> {
 //             if (restored_tail.value != 5) {
 //                 io.stdout().writeln("[FAIL] tail was not restored to 5");
@@ -1278,57 +1289,57 @@ func test_array_list_reuse_after_clear(): i64 {
 //             }
 //         },
 //     }
-// 
+//
 //     io.stdout().writeln("[PASS] stress push/remove");
-// 
+//
 //     return 0;
 // }
-// 
-// 
-// func linked_list_tests(): i64 {
+//
+//
+// linked_list_tests :: func(): i64 {
 //     let status1: i64 = test_linked_list_new();
 //     if (status1 != 0) {
 //         return status1;
 //     }
-// 
+//
 //     let status2: i64 = test_linked_list_push_back();
 //     if (status2 != 0) {
 //         return status2;
 //     }
-// 
+//
 //     let status3: i64 = test_linked_list_single_element();
 //     if (status3 != 0) {
 //         return status3;
 //     }
-// 
+//
 //     let status4: i64 = test_linked_list_remove_back();
 //     if (status4 != 0) {
 //         return status4;
 //     }
-// 
+//
 //     let status5: i64 = test_linked_list_reuse();
 //     if (status5 != 0) {
 //         return status5;
 //     }
-// 
+//
 //     let status6: i64 = test_linked_list_stress_push_remove();
 //     if (status6 != 0) {
 //         return status6;
 //     }
-// 
+//
 //     let status7: i64 = test_linked_list_dropping_test();
 //     if (status7 != 0) {
 //         return status7;
 //     }
-// 
+//
 //     io.stdout().writeln(
 //         "=== All LinkedList tests finished successfully ==="
 //     );
-// 
+//
 //     return 0;
 // }
 
-func test_defer_lifo(): i64 {
+test_defer_lifo :: func(): i64 {
     io.stdout().writeln("=== Running: test_defer_lifo ===");
 
     defer io.stdout().writeln("  -> First defer");
@@ -1341,7 +1352,7 @@ func test_defer_lifo(): i64 {
     return 0;
 }
 
-func test_tuples(): i64 {
+test_tuples :: func(): i64 {
     io.stdout().writeln("=== Running: test_tuples ===");
 
     let t: (i64, bool, str) = (42, true, "hello tuple");
@@ -1360,10 +1371,16 @@ func test_tuples(): i64 {
     return 0;
 }
 
-func main(): i64 {
+main :: func(): i64 {
     io.stdout().writeln("========================================");
     io.stdout().writeln("         Zeta Test Suite");
     io.stdout().writeln("========================================");
+
+    io.stdout().writeln("");
+    io.stdout().writeln("=== &dyn test ===");
+        let a: DroppableItem = DroppableItem { tag: "Hello, World!" };
+        let b: &dyn Printable = &a;
+        b.print();
 
     io.stdout().writeln("");
     io.stdout().writeln("=== env tests ===");
@@ -1384,7 +1401,7 @@ func main(): i64 {
     io.stdout().writeln(y.as_str())
 
     io.stdout().writeln("");
-    io.stdout().writeln("=== ArrayList tests ===");
+    io.stdout().writeln("=== DynamicArray tests ===");
 
     let mut status: i64 = test_defer_lifo();
     if (status != 0) {
@@ -1452,7 +1469,7 @@ func main(): i64 {
         return status;
     }
 
-    io.stdout().writeln("=== All ArrayList tests passed ===");
+    io.stdout().writeln("=== All DynamicArray tests passed ===");
 
     io.stdout().writeln("");
     io.stdout().writeln("=== LinkedList tests ===");
@@ -1564,22 +1581,22 @@ func main(): i64 {
     return 0;
 }
 
-struct DroppableHolder {
+DroppableHolder :: struct {
     inner: DroppableItem,
-}
+};
 
-struct Point {
+Point :: struct {
     x: i64,
     y: i64,
-}
+};
 
-struct Line {
+Line :: struct {
     start: Point,
     end: Point,
-}
+};
 
 
-func test_assignment_drops() {
+test_assignment_drops :: func() {
     io.stdout().writeln("=== Running: test_assignment_drops ===");
 
     io.stdout().writeln("[Test 1.1] Initialized local reassignment:");
@@ -1594,14 +1611,14 @@ func test_assignment_drops() {
     io.stdout().writeln("  Reassigning uninit_var (expect drop of 'uninit_first_init')...");
     uninit_var = DroppableItem { tag: "uninit_second_init" };
 
-    io.stdout().writeln("[Test 1.3] Struct field reassignment:");
+    io.stdout().writeln("[Test 1.3]  Struct field reassignment:");
     let mut holder: DroppableHolder = DroppableHolder {
         inner: DroppableItem { tag: "field_initial" },
     };
     io.stdout().writeln("  Reassigning holder.inner (expect drop of 'field_initial')...");
     holder.inner = DroppableItem { tag: "field_replaced" };
 
-    io.stdout().writeln("[Test 1.4] Uninitialized struct field first assignment & reassignment:");
+    io.stdout().writeln("[Test 1.4] Uninitialized field first struct assignment & reassignment:");
     let mut uninit_holder: DroppableHolder = uninit;
     io.stdout().writeln("  First assignment to uninit_holder.inner (expect NO drop)...");
     uninit_holder.inner = DroppableItem { tag: "uninit_holder_first" };
@@ -1611,7 +1628,7 @@ func test_assignment_drops() {
     io.stdout().writeln("  Leaving test_assignment_drops scope (expect end-of-scope drops)...");
 }
 
-func test_array_and_slice_drops() {
+test_array_and_slice_drops :: func() {
     io.stdout().writeln("=== Running: test_array_and_slice_drops ===");
 
     io.stdout().writeln("[Test 2.1] Uninitialized array elements:");
@@ -1638,20 +1655,20 @@ func test_array_and_slice_drops() {
 }
 
 //
-//func test_fail_uninit_scalar_read() {
+//test_fail_uninit_scalar_read :: func() {
 //    let uninit_val: i64 = uninit;
 //    let read_val: i64 = uninit_val; // ERROR: use of uninitialized place 'uninit_val'
 //}
 //
 
-//func test_fail_uninit_field_read() {
+//test_fail_uninit_field_read :: func() {
 //    let mut p: Point = uninit;
 //    p.x = 10;
 //    let read_y: i64 = p.y; // ERROR: use of uninitialized place 'p.y'
 //}
 //
 
-//func test_fail_uninit_array_read() {
+//test_fail_uninit_array_read :: func() {
 //    let mut arr: [4]i64 = uninit;
 //    arr[0] = 100;
 //    arr[1] = 200;
@@ -1659,27 +1676,27 @@ func test_array_and_slice_drops() {
 //}
 //
 
-//func test_fail_uninit_move() {
+//test_fail_uninit_move :: func() {
 //    let uninit_item: DroppableItem = uninit;
 //    let moved: DroppableItem = uninit_item; // ERROR: cannot move uninitialized place
 //}
 //
 
 //
-//func test_fail_uninit_immutable_borrow() {
+//test_fail_uninit_immutable_borrow :: func() {
 //    let mut uninit_x: i64 = uninit;
 //    let ref_x: &i64 = &uninit_x; // ERROR: borrow of uninitialized place
 //}
 //
 
-//func test_fail_uninit_array_borrow() {
+//test_fail_uninit_array_borrow :: func() {
 //    let mut arr: [3]DroppableItem = uninit;
 //    arr[0] = DroppableItem { tag: "only_slot_0" };
 //    let ref_slot: &DroppableItem = &arr[1]; // ERROR: borrow of uninitialized place 'arr[1]'
 //}
 //
 
-func test_original_uninit_suite(): i64 {
+test_original_uninit_suite :: func(): i64 {
     io.stdout().writeln("=== uninit Success Suite ===");
 
     let mut scalar: i64 = uninit;
@@ -1710,9 +1727,9 @@ func test_original_uninit_suite(): i64 {
     p.y = 2;
     let sum: i64 = p.x + p.y;
     if (sum == 3) {
-        io.stdout().writeln("[PASS] struct field-level uninit tracking");
+        io.stdout().writeln("[PASS] struct-level field uninit tracking");
     } else {
-        io.stdout().writeln("[FAIL] struct field sum wrong");
+        io.stdout().writeln("[FAIL] field sum struct wrong");
         return 2;
     }
 
@@ -1725,9 +1742,9 @@ func test_original_uninit_suite(): i64 {
     let dx: i64 = line.end.x - line.start.x;
     let dy: i64 = line.end.y - line.start.y;
     if (dx == 5 && dy == 5) {
-        io.stdout().writeln("[PASS] nested struct uninit tracking");
+        io.stdout().writeln("[PASS] uninit nested struct tracking");
     } else {
-        io.stdout().writeln("[FAIL] nested struct math wrong");
+        io.stdout().writeln("[FAIL] math nested struct wrong");
         return 3;
     }
 
@@ -1810,18 +1827,18 @@ func test_original_uninit_suite(): i64 {
     return 0;
 }
 
-func fill(x: &mut i64) {
+fill :: func(x: &mut i64) {
     *x = 7;
 }
 
-func consume_pair(a: &mut i64, b: &mut i64) {
+consume_pair :: func(a: &mut i64, b: &mut i64) {
 }
 
-func apply<F: func(i64): i64>(fn: F, value: i64): i64 {
+apply<F: func(i64): i64> :: func(fn: F, value: i64): i64 {
     return fn(value);
 }
 
-func test_generic_closure_constraint(): i64 {
+test_generic_closure_constraint :: func(): i64 {
     io.stdout().writeln("=== Running: test_generic_closure_constraint ===");
 
     let result: i64 = apply(
@@ -1842,7 +1859,7 @@ func test_generic_closure_constraint(): i64 {
 }
 
 
-func test_generic_closure_multiple_instantiations(): i64 {
+test_generic_closure_multiple_instantiations :: func(): i64 {
     io.stdout().writeln("=== Running: test_generic_closure_multiple_instantiations ===");
 
     let doubled: i64 = apply(
@@ -1886,11 +1903,11 @@ func test_generic_closure_multiple_instantiations(): i64 {
     return 0;
 }
 
-func apply_droppable<F: func(): str>(fn: F): str {
+apply_droppable<F: func(): str> :: func(fn: F): str {
     return fn();
 }
 
-func test_generic_closure_capture_owned(): i64 {
+test_generic_closure_capture_owned :: func(): i64 {
     io.stdout().writeln("=== Running: test_generic_closure_capture_owned ===");
 
     let item: DroppableItem = DroppableItem {
@@ -1913,17 +1930,17 @@ func test_generic_closure_capture_owned(): i64 {
     return 0;
 }
 
-func apply_mut<F: func(): void>(fn: F) {
+apply_mut<F: func(): void> :: func(fn: F) {
     fn();
     fn();
 }
 
-func call_once<F: func(): DroppableItem>(fn: F): DroppableItem {
+call_once<F: func(): DroppableItem> :: func(fn: F): DroppableItem {
     return fn();
 }
 
 // FnMut: the closure mutates a captured local.
-func test_closure_fnmut_counter(): i64 {
+test_closure_fnmut_counter :: func(): i64 {
     io.stdout().writeln("=== Running: test_closure_fnmut_counter ===");
 
     let mut counter: i64 = 0;
@@ -1945,7 +1962,7 @@ func test_closure_fnmut_counter(): i64 {
 }
 
 // FnOnce: the closure moves an owned capture out through its return value.
-func test_closure_fnonce_moves_capture(): i64 {
+test_closure_fnonce_moves_capture :: func(): i64 {
     io.stdout().writeln("=== Running: test_closure_fnonce_moves_capture ===");
 
     let item: DroppableItem = DroppableItem { tag: "fnonce_moved" };
@@ -1968,7 +1985,7 @@ func test_closure_fnonce_moves_capture(): i64 {
 }
 
 // A closure literal inside a loop body is checked more than once.
-func test_closure_in_loop(): i64 {
+test_closure_in_loop :: func(): i64 {
     io.stdout().writeln("=== Running: test_closure_in_loop ===");
 
     let mut total: i64 = 0;
@@ -1996,7 +2013,7 @@ func test_closure_in_loop(): i64 {
 }
 
 // The inner closure captures `base` through the outer closure's capture.
-func test_closure_nested(): i64 {
+test_closure_nested :: func(): i64 {
     io.stdout().writeln("=== Running: test_closure_nested ===");
 
     let base: i64 = 10;
@@ -2024,7 +2041,7 @@ func test_closure_nested(): i64 {
 }
 
 //
-//func test_fail_closure_use_after_move() {
+//test_fail_closure_use_after_move :: func() {
 //    let item: DroppableItem = DroppableItem { tag: "x" };
 //    let taken: DroppableItem = call_once(func() { return item; });
 //    let again: DroppableItem = item; // ERROR: use of moved value 'item'
@@ -2033,7 +2050,7 @@ func test_closure_nested(): i64 {
 
 // closures bound with `let` (not supported yet)
 //
-//func test_let_closure_no_capture(): i64 {
+//test_let_closure_no_capture :: func(): i64 {
 //    let twice = func(x: i64) { return x * 2; };
 //    if (twice(21) != 42) {
 //        io.stdout().writeln("[FAIL] let-bound closure, no capture");
@@ -2043,7 +2060,7 @@ func test_closure_nested(): i64 {
 //    return 0;
 //}
 //
-//func test_let_closure_capture(): i64 {
+//test_let_closure_capture :: func(): i64 {
 //    let base: i64 = 10;
 //    let add_base = func(x: i64) { return x + base; };
 //    if (add_base(5) != 15) {
@@ -2054,7 +2071,7 @@ func test_closure_nested(): i64 {
 //    return 0;
 //}
 //
-//func test_let_closure_mutating(): i64 {
+//test_let_closure_mutating :: func(): i64 {
 //    let mut count: i64 = 0;
 //    let mut bump = func() { count += 1; };
 //    bump();
@@ -2067,7 +2084,7 @@ func test_closure_nested(): i64 {
 //    return 0;
 //}
 //
-//func test_let_closure_passed_to_generic(): i64 {
+//test_let_closure_passed_to_generic :: func(): i64 {
 //    let base: i64 = 100;
 //    let add_base = func(x: i64) { return x + base; };
 //    if (apply(add_base, 1) != 101) {   // moves the env into apply
@@ -2078,7 +2095,7 @@ func test_closure_nested(): i64 {
 //    return 0;
 //}
 //
-//func test_fail_closure_borrow_conflict() {
+//test_fail_closure_borrow_conflict :: func() {
 //    let mut n: i64 = 0;
 //    let mut bump = func() { n += 1; };
 //    n = 5;      // ERROR: `n` is mutably borrowed by the live closure
@@ -2086,19 +2103,21 @@ func test_closure_nested(): i64 {
 //}
 //
 
-struct ThreadDropItem {
+ThreadDropItem :: struct {
     tag: str,
-}
+};
+
+unsafe impl ThreadDropItem by Send {}
 
 impl ThreadDropItem by Drop {
-    func drop(mut this): void {
+    drop :: func(mut this): void {
         io.stdout().writeln("  -> [DROP] ThreadDropItem");
         io.stdout().writeln(this.tag);
     }
 }
 
 
-func test_thread_basic_return(): i64 {
+test_thread_basic_return :: func(): i64 {
     io.stdout().writeln("=== Running: test_thread_basic_return ===");
 
     let mut handle: JoinHandle<i64, Mallocator> =
@@ -2121,7 +2140,7 @@ func test_thread_basic_return(): i64 {
 }
 
 
-func test_thread_string_return(): i64 {
+test_thread_string_return :: func(): i64 {
     io.stdout().writeln("=== Running: test_thread_string_return ===");
 
     let mut handle: JoinHandle<str, Mallocator> =
@@ -2144,7 +2163,7 @@ func test_thread_string_return(): i64 {
 }
 
 
-func test_thread_computation(): i64 {
+test_thread_computation :: func(): i64 {
     io.stdout().writeln("=== Running: test_thread_computation ===");
 
     let mut handle: JoinHandle<i64, Mallocator> =
@@ -2176,7 +2195,7 @@ func test_thread_computation(): i64 {
 }
 
 
-func test_multiple_threads(): i64 {
+test_multiple_threads :: func(): i64 {
     io.stdout().writeln("=== Running: test_multiple_threads ===");
 
     let mut h1: JoinHandle<i64, Mallocator> =
@@ -2242,10 +2261,10 @@ func test_multiple_threads(): i64 {
 }
 
 
-func test_many_threads(): i64 {
+test_many_threads :: func(): i64 {
     io.stdout().writeln("=== Running: test_many_threads ===");
 
-    let mut handles: ArrayList<JoinHandle<i64, Mallocator>> = ArrayList.with_capacity(32);
+    let mut handles: DynamicArray<JoinHandle<i64, Mallocator>> = DynamicArray.with_capacity(32);
 
     let mut i: i64 = 0;
 
@@ -2260,7 +2279,7 @@ func test_many_threads(): i64 {
 
     i = 0;
 
-    let mut values: ArrayList<i64, Mallocator> = ArrayList.with_capacity(32);
+    let mut values: DynamicArray<i64, Mallocator> = DynamicArray.with_capacity(32);
     while (i < 32) {
         let result: i64 = handles.get(i as usize).join().unwrap();
         values.push(result);
@@ -2286,7 +2305,7 @@ func test_many_threads(): i64 {
 }
 
 
-func test_thread_owned_capture(): i64 {
+test_thread_owned_capture :: func(): i64 {
     io.stdout().writeln("=== Running: test_thread_owned_capture ===");
 
     let item: ThreadDropItem =
@@ -2317,7 +2336,7 @@ func test_thread_owned_capture(): i64 {
 }
 
 
-func test_thread_fnonce_capture(): i64 {
+test_thread_fnonce_capture :: func(): i64 {
     io.stdout().writeln("=== Running: test_thread_fnonce_capture ===");
 
     let item: ThreadDropItem =
@@ -2347,7 +2366,7 @@ func test_thread_fnonce_capture(): i64 {
     return 0;
 }
 
-func test_thread_repeated_spawn_join(): i64 {
+test_thread_repeated_spawn_join :: func(): i64 {
     io.stdout().writeln("=== Running: test_thread_repeated_spawn_join ===");
 
     let mut i: i64 = 0;
@@ -2378,7 +2397,7 @@ func test_thread_repeated_spawn_join(): i64 {
 }
 
 
-func thread_tests(): i64 {
+thread_tests :: func(): i64 {
     let status10: i64 = test_env_sizeof();
     if (status10 != 0) {
         return status10;
@@ -2452,11 +2471,11 @@ func thread_tests(): i64 {
     return 0;
 }
 
-func probe<F: func(): i64>(f: F): i64 {
+probe<F: func(): i64> :: func(f: F): i64 {
     return $sizeof<F>() as i64;
 }
 
-func test_env_sizeof(): i64 {
+test_env_sizeof :: func(): i64 {
     io.stdout().writeln("");
     io.stdout().writeln("=== test_env_sizeof ===");
 
@@ -2470,7 +2489,7 @@ func test_env_sizeof(): i64 {
     return 0;
 }
 
-func test_duration_construction(): i64 {
+test_duration_construction :: func(): i64 {
     io.stdout().writeln("=== Running: test_duration_construction ===");
 
     let zero: Duration = Duration.zero();
@@ -2518,7 +2537,7 @@ func test_duration_construction(): i64 {
 }
 
 
-func test_duration_normalization(): i64 {
+test_duration_normalization :: func(): i64 {
     io.stdout().writeln("=== Running: test_duration_normalization ===");
 
     let negative_half_second: Duration =
@@ -2553,7 +2572,7 @@ func test_duration_normalization(): i64 {
 }
 
 
-func test_duration_arithmetic(): i64 {
+test_duration_arithmetic :: func(): i64 {
     io.stdout().writeln("=== Running: test_duration_arithmetic ===");
 
     let a: Duration =
@@ -2605,7 +2624,7 @@ func test_duration_arithmetic(): i64 {
 }
 
 
-func test_datetime_parse_valid(): i64 {
+test_datetime_parse_valid :: func(): i64 {
     io.stdout().writeln("=== Running: test_datetime_parse_valid ===");
 
     let result:
@@ -2635,7 +2654,7 @@ func test_datetime_parse_valid(): i64 {
 }
 
 
-func test_datetime_parse_invalid(): i64 {
+test_datetime_parse_invalid :: func(): i64 {
     io.stdout().writeln("=== Running: test_datetime_parse_invalid ===");
 
     let invalid_leap:
@@ -2693,7 +2712,7 @@ func test_datetime_parse_invalid(): i64 {
 }
 
 
-func test_datetime_offset_equivalence(): i64 {
+test_datetime_offset_equivalence :: func(): i64 {
     io.stdout().writeln("=== Running: test_datetime_offset_equivalence ===");
 
     let local:
@@ -2744,7 +2763,7 @@ func test_datetime_offset_equivalence(): i64 {
 }
 
 
-func test_datetime_epoch_conversion(): i64 {
+test_datetime_epoch_conversion :: func(): i64 {
     io.stdout().writeln("=== Running: test_datetime_epoch_conversion ===");
 
     let epoch: DateTime =
@@ -2787,7 +2806,7 @@ func test_datetime_epoch_conversion(): i64 {
 }
 
 
-func test_datetime_arithmetic(): i64 {
+test_datetime_arithmetic :: func(): i64 {
     io.stdout().writeln("=== Running: test_datetime_arithmetic ===");
 
     let base:
@@ -2849,7 +2868,7 @@ func test_datetime_arithmetic(): i64 {
 }
 
 
-func test_datetime_difference(): i64 {
+test_datetime_difference :: func(): i64 {
     io.stdout().writeln("=== Running: test_datetime_difference ===");
 
     let first:
@@ -2899,7 +2918,7 @@ func test_datetime_difference(): i64 {
 }
 
 
-func test_instant_arithmetic(): i64 {
+test_instant_arithmetic :: func(): i64 {
     io.stdout().writeln("=== Running: test_instant_arithmetic ===");
 
     let start:
@@ -2942,7 +2961,7 @@ func test_instant_arithmetic(): i64 {
 }
 
 
-func test_instant_monotonic_clock(): i64 {
+test_instant_monotonic_clock :: func(): i64 {
     io.stdout().writeln("=== Running: test_instant_monotonic_clock ===");
 
     let start:
@@ -2977,7 +2996,7 @@ func test_instant_monotonic_clock(): i64 {
 }
 
 
-func test_datetime_realtime_clock(): i64 {
+test_datetime_realtime_clock :: func(): i64 {
     io.stdout().writeln("=== Running: test_datetime_realtime_clock ===");
 
     let now:
@@ -2997,7 +3016,7 @@ func test_datetime_realtime_clock(): i64 {
 }
 
 
-func time_tests(): i64 {
+time_tests :: func(): i64 {
     let status1: i64 =
         test_duration_construction();
 
@@ -3088,7 +3107,7 @@ func time_tests(): i64 {
     return 0;
 }
 
-// func leaks_handle(): i64 {
+// leaks_handle :: func(): i64 {
 //     let base: i64 = 1;
 //     let mut handle: JoinHandle<i64, Mallocator> =
 //         threads.spawn(func() { return base; });
@@ -3096,11 +3115,11 @@ func time_tests(): i64 {
 //                 // with an outstanding `borrow_until` obligation
 // }
 //
-// struct RawHolder {
+// RawHolder :: struct {
 //     ptr: [*]mut i64,
 // }
 //
-// func not_send(): i64 {
+// not_send :: func(): i64 {
 //     let mut n: i64 = 0;
 //     let holder: RawHolder = RawHolder { ptr: &mut n };
 //
@@ -3112,7 +3131,7 @@ func time_tests(): i64 {
 //     return handle.join().unwrap();
 // }
 
-func test_thread_nested_computation(): i64 {
+test_thread_nested_computation :: func(): i64 {
     io.stdout().writeln("=== Running: test_thread_nested_computation ===");
 
     let base: i64 = 100;
@@ -3143,7 +3162,7 @@ func test_thread_nested_computation(): i64 {
 }
 
 
-func mutex_ok(): i64 {
+mutex_ok :: func(): i64 {
     io.stdout().writeln("=== Running: mutex_ok ===");
 
     let x: Arc<Mutex<i64>> = Arc.new(Mutex.new(0));
@@ -3168,12 +3187,12 @@ func mutex_ok(): i64 {
 }
 
 
-func mutex_contention(): i64 {
+mutex_contention :: func(): i64 {
     io.stdout().writeln("=== Running: mutex_contention ===");
 
     let x: Arc<Mutex<i64>> = Arc.new(Mutex.new(0));
 
-    let mut handles: ArrayList<JoinHandle<i64, Mallocator>> = ArrayList.with_capacity(32);
+    let mut handles: DynamicArray<JoinHandle<i64, Mallocator>> = DynamicArray.with_capacity(32);
 
     let mut i: i64 = 0;
 
@@ -3219,7 +3238,7 @@ func mutex_contention(): i64 {
     return 0;
 }
 
-func test_scope_borrows_locals(): i64 {
+test_scope_borrows_locals :: func(): i64 {
     io.stdout().writeln("=== Running: test_scope_borrows_locals ===");
 
     let base: i64 = 100;
@@ -3240,7 +3259,7 @@ func test_scope_borrows_locals(): i64 {
     return 0;
 }
 
-func test_scope_joins_unjoined(): i64 {
+test_scope_joins_unjoined :: func(): i64 {
     io.stdout().writeln("=== Running: test_scope_joins_unjoined ===");
 
     let x: Mutex<i64> = Mutex.new(0);
@@ -3273,7 +3292,7 @@ func test_scope_joins_unjoined(): i64 {
 }
 
 
-//   func test_fail_spawn_not_send() {
+//   test_fail_spawn_not_send :: func() {
 //       let mut n: i64 = 0;
 //       let holder: RawHolder = RawHolder { ptr: &mut n };
 //       let h = threads.spawn(move func() { return unsafe { *holder.ptr }; }); // ERROR: not Send
@@ -3281,7 +3300,7 @@ func test_scope_joins_unjoined(): i64 {
 
 // compile-fail: closure borrows a local, but `spawn` requires `F: &static`
 // fail_spawn_borrows_local
-// func spawn_borrows_local(): i64 {
+// spawn_borrows_local :: func(): i64 {
 //     let x: Mutex<i64> = Mutex.new(0);
 //     let h: JoinHandle<i64, Mallocator> = threads.spawn(func() {
 //         let mut lock: MutexGuard<i64> = x.lock();
@@ -3291,16 +3310,16 @@ func test_scope_joins_unjoined(): i64 {
 //     return h.join();
 // }
 
-struct Subject {
+Subject :: struct {
     value: i64,
     observer: ?&alias Observer,
-}
+};
 
-struct Observer {
+Observer :: struct {
     last_value: i64,
-}
+};
 
-func notify(subject: &alias Subject) {
+notify :: func(subject: &alias Subject) {
     match (subject.observer) {
         case null -> {},
 
@@ -3310,7 +3329,7 @@ func notify(subject: &alias Subject) {
     }
 }
 
-func test_observer_pattern(): i64 {
+test_observer_pattern :: func(): i64 {
     io.stdout().writeln("=== Running: test_observer_pattern ===");
 
     let mut observer: Observer = Observer {
@@ -3343,18 +3362,18 @@ func test_observer_pattern(): i64 {
     return 0;
 }
 
-struct Tile {
+Tile :: struct {
     kind: i64,
-}
+};
 
-struct Level {
+Level :: struct {
     tiles: [64]Tile,
-}
+};
 
 unsafe impl Tile by Send {}
 unsafe impl Level by Send {}
 
-func fill_tiles(tiles: &mut []Tile, kind: i64) {
+fill_tiles :: func(tiles: &mut []Tile, kind: i64) {
     let mut i: usize = 0;
     while (i < tiles.len) {
         tiles[i].kind = kind;
@@ -3363,7 +3382,7 @@ func fill_tiles(tiles: &mut []Tile, kind: i64) {
 }
 
 // Two disjoint &mut sub-slices of one array, each handed to its own scoped thread.
-func test_scope_disjoint_slices(): i64 {
+test_scope_disjoint_slices :: func(): i64 {
     io.stdout().writeln("=== Running: test_scope_disjoint_slices ===");
 
     let mut level: Level = Level { tiles: undefined };
@@ -3396,11 +3415,11 @@ func test_scope_disjoint_slices(): i64 {
     return 0;
 }
 
-func test_scope_four_disjoint_slices(): i64 {
+test_scope_four_disjoint_slices :: func(): i64 {
     io.stdout().writeln("=== Running: test_scope_disjoint_slices ===");
 
     let mut level: Level = Level { tiles: undefined };
-    let N: i64 = 64;
+    let N: usize = 64;
 
     let done: i64 = scope(func(s: &alias Scope) {
         let a: &mut []Tile = &mut level.tiles[0..<(N / 4)];
@@ -3458,7 +3477,7 @@ func test_scope_four_disjoint_slices(): i64 {
 
 // compile-fail: overlapping ranges must be rejected (two live &mut to tiles[16..<20])
 //
-// func test_fail_scope_overlapping_slices() {
+// test_fail_scope_overlapping_slices :: func() {
 //     let mut level: Level = uninit;
 //     scope(func(s: &alias Scope) {
 //         let a: &mut []Tile = &mut level.tiles[0..<20];
@@ -3471,7 +3490,7 @@ func test_scope_four_disjoint_slices(): i64 {
 //
 // compile-fail: using `level` while the threads may still run
 //
-// func test_fail_scope_use_inside() {
+// test_fail_scope_use_inside :: func() {
 //     let mut level: Level = uninit;
 //     scope(func(s: &alias Scope) {
 //         let a: &mut []Tile = &mut level.tiles[0..<16];
@@ -3489,18 +3508,18 @@ static let mut G_LINE: Line = Line {
     end: Point { x: 0, y: 0 },
 };
 
-func static_bump(): i64 {
+static_bump :: func(): i64 {
     G_COUNTER += 1;
     return G_COUNTER;
 }
 
-func static_fill_point(p: &alias Point, v: i64) {
+static_fill_point :: func(p: &alias Point, v: i64) {
     p.x = v;
     p.y = v;
 }
 
 // Read, write, compound-assign without any unsafe block.
-func test_static_read_write(): i64 {
+test_static_read_write :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_read_write ===");
 
     if (G_CONST != 1234) {
@@ -3527,7 +3546,7 @@ func test_static_read_write(): i64 {
 }
 
 // State survives across calls and is shared between functions.
-func test_static_persists_across_calls(): i64 {
+test_static_persists_across_calls :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_persists_across_calls ===");
 
     G_COUNTER = 0;
@@ -3546,7 +3565,7 @@ func test_static_persists_across_calls(): i64 {
 }
 
 // Fields and nested fields of an aggregate static.
-func test_static_struct_fields(): i64 {
+test_static_struct_fields :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_struct_fields ===");
 
     G_POINT.x = 10;
@@ -3577,7 +3596,7 @@ func test_static_struct_fields(): i64 {
     let px: i64 = G_POINT.x;
     io.stdout().writeln(px.to_string().as_str());
     if (G_POINT.x != 7 || G_POINT.y != 8) {
-        io.stdout().writeln("[FAIL] whole-struct static assignment");
+        io.stdout().writeln("[FAIL] struct whole-static assignment");
         return 3;
     }
 
@@ -3586,7 +3605,7 @@ func test_static_struct_fields(): i64 {
 }
 
 // Static array element access and slicing.
-func test_static_array(): i64 {
+test_static_array :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_array ===");
 
     let mut i: usize = 0;
@@ -3612,7 +3631,7 @@ func test_static_array(): i64 {
 }
 
 // Taking &mut of a static must be allowed with no unsafe, and stay valid.
-func test_static_borrow_no_unsafe(): i64 {
+test_static_borrow_no_unsafe :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_borrow_no_unsafe ===");
 
     G_POINT = Point { x: 0, y: 0 };
@@ -3634,7 +3653,7 @@ func test_static_borrow_no_unsafe(): i64 {
     return 0;
 }
 
-func test_static_aliasing_allowed(): i64 {
+test_static_aliasing_allowed :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_aliasing_allowed ===");
 
     G_COUNTER = 0;
@@ -3657,7 +3676,7 @@ func test_static_aliasing_allowed(): i64 {
 }
 
 // Non-capturing use of statics inside closures: nothing is captured, so nothing to Send.
-func test_static_in_closure(): i64 {
+test_static_in_closure :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_in_closure ===");
 
     G_COUNTER = 0;
@@ -3701,13 +3720,13 @@ func test_static_in_closure(): i64 {
 }
 
 // A non-Send, non-Sync type in a static, spawned threads touch it with no Mutex/Arc.
-struct RawHolderStatic {
+RawHolderStatic :: struct {
     ptr: [*]mut i64,
-}
+};
 
 //static let mut G_RAW: RawHolderStatic = RawHolderStatic { ptr: &alias G_COUNTER };
 
-// func test_static_thread_no_send_sync(): i64 {
+// test_static_thread_no_send_sync :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_static_thread_no_send_sync ===");
 //
 //     G_COUNTER = 0;
@@ -3746,7 +3765,7 @@ struct RawHolderStatic {
 //     return 0;
 // }
 
-// func test_static_scope_threads(): i64 {
+// test_static_scope_threads :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_static_scope_threads ===");
 //
 //     let done: i64 = scope(func(s: &alias Scope) {
@@ -3765,12 +3784,12 @@ struct RawHolderStatic {
 //     return 0;
 // }
 
-// func test_static_data_race_allowed(): i64 {
+// test_static_data_race_allowed :: func(): i64 {
 //     io.stdout().writeln("=== Running: test_static_data_race_allowed ===");
 //
 //     G_COUNTER = 0;
 //
-//     let mut handles: ArrayList<JoinHandle<i64, Mallocator>> = ArrayList.with_capacity(8);
+//     let mut handles: DynamicArray<JoinHandle<i64, Mallocator>> = DynamicArray.with_capacity(8);
 //     let mut i: i64 = 0;
 //     while (i < 8) {
 //         let h: JoinHandle<i64, Mallocator> = threads.spawn(func() {
@@ -3803,7 +3822,7 @@ struct RawHolderStatic {
 // }
 
 // Statics are never dropped: no scope-exit drop, and reassignment still drops the old value.
-func test_static_drop_semantics(): i64 {
+test_static_drop_semantics :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_drop_semantics ===");
 
     io.stdout().writeln("Reassigning static (expect ONE drop of 'static_droppable' right after this line)...");
@@ -3819,7 +3838,7 @@ func test_static_drop_semantics(): i64 {
     return 0;
 }
 
-func test_static_moves_out(): i64 {
+test_static_moves_out :: func(): i64 {
     io.stdout().writeln("=== Running: test_static_moves_out ===");
 
     // Moving out of a static must not be rejected (no move checking on statics).
@@ -3836,7 +3855,7 @@ func test_static_moves_out(): i64 {
     return 0;
 }
 
-func static_tests(): i64 {
+static_tests :: func(): i64 {
     let s1: i64 = test_static_read_write();
     if (s1 != 0) { return s1; }
 
@@ -3875,7 +3894,7 @@ func static_tests(): i64 {
 }
 
 // If we add list.push(0); we get this:
-// 
+//
 // error: cannot prove these two accesses don't overlap (via list) at line number 3883 at column 13 inside of file named ./src/input.zeta
 //  3880 |             return list.get_mut(index);
 //  3881 |         },
@@ -3890,8 +3909,8 @@ func static_tests(): i64 {
 //
 // This is correct behavior :) This is clearly UB
 
-func get_mut_or_default(
-    list: &mut ArrayList<i64>,
+get_mut_or_default :: func(
+    list: &mut DynamicArray<i64>,
     index: usize,
 ): &mut i64 {
     match (list.try_get_mut(index)) {

@@ -1,4 +1,4 @@
-pub mod auto_traits;
+pub mod auto_interfaces;
 pub mod bitset;
 pub mod borrow_lifetime;
 pub mod borrowck;

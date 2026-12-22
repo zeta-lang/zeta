@@ -1,7 +1,7 @@
 use ir::{
     borrow_checker::BorrowKind,
     errors::type_error::TypeErrorKind,
-    hir::{HirExpr, HirType, HirTypeKind, IntrinsicKind, ProvenanceRoot, RefKind},
+    hir::{HirExpr, HirType, HirTypeKind, IntrinsicKind, ProvenanceRoot, RefKind, StrId},
 };
 
 use crate::{TypeChecker, naming::type_to_string};
@@ -31,9 +31,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 else {
                     return HirType::synthetic(HirTypeKind::Unknown);
                 };
-                if let Some(t) = type_args.first() {
-                    self.recover(self.types_compatible(t, &pointee), ());
-                }
                 pointee // owned by the caller; goes through normal drop elaboration
             }
             IntrinsicKind::PtrWrite => {
@@ -51,12 +48,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 else {
                     return HirType::synthetic(HirTypeKind::Void);
                 };
-                if let Some(t) = type_args.first() {
-                    self.recover(self.types_compatible(t, &pointee), ());
-                }
                 let value_ty = self.check_expr_expected(&args[1], &pointee);
                 self.check_and_record_value_use(&args[1], &value_ty); // moved into the slot
-                self.recover(self.types_compatible(&pointee, &value_ty), ());
                 HirType::synthetic(HirTypeKind::Void)
             }
             IntrinsicKind::PtrCopy | IntrinsicKind::PtrCopyNonoverlapping => {
@@ -76,14 +69,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     )));
                     return HirType::synthetic(HirTypeKind::Void);
                 }
-                let src = self.check_ptr_intrinsic_arg(name, &args[0], false);
-                let dst = self.check_ptr_intrinsic_arg(name, &args[1], true);
-                if let (Some(s), Some(d)) = (&src, &dst) {
-                    self.recover(self.types_compatible(s, d), ());
-                    if let Some(t) = type_args.first() {
-                        self.recover(self.types_compatible(t, s), ());
-                    }
-                }
+                let _ = self.check_ptr_intrinsic_arg(name, &args[0], false);
+                let _ = self.check_ptr_intrinsic_arg(name, &args[1], true);
                 let n_ty = self.check_expr(&args[2]);
                 if !self.is_integer(&n_ty) {
                     self.record(TypeErrorKind::Generic(format!(
@@ -131,15 +118,15 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 self.optimistically_mark_mut_target_init(&args[0]);
                 HirType::synthetic(HirTypeKind::Void)
             }
-            IntrinsicKind::FnPtr => {
+            IntrinsicKind::FuncPtr => {
                 let t = self.check_expr(&args[0]);
                 let HirTypeKind::Struct { name, .. } = t.kind else {
-                    self.record(TypeErrorKind::Generic("$fn_ptr expects a closure".into()));
+                    self.record(TypeErrorKind::Generic("$func_ptr expects a closure".into()));
                     return HirType::synthetic(HirTypeKind::Unknown);
                 };
                 let Some(lowering) = self.closure_table.values().find(|c| c.env_name == name)
                 else {
-                    self.record(TypeErrorKind::Generic("$fn_ptr expects a closure".into()));
+                    self.record(TypeErrorKind::Generic("$func_ptr expects a closure".into()));
                     return HirType::synthetic(HirTypeKind::Unknown);
                 };
                 if !lowering.captures.is_empty() {
@@ -148,7 +135,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         lowering.captures[0].source_path,
                     );
                     self.record(TypeErrorKind::Generic(format!(
-                        "`$fn_ptr` requires a non-capturing closure, but it captures `{}`",
+                        "`$func_ptr` requires a non-capturing closure, but it captures `{}`",
                         desc
                     )));
                     return HirType::synthetic(HirTypeKind::Unknown);
@@ -281,7 +268,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
                 let value_ty = self.check_expr_expected(&args[1], &target_ty);
                 self.check_and_record_value_use(&args[1], &value_ty); // moves the new value in
-                self.recover(self.types_compatible(&target_ty, &value_ty), ());
 
                 if let HirExpr::Ident(name, _) = place_expr {
                     if self.context.is_local_binding(name) && !self.context.is_mutable(name) {
@@ -419,15 +405,30 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         return HirType::synthetic(HirTypeKind::Unknown);
                     };
 
+                    let known_raw_alloc = self.context.known_type("RawAllocator");
+                    let known_alloc = self.context.known_type("Allocator");
+                    let is_known_alloc_id = |id: StrId| -> bool {
+                        Some(id) == known_raw_alloc || Some(id) == known_alloc
+                    };
+
                     let satisfies_allocator = match &Self::strip_ref(&alloc_ty).kind {
                         HirTypeKind::Struct { name, .. } => {
-                            self.context.struct_implements(name, "RawAllocator")
-                                || self.context.struct_implements(name, "Allocator")
+                            is_known_alloc_id(*name)
+                                || known_raw_alloc.is_some_and(|iface| {
+                                    self.context.struct_implements(name, iface.as_str())
+                                })
+                                || known_alloc.is_some_and(|iface| {
+                                    self.context.struct_implements(name, iface.as_str())
+                                })
                         }
-                        HirTypeKind::Generic(p) => self
-                            .generic_bounds
-                            .get(p)
-                            .is_some_and(|names| names.iter().any(|n| n.ends_with("Allocator"))),
+                        HirTypeKind::Generic(p) => {
+                            self.generic_bounds.get(p).is_some_and(|bounds| {
+                                bounds.iter().any(|b| {
+                                    known_raw_alloc.is_some_and(|k| b == k.as_str())
+                                        || known_alloc.is_some_and(|k| b == k.as_str())
+                                })
+                            })
+                        }
                         _ => false,
                     };
 
@@ -593,7 +594,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     return HirType::synthetic(HirTypeKind::Void);
                 }
 
-                let pointee = match &ptr_ty.kind {
+                let _pointee = match &ptr_ty.kind {
                     HirTypeKind::UnsafePointer {
                         inner,
                         mutability_state,
@@ -623,9 +624,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         return HirType::synthetic(HirTypeKind::Void);
                     }
                 };
-                if let Some(t) = type_args.first() {
-                    self.recover(self.types_compatible(t, &pointee), ());
-                }
                 HirType::synthetic(HirTypeKind::Void)
             }
 
@@ -727,7 +725,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let mutates = value_args > 0;
         let ptr_ty = self.check_expr(&args[0]);
         self.check_and_record_value_use(&args[0], &ptr_ty);
-        let pointee = match &ptr_ty.kind {
+        let _pointee = match &ptr_ty.kind {
             HirTypeKind::Ref {
                 inner, ref_kind, ..
             } => {
@@ -764,7 +762,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 return Some(t);
             }
         };
-        self.recover(self.types_compatible(&t, &pointee), ());
 
         for a in &args[1 + value_args..] {
             let ot = self.check_expr(a);

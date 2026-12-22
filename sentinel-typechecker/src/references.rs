@@ -20,7 +20,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     pub fn expr_is_dangling(&mut self, expr: &HirExpr<'a, 'bump>) -> bool {
         match expr {
             HirExpr::Ref { expr: inner, .. } => match self.find_root_local_ident(inner) {
-                Some(root_name) => match self.context.get_variable(&root_name) {
+                Some(root_name) => match self.context.get_variable(root_name) {
                     Some((_, root_type)) => {
                         !root_type.is_pointer_semantics() && !self.place_crosses_indirection(inner)
                     }
@@ -69,26 +69,27 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         expr: &HirExpr<'a, 'bump>,
     ) -> TypeCheckResult<'a, ()> {
         if let HirExpr::Ref { expr: inner, .. } = expr {
-            if let Some(root_name) = self.find_root_local_ident(inner) {
-                if let Some((_, root_type)) = self.context.get_variable(&root_name) {
-                    if !root_type.is_pointer_semantics() && !self.place_crosses_indirection(inner) {
-                        return Err(TypeErrorKind::Generic(format!(
+            if let Some(root_name) = self.find_root_local_ident(inner)
+                && let Some((_, root_type)) = self.context.get_variable(root_name)
+                && !root_type.is_pointer_semantics()
+                && !self.place_crosses_indirection(inner)
+            {
+                return Err(TypeErrorKind::Generic(format!(
                             "cannot return a pointer to local variable `{}`: its storage does not outlive this function",
                             root_name
                         )).at(self.current_span));
-                    }
-                }
             }
+
             return Ok(());
         }
 
-        if let HirExpr::Ident(name, _) = expr {
-            if self.context.is_dangling(name) {
-                return Err(TypeErrorKind::Generic(format!(
+        if let HirExpr::Ident(name, _) = expr
+            && self.context.is_dangling(name)
+        {
+            return Err(TypeErrorKind::Generic(format!(
                     "cannot return `{}`: it holds a pointer to local stack memory that does not outlive this function",
                     name
                 )).at(self.current_span));
-            }
         }
 
         Ok(())

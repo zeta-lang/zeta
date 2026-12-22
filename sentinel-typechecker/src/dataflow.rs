@@ -24,7 +24,6 @@ impl FlowState {
         }
     }
 
-    /// Mutual superset, not derived `==`: bitsets can differ in trailing zero words.
     fn same(&self, o: &Self) -> bool {
         self.init == o.init && self.mv.is_superset_of(&o.mv) && o.mv.is_superset_of(&self.mv)
     }
@@ -58,7 +57,7 @@ pub enum Effect<'a, 'bump> {
         path: Vec<StrId>,
         idx: i64,
     },
-    /// Set the node at `path` to a constant (`Whole(Initialized)` / `Whole(Maybe)`).
+    /// Set the node at `path` to a constant such as `Whole(Initialized)` or `Whole(Maybe)`.
     SetPath(LocalId, Vec<StrId>, InitNode),
 }
 
@@ -90,7 +89,6 @@ pub fn solve(
     while let Some(p) = wl.pop_front() {
         queued[p] = false;
 
-        // None = bottom. Never start from FlowState::default(): see note 3 above.
         let mut acc = (p == entry).then(|| entry_state.clone());
         for &q in &preds[p] {
             if let Some(o) = &out[q] {
@@ -106,7 +104,7 @@ pub fn solve(
         transfer(p, &mut o);
         inn[p] = Some(in_state);
 
-        if out[p].as_ref().map_or(true, |old| !old.same(&o)) {
+        if out[p].as_ref().is_none_or(|old| !old.same(&o)) {
             out[p] = Some(o);
             for &s in &succs[p] {
                 if !queued[s] {

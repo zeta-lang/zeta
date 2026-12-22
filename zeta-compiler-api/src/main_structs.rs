@@ -1,28 +1,7 @@
-use ir::hir::StrId;
-use scribe_parser::parser::ParseResult;
 use std::error::Error;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use zetaruntime::bump::GrowableBump;
-
-#[derive(Clone, Debug)]
-pub struct ModuleWithArena<'a, 'bump> {
-    pub bump: Box<GrowableBump<'bump>>,
-    pub name: StrId,
-    pub path: PathBuf,
-    pub parse_result: ParseResult<'a, 'bump>,
-    pub source: String,
-}
-
-impl<'a, 'bump> ModuleWithArena<'a, 'bump> {
-    /// SAFETY: `bump` is heap-allocated via `Box`; moving `ModuleWithArena`
-    /// afterwards only moves the pointer, not the `GrowableBump` itself, so
-    /// this reference stays valid for as long as the `Box` is kept alive.
-    pub fn bump_ref(&self) -> &'bump GrowableBump<'bump> {
-        unsafe { &*(self.bump.as_ref() as *const GrowableBump<'bump>) }
-    }
-}
 
 #[derive(Debug)]
 pub enum CompilerError<'a> {
@@ -34,7 +13,7 @@ pub enum CompilerError<'a> {
     InvalidFileName(Vec<u8>),
     ParserError(Vec<&'a str>),
     TypeCheckError,
-    FinishError(Box<dyn std::error::Error>),
+    FinishError(Box<dyn std::error::Error + Send + Sync>),
     LinkFailed,
     InvalidModuleStructure {
         package_mismatches: usize,

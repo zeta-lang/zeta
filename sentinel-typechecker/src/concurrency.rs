@@ -7,7 +7,7 @@ use ir::{
 
 use crate::{
     TypeChecker,
-    auto_traits::AutoTrait,
+    auto_interfaces::AutoInterface,
     borrow_lifetime::{CalleeConcurrency, SuspensionReport},
     naming::type_to_string,
 };
@@ -40,21 +40,21 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     }
                 }
             }
-            let traits: Vec<AutoTrait> = g
+            let interfaces: Vec<AutoInterface> = g
                 .constraints
                 .iter()
                 .filter_map(|c| {
                     let display = type_to_string(c, &self.context.string_pool);
-                    AutoTrait::from_interface_name(display.as_str())
+                    AutoInterface::from_interface_name(display.as_str())
                 })
                 .collect();
-            if traits.is_empty() {
+            if interfaces.is_empty() {
                 continue;
             }
 
             for (i, pty) in &normal {
                 if matches!(pty.kind, HirTypeKind::Generic(n) if n == g.name) {
-                    cc.auto_bounds.push((*i, traits.clone()));
+                    cc.auto_bounds.push((*i, interfaces.clone()));
                 }
             }
         }
@@ -74,9 +74,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let Some(cc) = self.callee_concurrency.get(&func.name).cloned() else {
             return;
         };
-        for (idx, traits) in &cc.auto_bounds {
+        for (idx, interfaces) in &cc.auto_bounds {
             if let Some(arg) = args.get(*idx) {
-                self.check_arg_auto_bounds(arg, traits);
+                self.check_arg_auto_bounds(arg, interfaces);
             }
         }
         for idx in &cc.static_params {
@@ -227,7 +227,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 let Some((_, ty)) = self.context.get_variable(*local) else {
                     continue;
                 };
-                if !self.implements_auto(&ty, AutoTrait::Send) {
+                if !self.implements_auto(&ty, AutoInterface::Send) {
                     self.record(TypeErrorKind::Generic(format!(
                         "async computation cannot be sent between threads: `{}` of type `{}` \
                          is held across a suspension point and is not `Send`",

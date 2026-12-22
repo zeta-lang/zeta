@@ -10,7 +10,7 @@ use ir::{
     ir_conversion::{assign_op_to_bin_op, lower_type_hir},
     layout::TargetInfo,
     span::SourceSpan,
-    ssa_ir::{BinOp, Instruction, Operand, SsaPointerKind, SsaType, Value, cast_kind},
+    ssa_ir::{BinOp, CastKind, Instruction, Operand, SsaPointerKind, SsaType, Value, cast_kind},
 };
 
 use crate::midend::{
@@ -26,9 +26,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         start: &HirExpr<'a, 'bump>,
         end: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
-        let start_v = self.lower_expr(start);
-        let end_v = self.lower_expr(end);
+        let start_v = self.lower_expr(start, span);
+        let end_v = self.lower_expr(end, span);
 
         let dest = self.current_block_data.fresh_value();
         let ty = SsaType::Tuple(vec![SsaType::Usize, SsaType::Usize]);
@@ -56,8 +57,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         expr: &&HirExpr<'a, 'bump>,
         target_type: &HirType<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
-        let mut src = self.lower_expr(expr);
+        let mut src = self.lower_expr(expr, span);
 
         let mut src_ty = self.current_block_data.value_types[&src].clone();
         let dst_ty = lower_type_hir(target_type, self.enums, self.structs);
@@ -167,7 +169,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             }
         }
 
-        let kind = cast_kind(&src_ty, &dst_ty);
+        let kind = cast_kind(&src_ty, &dst_ty, span);
 
         let dest = self.current_block_data.fresh_value();
 
@@ -182,6 +184,195 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         dest
     }
 
+    pub(crate) fn lower_coerce_expr(
+        &mut self,
+        expr: &HirExpr<'a, 'bump>,
+        kind: ir::hir::HirCoercionKind,
+        target_type: &HirType<'a, 'bump>,
+        span: SourceSpan<'a>,
+    ) -> Value {
+        let target_ssa = lower_type_hir(target_type, self.enums, self.structs);
+        match kind {
+            ir::hir::HirCoercionKind::ToNullable => {
+                if let SsaType::Nullable(inner) = &target_ssa {
+                    let v = self.lower_expr_expected(expr, inner, span);
+                    match self.value_type(v) {
+                        Some(SsaType::Null | SsaType::Nullable(_)) => v,
+                        _ => {
+                            let w = self.wrap_into_nullable(v, inner, span);
+                            // pointer-repr nullables come back as the same Value, still typed `&T`
+                            if self.value_type(w) == Some(&target_ssa) {
+                                w
+                            } else {
+                                let dest = self.new_value();
+                                self.emit(Instruction::Cast {
+                                    dest,
+                                    value: Operand::Value(w),
+                                    kind: CastKind::Bitcast,
+                                });
+                                self.current_block_data
+                                    .value_types
+                                    .insert(dest, target_ssa.clone());
+                                dest
+                            }
+                        }
+                    }
+                } else {
+                    self.lower_expr(expr, span)
+                }
+            }
+            ir::hir::HirCoercionKind::UnsizeDyn => {
+                let v = self.lower_expr(expr, span);
+                self.coerce_to_interface(v, &target_ssa, span)
+            }
+            ir::hir::HirCoercionKind::Unsize => {
+                let slice_elem = match &target_ssa {
+                    SsaType::Slice(elem) => Some((**elem).clone()),
+                    SsaType::Pointer(_, inner) => match inner.as_ref() {
+                        SsaType::Slice(elem) => Some((**elem).clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(elem_ty) = slice_elem {
+                    let arr_val = self.lower_expr(expr, span);
+                    let len_opt = match self.value_type(arr_val) {
+                        Some(SsaType::Array(_, n)) => Some(*n),
+                        Some(SsaType::Pointer(_, inner)) => match inner.as_ref() {
+                            SsaType::Array(_, n) => Some(*n),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(len) = len_opt else {
+                        return arr_val;
+                    };
+                    let data_ptr = self.as_address_word(arr_val, span);
+                    let data_ptr_ty =
+                        SsaType::Pointer(SsaPointerKind::UnsafeMut, Box::new(elem_ty.clone()));
+                    let casted_ptr = if self.value_type(data_ptr) == Some(&data_ptr_ty) {
+                        data_ptr
+                    } else {
+                        let d = self.new_value();
+                        let from = self
+                            .value_type(data_ptr)
+                            .cloned()
+                            .unwrap_or_else(|| data_ptr_ty.clone());
+                        self.emit(Instruction::Cast {
+                            dest: d,
+                            value: Operand::Value(data_ptr),
+                            kind: cast_kind(&from, &data_ptr_ty, span),
+                        });
+                        self.current_block_data
+                            .value_types
+                            .insert(d, data_ptr_ty.clone());
+                        d
+                    };
+                    let len_v = self.new_value();
+                    self.emit(Instruction::Const {
+                        dest: len_v,
+                        ty: SsaType::Usize,
+                        value: Operand::ConstInt(len as i64),
+                    });
+                    self.current_block_data
+                        .value_types
+                        .insert(len_v, SsaType::Usize);
+
+                    let fat_ty = SsaType::Tuple(vec![data_ptr_ty, SsaType::Usize]);
+                    let fat_ptr = self.new_value();
+                    self.emit(Instruction::StackAlloc {
+                        dest: fat_ptr,
+                        ty: fat_ty,
+                        count: 1,
+                    });
+                    self.current_block_data
+                        .value_types
+                        .insert(fat_ptr, target_ssa);
+                    self.emit(Instruction::StoreField {
+                        base: Operand::Value(fat_ptr),
+                        offset: 0,
+                        value: Operand::Value(casted_ptr),
+                    });
+                    self.emit(Instruction::StoreField {
+                        base: Operand::Value(fat_ptr),
+                        offset: 8,
+                        value: Operand::Value(len_v),
+                    });
+                    fat_ptr
+                } else {
+                    let arr_val = self.lower_expr(expr, span);
+                    let src_ty = self
+                        .value_type(arr_val)
+                        .cloned()
+                        .unwrap_or_else(|| target_ssa.clone());
+                    if src_ty == target_ssa {
+                        return arr_val;
+                    }
+                    let dest = self.new_value();
+                    self.emit(Instruction::Cast {
+                        dest,
+                        value: Operand::Value(arr_val),
+                        kind: cast_kind(&src_ty, &target_ssa, span),
+                    });
+                    self.current_block_data.value_types.insert(dest, target_ssa);
+                    dest
+                }
+            }
+            ir::hir::HirCoercionKind::Downgrade => {
+                let v = self.lower_expr(expr, span);
+                let src_ty = self
+                    .value_type(v)
+                    .cloned()
+                    .unwrap_or_else(|| target_ssa.clone());
+                if src_ty == target_ssa {
+                    return v;
+                }
+                let dest = self.new_value();
+                self.emit(Instruction::Cast {
+                    dest,
+                    value: Operand::Value(v),
+                    kind: cast_kind(&src_ty, &target_ssa, span),
+                });
+                self.current_block_data.value_types.insert(dest, target_ssa);
+                dest
+            }
+            ir::hir::HirCoercionKind::AutoPtr => {
+                let (addr, _) = self.lower_place_addr(expr, &span);
+                let addr = self.as_address_word(addr, span);
+                let src_ty = self
+                    .value_type(addr)
+                    .cloned()
+                    .unwrap_or_else(|| target_ssa.clone());
+                if src_ty == target_ssa {
+                    return addr;
+                }
+                let dest = self.new_value();
+                self.emit(Instruction::Cast {
+                    dest,
+                    value: Operand::Value(addr),
+                    kind: cast_kind(&src_ty, &target_ssa, span),
+                });
+                self.current_block_data.value_types.insert(dest, target_ssa);
+                dest
+            }
+            ir::hir::HirCoercionKind::NullableOwnedToRef => {
+                let v = self.lower_expr(expr, span);
+                if self.value_type(v) == Some(&target_ssa) {
+                    return v;
+                }
+                let dest = self.new_value();
+                self.emit(Instruction::Cast {
+                    dest,
+                    value: Operand::Value(v),
+                    kind: ir::ssa_ir::CastKind::Bitcast,
+                });
+                self.current_block_data.value_types.insert(dest, target_ssa);
+                dest
+            }
+            ir::hir::HirCoercionKind::NeverToAny => self.lower_expr(expr, span),
+        }
+    }
+
     pub(crate) fn lower_deref_expr(
         &mut self,
         expr: &HirExpr<'a, 'bump>,
@@ -189,7 +380,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ) -> Value {
         let ptr = match self.narrowed_field_value(expr) {
             Some(v) => v,
-            None => self.lower_expr(expr),
+            None => self.lower_expr(expr, span),
         };
 
         let dest = self.current_block_data.fresh_value();
@@ -213,18 +404,19 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         object: &HirExpr<'a, 'bump>,
         index: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
         if let HirExpr::Range {
             start,
             end,
             inclusive,
-            ..
+            span,
         } = index
         {
-            return self.lower_slice_expr(object, start, end, *inclusive);
+            return self.lower_slice_expr(object, start, end, *inclusive, *span);
         }
 
-        let (addr_v, elem_ty) = self.lower_index_addr(object, index);
+        let (addr_v, elem_ty) = self.lower_index_addr(object, index, span);
         let dest = self.current_block_data.fresh_value();
         self.emit(Instruction::Load {
             dest,
@@ -239,6 +431,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         target: &HirExpr<'a, 'bump>,
         op: AssignmentOperator,
         value: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
         if let HirExpr::Ident(name, span) = target {
             if self.is_static_name(name) {
@@ -249,7 +442,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         if matches!(op, AssignmentOperator::Assign) {
             self.record_move_if_any(value);
         }
-        let rhs = self.lower_expr(value);
+        let rhs = self.lower_expr(value, span);
 
         match target {
             HirExpr::Ident(name, span) => self.handle_ident(op, rhs, *name, *span),
@@ -266,7 +459,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             } => self.handle_field_access(op, rhs, object, *field, *span),
 
             HirExpr::Deref { expr, span } => {
-                let ptr = self.lower_expr(expr);
+                let ptr = self.lower_expr(expr, *span);
                 if matches!(op, AssignmentOperator::Assign) {
                     self.drop_old_through_reference(ptr, expr, *span);
                 }
@@ -282,8 +475,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     panic!("Cannot assign a range of elements in a slice/array at {span}.")
                 }
 
-                let idx_v = self.lower_expr(index);
-                let (base_ptr, elem_ty, slice_len) = self.lower_index_base_len(object);
+                let idx_v = self.lower_expr(index, *span);
+                let (base_ptr, elem_ty, slice_len) = self.lower_index_base_len(object, *span);
                 if let Some(len_operand) = slice_len {
                     self.emit_bounds_check(Operand::Value(idx_v), len_operand, false);
                 }
@@ -333,7 +526,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         let val = rhs;
                         let elem_drop_kind = self.drop_kind_for_ssa_type(&elem_ty, object);
                         if elem_drop_kind.is_droppable() {
-                            let base_val = self.lower_expr(object);
+                            let base_val = self.lower_expr(object, *span);
                             let base_ty =
                                 self.current_block_data.value_types.get(&base_val).cloned();
                             let container =
@@ -447,10 +640,14 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         dest
     }
 
-    pub(crate) fn lower_expr_as_receiver_raw(&mut self, object: &HirExpr<'a, 'bump>) -> Value {
+    pub(crate) fn lower_expr_as_receiver_raw(
+        &mut self,
+        object: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
+    ) -> Value {
         if let HirExpr::Deref { expr, .. } = object {
-            let p = self.lower_expr(expr);
-            return self.auto_unwrap_receiver(p);
+            let p = self.lower_expr(expr, span);
+            return self.auto_unwrap_receiver(p, span);
         }
 
         if let HirExpr::Ident(name, _) = object {
@@ -487,15 +684,19 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         {
             let (addr, field_ty) = self.lower_field_addr(base_obj, *field, span);
             let recv = self.load_through_pointer_field(addr, &field_ty);
-            return self.auto_unwrap_receiver(recv);
+            return self.auto_unwrap_receiver(recv, *span);
         }
-        let v = self.lower_expr(object);
-        self.auto_unwrap_receiver(v)
+        let v = self.lower_expr(object, span);
+        self.auto_unwrap_receiver(v, span)
     }
 
-    pub(crate) fn lower_expr_as_receiver(&mut self, object: &HirExpr<'a, 'bump>) -> Value {
-        let v = self.lower_expr_as_receiver_raw(object);
-        self.canonicalize_receiver(v)
+    pub(crate) fn lower_expr_as_receiver(
+        &mut self,
+        object: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
+    ) -> Value {
+        let v = self.lower_expr_as_receiver_raw(object, span);
+        self.canonicalize_receiver(v, span)
     }
 
     fn drop_old_through_reference(
@@ -523,7 +724,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
     }
 
-    pub(crate) fn canonicalize_receiver(&mut self, v: Value) -> Value {
+    pub(crate) fn canonicalize_receiver(&mut self, v: Value, span: SourceSpan<'a>) -> Value {
         match self.value_type(v).cloned() {
             Some(SsaType::Owned(inner)) if !matches!(*inner, SsaType::Slice(_)) => {
                 let ptr_ty = SsaType::Pointer(ir::ssa_ir::SsaPointerKind::UnsafeMut, inner);
@@ -531,7 +732,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 self.emit(Instruction::Cast {
                     dest,
                     value: Operand::Value(v),
-                    kind: cast_kind(&ptr_ty, &ptr_ty),
+                    kind: cast_kind(&ptr_ty, &ptr_ty, span),
                 });
                 self.current_block_data.value_types.insert(dest, ptr_ty);
                 dest
@@ -618,11 +819,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         expr: &HirExpr<'a, 'bump>,
         field_ty: &SsaType,
+        span: SourceSpan<'a>,
     ) -> FieldInitVal {
         match expr {
             HirExpr::Null(_) => FieldInitVal::Null,
             HirExpr::Uninit { .. } => FieldInitVal::Uninit,
-            other => FieldInitVal::Val(self.lower_expr_expected(other, field_ty)),
+            other => FieldInitVal::Val(self.lower_expr_expected(other, field_ty, span)),
         }
     }
 
@@ -632,15 +834,16 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         offset: usize,
         field_ty: &SsaType,
         init: FieldInitVal,
+        span: SourceSpan<'a>,
     ) {
         match init {
             FieldInitVal::Uninit => {}
             FieldInitVal::Null => self.store_null_field(base, offset, field_ty),
-            FieldInitVal::Val(v) => self.store_field_value(base, offset, field_ty, v),
+            FieldInitVal::Val(v) => self.store_field_value(base, offset, field_ty, v, span),
         }
     }
 
-    fn as_address_word(&mut self, v: Value) -> Value {
+    fn as_address_word(&mut self, v: Value, span: SourceSpan<'a>) -> Value {
         match self.value_type(v).cloned() {
             Some(ty) if Self::is_aggregate_ssa_type(&ty) => {
                 let ptr_ty = SsaType::Pointer(ir::ssa_ir::SsaPointerKind::UnsafeMut, Box::new(ty));
@@ -648,7 +851,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 self.emit(Instruction::Cast {
                     dest,
                     value: Operand::Value(v),
-                    kind: cast_kind(&ptr_ty, &ptr_ty),
+                    kind: cast_kind(&ptr_ty, &ptr_ty, span),
                 });
                 self.current_block_data.value_types.insert(dest, ptr_ty);
                 dest
@@ -657,8 +860,14 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
     }
 
-    pub(crate) fn store_ref_field_value(&mut self, base: Value, offset: usize, addr: Value) {
-        let addr = self.as_address_word(addr);
+    pub(crate) fn store_ref_field_value(
+        &mut self,
+        base: Value,
+        offset: usize,
+        addr: Value,
+        span: SourceSpan<'a>,
+    ) {
+        let addr = self.as_address_word(addr, span);
         self.emit(Instruction::StoreField {
             base: Operand::Value(base),
             offset,
@@ -672,6 +881,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         offset: usize,
         field_ty: &SsaType,
         val: Value,
+        span: SourceSpan<'a>,
     ) {
         if matches!(field_ty, SsaType::Pointer(_, _))
             && matches!(
@@ -681,10 +891,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         | SsaType::Enum { .. }
                         | SsaType::Tuple(_)
                         | SsaType::Array(..)
+                        | SsaType::Interface(..)
                 )
             )
         {
-            self.store_ref_field_value(base, offset, val);
+            self.store_ref_field_value(base, offset, val, span);
             return;
         }
         if let SsaType::Nullable(inner) = field_ty {
@@ -713,13 +924,13 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                             + ir::layout::nullable_payload_offset(inner, target)
                                 .unwrap_or_else(|e| panic!("nullable payload offset: {:?}", e));
                         self.store_const_u8(base, offset, 1);
-                        self.store_field_value(base, payload_offset, inner, val);
+                        self.store_field_value(base, payload_offset, inner, val, span);
                     }
                 }
             } else {
                 // pointer-optimized: the bits are the pointer (or 0)
-                let val = self.as_address_word(val);
-                let val = self.retype_nullable_ptr_bits(val, field_ty);
+                let val = self.as_address_word(val, span);
+                let val = self.retype_nullable_ptr_bits(val, field_ty, span);
                 self.emit(Instruction::StoreField {
                     base: Operand::Value(base),
                     offset,
@@ -759,7 +970,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         if matches!(
             field_ty,
-            SsaType::User(..) | SsaType::Enum { .. } | SsaType::Tuple(_) | SsaType::Array(..)
+            SsaType::User(..)
+                | SsaType::Enum { .. }
+                | SsaType::Tuple(_)
+                | SsaType::Array(..)
+                | SsaType::Interface(..)
         ) {
             let size = ir::layout::sizeof_ssa(field_ty, TargetInfo { ptr_bytes: 8 })
                 .expect("store_field_value: aggregate has no known size");
@@ -816,7 +1031,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     }
 
     pub(crate) fn is_static_name(&self, name: &StrId) -> bool {
-        !self.var_map.contains_key(name) && self.registry.statics.borrow().contains_key(name)
+        !self.var_map.contains_key(name) && self.registry.statics.read().unwrap().contains_key(name)
     }
 
     pub(crate) fn lower_static_assign(
@@ -829,13 +1044,13 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ) -> Value {
         let (addr, ty) = self.lower_static_addr(name).expect("static vanished");
         if !matches!(op, AssignmentOperator::Assign) {
-            let rhs = self.lower_expr(value);
+            let rhs = self.lower_expr(value, span);
             return self.handle_deref_assign(addr, rhs, op); // load, binop, store
         }
         self.record_move_if_any(value);
         self.narrowed_fields.retain(|(root, _), _| *root != name);
         // Evaluate the new value BEFORE dropping the old one.
-        let init = self.lower_init_operand(value, &ty);
+        let init = self.lower_init_operand(value, &ty, span);
 
         let flag_name = ir::registry::global_registry::static_flag_name(&self.context, name);
         if let Some((flag, _)) = self.lower_static_addr(flag_name) {
@@ -851,12 +1066,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             FieldInitVal::Val(v) => *v,
             _ => addr,
         };
-        self.store_init(addr, 0, &ty, init); // Uninit => no store
+        self.store_init(addr, 0, &ty, init, span); // Uninit => no store
         result
     }
 
-    pub(super) fn expr_key(e: &HirExpr<'_, '_>) -> usize {
-        e as *const _ as usize
+    pub(super) fn expr_key(expr: &HirExpr<'_, '_>) -> usize {
+        expr as *const _ as usize
     }
 
     /// `foo().a.b` -> returns the call node, with `out = [a, b]`.
@@ -923,6 +1138,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         object: &HirExpr<'a, 'bump>,
         field: StrId,
         for_move: bool,
+        span: SourceSpan<'a>,
     ) -> Option<TempPlace> {
         let mut path = Vec::new();
         let call = Self::temp_place_path(object, field, &mut path)?;
@@ -930,7 +1146,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         if self.expr_overrides.contains_key(&key) {
             return None;
         }
-        let v = self.lower_expr(call);
+        let v = self.lower_expr(call, span);
         self.expr_overrides.insert(key, v);
 
         let owned = self.owned_call_results.get(&v).copied();
@@ -950,7 +1166,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             // since an inline aggregate would be carried by address into freed memory
             (Some(CallOwn::Callee(_)), true) => root_struct
                 .and_then(|r| self.chain_final_type(r, &path))
-                .map_or(false, |t| Self::is_plain_scalar(&t)),
+                .is_some_and(|t| Self::is_plain_scalar(&t)),
         };
         let tmp = if adopt {
             self.adopt_call_temp(call, v)

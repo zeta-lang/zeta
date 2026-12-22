@@ -2,22 +2,20 @@ package zeta::utils::hash_map;
 
 import zeta::alloc::allocator.Allocator;
 import zeta::utils::mallocator.Mallocator;
-import zeta::lang::traits.Hash;
-import zeta::lang::traits.PartialEq;
 
-struct Entry<K, V> {
+Entry<K, V> :: struct {
     key: K,
     value: V,
     next: ?^Entry<K, V>,
-}
+};
 
-public struct HashMap<K: Hash + PartialEq, V, A: Allocator = Mallocator> {
+public HashMap<K: Hash + PartialEq, V, A: Allocator + Clone = Mallocator> :: struct {
     buckets: ^this.alloc []?^Entry<K, V>,
     alloc: A,
-}
+};
 
-impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
-    public func new(): HashMap<K, V, Mallocator> {
+impl<K: Hash + PartialEq, V, A: Allocator + Clone = Mallocator> HashMap<K, V, A> {
+    public new :: func(): HashMap<K, V, Mallocator> {
         let alloc: Mallocator = Mallocator {};
 
         return HashMap<K, V, Mallocator> {
@@ -26,7 +24,7 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
         };
     }
 
-    public func with_capacity(capacity: usize): HashMap<K, V, Mallocator> {
+    public with_capacity :: func(capacity: usize): HashMap<K, V, Mallocator> {
         let alloc: Mallocator = Mallocator {};
 
         let bucket_count: usize =
@@ -42,14 +40,14 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
         };
     }
 
-    public func new_in(alloc: A): HashMap<K, V, A> {
+    public new_in :: func(alloc: A): HashMap<K, V, A> {
         return HashMap<K, V, A> {
             buckets: alloc.calloc<?^Entry<K, V>>(16),
             alloc,
         };
     }
 
-    public func with_capacity_in(capacity: usize, alloc: A): HashMap<K, V, A> {
+    public with_capacity_in :: func(capacity: usize, alloc: A): HashMap<K, V, A> {
         let bucket_count: usize =
             if (capacity < 1) {
                 1
@@ -63,19 +61,19 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
         };
     }
 
-    public func len(&this): usize {
+    public len :: func(&this): usize {
         return this.buckets.len;
     }
 
-    public func cap(&this): usize {
+    public cap :: func(&this): usize {
         return this.buckets.cap;
     }
 
-    public func is_empty(&this): bool {
+    public is_empty :: func(&this): bool {
         return this.buckets.len == 0;
     }
 
-    public func insert(&mut this, key: K, value: V): ?V {
+    public insert :: func(&mut this, key: K, value: V): ?V {
         let bucket_count: usize = this.buckets.cap;
         let index: usize = key.hash() % bucket_count;
 
@@ -133,7 +131,7 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
         return null;
     }
 
-    public func get(&this, key: &K): ?&V {
+    public get :: func(&this, key: &K): ?&V {
         let index: usize = key.hash() % this.buckets.cap;
         let current: ?&Entry<K, V> = unsafe { &this.buckets[index] };
 
@@ -160,9 +158,9 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
         }
     }
 
-    public func get_mut(&mut this, key: &K): ?&mut V {
+    public get_mut :: func(&mut this, key: &K): ?&mut V {
         let index: usize = key.hash() % this.buckets.cap;
-        let current: ?&mut Entry<K, V> = &mut this.buckets[index];
+        let current: ?&mut Entry<K, V> = unsafe { &mut this.buckets[index] };
 
         match (current) {
             case null -> {
@@ -179,7 +177,7 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
                             return null;
                         },
                         case next_node -> {
-                            node = &mut next_node;
+                            node = &mut *next_node;
                         }
                     }
                 }
@@ -187,11 +185,11 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
         }
     }
 
-    public func contains_key(&this, key: &K): bool {
+    public contains_key :: func(&this, key: &K): bool {
         return this.get(key) != null;
     }
 
-    public func remove(&mut this, key: &K): ?V {
+    public remove :: func(&mut this, key: &K): ?V {
         let index: usize = key.hash() % this.buckets.cap;
 
         let current: ?^Entry<K, V> = $replace(this.buckets[index], null);
@@ -237,7 +235,7 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
         }
     }
 
-    public func clear(&mut this) {
+    public clear :: func(&mut this) {
         let bucket_count: usize = this.buckets.cap;
 
         for (let mut i: usize = 0; i < bucket_count; i += 1) {
@@ -268,7 +266,7 @@ impl<K: Hash + PartialEq, V, A: Allocator = Mallocator> HashMap<K, V, A> {
         }
     }
 
-    public func grow(&mut this) {
+    public grow :: func(&mut this) {
         let old_bucket_count: usize = this.buckets.cap;
 
         let new_bucket_count: usize =

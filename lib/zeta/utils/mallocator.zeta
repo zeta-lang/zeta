@@ -2,10 +2,10 @@ package zeta::utils::mallocator;
 
 import zeta::libc;
 
-struct RawMallocator {}
+RawMallocator :: struct {};
 
 impl RawMallocator by RawAllocator {
-    unsafe func alloc_raw(
+    alloc_raw :: unsafe func(
         &this,
         size: usize,
         align: usize
@@ -13,7 +13,7 @@ impl RawMallocator by RawAllocator {
         return libc.malloc(size) as [*]mut u8;
     }
 
-    unsafe func calloc_raw(
+    calloc_raw :: unsafe func(
         &this,
         count: usize,
         size: usize,
@@ -22,7 +22,7 @@ impl RawMallocator by RawAllocator {
         return libc.calloc(count, size) as [*]mut u8;
     }
 
-    unsafe func realloc_raw(
+    realloc_raw :: unsafe func(
         &this,
         ptr: [*]mut u8,
         old_size: usize,
@@ -32,7 +32,7 @@ impl RawMallocator by RawAllocator {
         return libc.realloc(ptr as [*]mut void, new_size) as [*]mut u8;
     }
 
-    unsafe func free_raw(
+    free_raw :: unsafe func(
         &this,
         ptr: [*]mut u8,
         size: usize,
@@ -42,10 +42,10 @@ impl RawMallocator by RawAllocator {
     }
 }
 
-public struct Mallocator {}
+public Mallocator :: struct {};
 
 impl Mallocator by Clone {
-    func clone(&this): Mallocator {
+    clone :: func(&this): Mallocator {
         return Mallocator {};
     }
 }
@@ -56,7 +56,7 @@ unsafe impl Mallocator by Send {}
 unsafe impl Mallocator by Sync {}
 
 impl Mallocator by Allocator {
-    func alloc<T>(&this): ^T {
+    alloc<T> :: func(&this): ^T {
         let ptr: [*]mut u8 = unsafe {
             this.alloc_raw(
                 $sizeof<T>(),
@@ -67,14 +67,14 @@ impl Mallocator by Allocator {
         return $own(ptr as [*]mut T, this);
     }
 
-    func calloc<T>(&this, count: usize): ^[]T {
+    calloc<T> :: func(&this, count: usize): ^[]T {
         let ptr: [*]mut u8 = unsafe {
             this.calloc_raw(count, $sizeof<T>(), $alignof<T>())
         };
         return $own(ptr as [*]mut T, this, 0, count);
     }
 
-    func realloc<T>(&this, value: ^[]T, new_capacity: usize): ^[]T {
+    realloc<T> :: func(&this, value: ^[]T, new_capacity: usize): ^[]T {
         let ptr: [*]mut u8 = unsafe {
             this.realloc_raw(
                 value as [*]mut u8,
@@ -86,13 +86,13 @@ impl Mallocator by Allocator {
         return $own(ptr as [*]mut T, this, value.len, new_capacity);
     }
 
-    func new<T>(&this, value: T): ^T {
+    new<T> :: func(&this, value: T): ^T {
         let ptr: ^T = this.alloc<T>();
         *ptr = value;
         return ptr;
     }
 
-    func free<T>(&this, value: ^T) {
+    free<T> :: func(&this, value: ^T) {
         unsafe {
             this.free_raw(
                 value as [*]mut u8,
@@ -102,7 +102,7 @@ impl Mallocator by Allocator {
         }
     }
 
-    func free_slice<T>(
+    free_slice<T> :: func(
         &this,
         value: ^[]T,
         capacity: usize
@@ -116,7 +116,7 @@ impl Mallocator by Allocator {
         }
     }
 
-    unsafe func alloc_raw(
+    alloc_raw :: unsafe func(
         &this,
         size: usize,
         align: usize
@@ -124,7 +124,7 @@ impl Mallocator by Allocator {
         return libc.malloc(size) as [*]mut u8;
     }
 
-    unsafe func calloc_raw(
+    calloc_raw :: unsafe func(
         &this,
         count: usize,
         size: usize,
@@ -133,7 +133,7 @@ impl Mallocator by Allocator {
         return libc.calloc(count, size) as [*]mut u8;
     }
 
-    unsafe func realloc_raw(
+    realloc_raw :: unsafe func(
         &this,
         ptr: [*]mut u8,
         old_size: usize,
@@ -143,7 +143,7 @@ impl Mallocator by Allocator {
         return libc.realloc(ptr as [*]mut void, new_size) as [*]mut u8;
     }
 
-    unsafe func free_raw(
+    free_raw :: unsafe func(
         &this,
         ptr: [*]mut u8,
         size: usize,

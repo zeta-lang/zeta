@@ -1,8 +1,9 @@
 use crate::errors::error::{DiagnosticError, ParseErrorKind};
 use crate::hir::StrId;
+use crate::ir_hasher::FpHasher;
 use crate::span::SourceSpan;
 use std::fmt;
-use zetaruntime::bump::GrowableBump;
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Token<'a> {
@@ -11,37 +12,68 @@ pub struct Token<'a> {
     pub span: SourceSpan<'a>,
 }
 
-#[derive(Clone, Copy)]
-pub struct Tokens<'a, 'bump> {
-    pub slice: &'bump [Token<'a>],
+#[derive(Clone)]
+pub struct Tokens<'a> {
+    pub tokens: Vec<Token<'a>>,
 }
 
-impl<'a, 'bump> Tokens<'a, 'bump> {
-    pub fn new(bump: &'bump GrowableBump<'bump>, tokens: Vec<Token<'a>>) -> Self {
-        let slice = bump.alloc_slice(&tokens);
-        Self { slice }
+impl<'a> Tokens<'a> {
+    pub fn new(tokens: Vec<Token<'a>>) -> Self {
+        Self { tokens }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.slice.len()
+        self.tokens.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
     }
 
     #[inline]
     pub fn get(&self, i: usize) -> Token<'a> {
-        self.slice[i]
+        self.tokens[i]
+    }
+
+    pub fn stable_hash_range(&self, range: Range<usize>, h: &mut FpHasher) {
+        for tok in &self.tokens[range] {
+            if matches!(tok.kind, TokenKind::LineComment | TokenKind::DocComment) {
+                continue;
+            }
+            h.u8(tok.kind.stable_tag());
+            match tok.text {
+                Some(id) => {
+                    h.u8(1);
+                    h.str(id.as_str());
+                }
+                None => h.u8(0),
+            }
+        }
+    }
+
+    pub fn stable_hash(&self, h: &mut FpHasher) {
+        self.stable_hash_range(0..self.tokens.len(), h);
+    }
+}
+
+impl TokenKind {
+    #[inline]
+    pub fn stable_tag(self) -> u8 {
+        self as u8
     }
 }
 
 #[derive(Clone)]
-pub struct Cursor<'a, 'bump> {
-    tokens: &'bump Tokens<'a, 'bump>,
+pub struct Cursor<'a> {
+    tokens: Tokens<'a>,
     index: usize,
 }
 
-impl<'a, 'bump> Cursor<'a, 'bump> {
+impl<'a> Cursor<'a> {
     #[inline]
-    pub fn new(tokens: &'bump Tokens<'a, 'bump>, index: usize) -> Self {
+    pub fn new(tokens: Tokens<'a>, index: usize) -> Self {
         Self { tokens, index }
     }
 
@@ -137,12 +169,7 @@ impl<'a, 'bump> Cursor<'a, 'bump> {
                 let text = match tok.text {
                     Some(t) => t,
                     _ => {
-                        return Err(DiagnosticError {
-                            kind: ParseErrorKind::EmptyString,
-                            span: tok.span,
-                            context: vec![],
-                            notes: vec![],
-                        });
+                        return Err(DiagnosticError::new(ParseErrorKind::EmptyString, tok.span));
                     }
                 };
 
@@ -150,24 +177,20 @@ impl<'a, 'bump> Cursor<'a, 'bump> {
                 Ok((text, tok.span))
             }
 
-            TokenKind::EOF => Err(DiagnosticError {
-                kind: ParseErrorKind::UnexpectedEOF {
+            TokenKind::EOF => Err(DiagnosticError::new(
+                ParseErrorKind::UnexpectedEOF {
                     expected: Some(TokenKind::String),
                 },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            }),
+                tok.span,
+            )),
 
-            _ => Err(DiagnosticError {
-                kind: ParseErrorKind::UnexpectedToken {
+            _ => Err(DiagnosticError::new(
+                ParseErrorKind::UnexpectedToken {
                     expected: TokenKind::String,
                     found: tok.kind,
                 },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            }),
+                tok.span,
+            )),
         }
     }
 
@@ -232,21 +255,17 @@ impl<'a, 'bump> Cursor<'a, 'bump> {
             self.advance();
             Ok(tok)
         } else {
-            Err(DiagnosticError {
-                kind: if tok.kind == TokenKind::EOF {
-                    ParseErrorKind::UnexpectedEOF {
-                        expected: Some(kind),
-                    }
-                } else {
-                    ParseErrorKind::UnexpectedToken {
-                        expected: kind,
-                        found: tok.kind,
-                    }
-                },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            })
+            let kind = if tok.kind == TokenKind::EOF {
+                ParseErrorKind::UnexpectedEOF {
+                    expected: Some(kind),
+                }
+            } else {
+                ParseErrorKind::UnexpectedToken {
+                    expected: kind,
+                    found: tok.kind,
+                }
+            };
+            Err(DiagnosticError::new(kind, tok.span))
         }
     }
 
@@ -263,26 +282,20 @@ impl<'a, 'bump> Cursor<'a, 'bump> {
             self.advance();
             Ok(tok)
         } else {
-            Err(DiagnosticError {
-                kind: if tok.kind == TokenKind::EOF {
-                    ParseErrorKind::UnexpectedEOF {
-                        expected: Some(kind),
-                    }
-                } else {
-                    ParseErrorKind::UnexpectedTokens {
-                        expected: vec![kind, or],
-                        found: tok.kind,
-                    }
-                },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            })
+            let kind = if tok.kind == TokenKind::EOF {
+                ParseErrorKind::UnexpectedEOF {
+                    expected: Some(kind),
+                }
+            } else {
+                ParseErrorKind::UnexpectedTokens {
+                    expected: vec![kind, or],
+                    found: tok.kind,
+                }
+            };
+            Err(DiagnosticError::new(kind, tok.span))
         }
     }
 
-    /// Advance past an identifier token and return `(StrId, SourceSpan)`, or
-    /// return a `DiagnosticError` if the next token is not an identifier.
     #[inline]
     pub fn expect_ident(&mut self) -> Result<(StrId, SourceSpan<'a>), DiagnosticError<'a>> {
         let tok = self.peek_token();
@@ -291,44 +304,33 @@ impl<'a, 'bump> Cursor<'a, 'bump> {
                 let text = match tok.text {
                     Some(t) if !t.is_empty() => t,
                     _ => {
-                        return Err(DiagnosticError {
-                            kind: ParseErrorKind::EmptyIdent,
-                            span: tok.span,
-                            context: vec![],
-                            notes: vec![],
-                        });
+                        return Err(DiagnosticError::new(ParseErrorKind::EmptyIdent, tok.span));
                     }
                 };
                 self.advance();
                 Ok((text, tok.span))
             }
-            TokenKind::EOF => Err(DiagnosticError {
-                kind: ParseErrorKind::UnexpectedEOF {
+            TokenKind::EOF => Err(DiagnosticError::new(
+                ParseErrorKind::UnexpectedEOF {
                     expected: Some(TokenKind::Ident),
                 },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            }),
-            _ => Err(DiagnosticError {
-                kind: ParseErrorKind::UnexpectedToken {
+                tok.span,
+            )),
+            _ => Err(DiagnosticError::new(
+                ParseErrorKind::UnexpectedToken {
                     expected: TokenKind::Ident,
                     found: tok.kind,
                 },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            }),
+                tok.span,
+            )),
         }
     }
 
-    /// Checkpoint the current position for later backtracking.
     #[inline]
     pub fn pos(&self) -> usize {
         self.index
     }
 
-    /// Rewind to a previously saved `pos()`.
     #[inline]
     pub fn reset(&mut self, pos: usize) {
         self.index = pos;

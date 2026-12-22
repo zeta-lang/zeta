@@ -1,10 +1,13 @@
 use crate::midend::copy_analysis::drop_glue::DropGlueRegistry;
 use crate::midend::copy_analysis::drop_tracking::DropMoveState;
 use crate::midend::ir::block_data::CurrentBlockData;
+use crate::midend::ir::mir_lowering::const_table::ConstTable;
 use crate::midend::ir::mir_lowering::lowerer::fun_name;
-use codex_dependency_graph::DepGraph;
+
+use codex_dependency_graph::incremental::GraphDb;
+use ir::graph_ids::ModuleId;
 use ir::hir::{
-    self, DropKind, HirEnum, HirStruct, HirType, HirTypeKind, ProvenanceAnnotation, StrId,
+    self, DropKind, HirEnum, HirExpr, HirStruct, HirType, HirTypeKind, ProvenanceAnnotation, StrId,
 };
 use ir::hir_utils::type_suffix_with_pool;
 use ir::ir_conversion::lower_type_hir;
@@ -16,26 +19,51 @@ use ir::ssa_ir::{
 };
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
-use zetaruntime::bump::GrowableBump;
+use std::sync::{Arc, RwLock};
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::intern_fmt;
 use zetaruntime::string_pool::StringPool;
 
 pub trait AllocatorResolver {
     fn resolve_root(&mut self, root: &hir::ProvenanceRoot) -> Value;
-    fn lower_global_ref(&mut self, _module_idx: usize, _name: StrId) -> StrId {
+    fn lower_global_ref(&mut self, _module_idx: ModuleId, _name: StrId) -> StrId {
         panic!("lower_global_ref not supported by this allocator resolver");
+    }
+
+    fn resolve_const_usize(
+        &self,
+        expr: &HirExpr<'_, '_>,
+        _constants: &ConstTable,
+    ) -> Option<usize> {
+        match expr {
+            HirExpr::Number(n, _) => usize::try_from(*n).ok(),
+
+            _ => None,
+        }
     }
 }
 
-pub struct FnAllocatorResolver<'r> {
-    pub var_map: &'r HashMap<StrId, Value>,
-    pub context: Arc<StringPool>,
-    pub dep_graph: &'r RefCell<DepGraph>,
+pub fn const_array_len(
+    resolver: &dyn AllocatorResolver,
+    len: &HirExpr<'_, '_>,
+    constants: &ConstTable,
+) -> usize {
+    resolver.resolve_const_usize(len, constants).unwrap_or_else(|| {
+        panic!(
+            "array length must be a compile-time constant (an integer literal or a `const`) until \
+             `comptime` is implemented, found `{}`",
+            len
+        )
+    })
 }
 
-impl<'r> AllocatorResolver for FnAllocatorResolver<'r> {
+pub struct FnAllocatorResolver<'r, 'a, 'bump> {
+    pub var_map: &'r HashMap<StrId, Value>,
+    pub context: Arc<StringPool>,
+    pub dep_graph: &'r RefCell<GraphDb<'a, 'bump>>,
+}
+
+impl<'r, 'a, 'bump> AllocatorResolver for FnAllocatorResolver<'r, 'a, 'bump> {
     fn resolve_root(&mut self, root: &hir::ProvenanceRoot) -> Value {
         match root {
             hir::ProvenanceRoot::Var(name) => *self.var_map.get(name).unwrap_or_else(|| {
@@ -66,23 +94,25 @@ impl<'r> AllocatorResolver for FnAllocatorResolver<'r> {
         }
     }
 
-    fn lower_global_ref(&mut self, module_idx: usize, name: StrId) -> StrId {
-        let pkg = self.dep_graph.borrow().get_module_package(module_idx);
-        let segments: Vec<StrId> = match pkg {
-            Some(pkg) => {
-                let pkg_str = self.context.resolve_string(&pkg);
-                pkg_str
-                    .split("::")
-                    .map(|s| StrId(self.context.intern(s)))
-                    .collect()
+    fn resolve_const_usize(&self, expr: &HirExpr<'_, '_>, constants: &ConstTable) -> Option<usize> {
+        match expr {
+            HirExpr::Number(n, _) => usize::try_from(*n).ok(),
+            HirExpr::ModuleAccess(access) => {
+                let dep_graph = self.dep_graph.borrow();
+                let module_idx = dep_graph.get_graph().resolve_module_path(access.path)?;
+                let decl = constants.resolve_bare(module_idx, access.member)?;
+                self.resolve_const_usize(&decl.1, constants)
             }
-            None => Vec::new(),
-        };
-        crate::optimized_string_buffering::build_module_scoped_name(
-            &segments,
+            _ => None,
+        }
+    }
+
+    fn lower_global_ref(&mut self, module_idx: ModuleId, name: StrId) -> StrId {
+        self.dep_graph.borrow().get_graph().mangle_free_function_id(
+            module_idx,
             name,
-            None,
-            self.context.clone(),
+            false,
+            &self.context,
         )
     }
 }
@@ -100,7 +130,7 @@ impl<'r> AllocatorResolver for ThisRebased<'r> {
         }
     }
 
-    fn lower_global_ref(&mut self, module_idx: usize, name: StrId) -> StrId {
+    fn lower_global_ref(&mut self, module_idx: ModuleId, name: StrId) -> StrId {
         self.inner.lower_global_ref(module_idx, name)
     }
 }
@@ -124,11 +154,10 @@ pub struct OwnedChain<'a, 'bump> {
 pub enum ChainAlloc<'bump> {
     /// Type carried `?^Node` with a provenance annotation.
     Annotated(ProvenanceAnnotation<'bump>),
-    /// No annotation: use the containing struct's allocator field (`this.<field>`).
+    /// No annotation so use the containing struct's allocator field, e.g. `this.<field>`.
     Field(StrId),
 }
 
-/// `?^S` / `^S` -> (S as a HirType, S's name, allocator annotation)
 pub fn owned_link_parts<'a, 'bump>(
     ty: &HirType<'a, 'bump>,
 ) -> Option<(
@@ -150,8 +179,6 @@ pub fn owned_link_parts<'a, 'bump>(
 }
 
 /// The single field of `node` that owns another `node` (`next: ?^Node<T>`).
-/// `None` if there isn't exactly one. Two self-links means a tree, which
-/// needs a worklist rather than a simple loop, so it is not handled here.
 pub fn self_link_of<'a, 'bump>(
     structs: &HashMap<StrId, HirStruct<'a, 'bump>>,
     node: StrId,
@@ -284,10 +311,11 @@ pub struct DropEmitter<'x, 'a, 'bump, 'f> {
     pub enums: &'x HashMap<StrId, HirEnum<'a, 'bump>>,
     pub allocator_kind: &'x HashMap<StrId, AllocatorKind>,
     pub glue_registry: &'x DropGlueRegistry,
-    pub instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    pub instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
-    pub bump: &'bump GrowableBump<'bump>,
+    pub instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    pub instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+    pub bump: &'bump GrowableAtomicBump<'bump>,
     pub move_prefix: Vec<StrId>,
+    pub constants: &'x ConstTable<'a, 'bump>,
 }
 
 impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
@@ -300,9 +328,10 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
         enums: &'x HashMap<StrId, HirEnum<'a, 'bump>>,
         allocator_kind: &'x HashMap<StrId, AllocatorKind>,
         glue_registry: &'x DropGlueRegistry,
-        instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
-        bump: &'bump GrowableBump<'bump>,
+        instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        constants: &'x ConstTable<'a, 'bump>,
     ) -> Self {
         Self {
             current_block_data,
@@ -317,6 +346,7 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
             instantiated_struct_methods,
             bump,
             move_prefix: Vec::default(),
+            constants,
         }
     }
 
@@ -555,7 +585,8 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
 
         let from_instantiated = self
             .instantiated_struct_methods
-            .borrow()
+            .read()
+            .unwrap()
             .get(&struct_name)
             .and_then(|m| m.get(&method_id))
             .copied();
@@ -565,7 +596,12 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
 
         let suffix = type_suffix_with_pool(self.context.clone(), ty);
 
-        if let Some(&concrete) = self.instantiated_functions.borrow().get(&(base, suffix)) {
+        if let Some(&concrete) = self
+            .instantiated_functions
+            .read()
+            .unwrap()
+            .get(&(base, suffix))
+        {
             return concrete;
         }
 
@@ -824,7 +860,7 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
 
         let partial_move = track_partial_moves
             && owner.is_some()
-            && drop_state.map_or(false, |ds| ds.has_any_field_moves(owner.unwrap()));
+            && drop_state.is_some_and(|ds| ds.has_any_field_moves(owner.unwrap()));
 
         match pointee {
             DropKind::Array {
@@ -832,7 +868,7 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
                 element_ty,
                 len,
             } => {
-                self.emit_array_drop(element, element_ty, *len, ptr_val, resolver, span);
+                self.emit_array_drop(element, element_ty, len, ptr_val, resolver, span);
                 self.emit_free_raw_call(alloc_val, alloc_cls_name, pointee_ty, ptr_val);
             }
             DropKind::Nullable {
@@ -1001,7 +1037,7 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
                 element_ty,
                 len,
             } => {
-                self.emit_array_drop(element, element_ty, *len, val, resolver, span);
+                self.emit_array_drop(element, element_ty, len, val, resolver, span);
             }
             DropKind::Type(struct_name) => {
                 self.emit_struct_drop(*struct_name, val, owner, drop_state, resolver, span);
@@ -1172,7 +1208,7 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
         self.emit(Instruction::Cast {
             dest: payload,
             value: Operand::Value(val),
-            kind: cast_kind(&inner_ssa, &inner_ssa),
+            kind: cast_kind(&inner_ssa, &inner_ssa, span),
         });
         self.current_block_data
             .value_types
@@ -1192,18 +1228,18 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
         self.emit_element_drop_tracked(kind, elem_addr, None, None, resolver, span);
     }
 
-    /// Drop every element of an inline `[N]T`. `array_addr` is the address of the array
-    /// (a stack local, a field address, or the pointee of an owned pointer).
+    /// Drop every element of an inline `[N]T`
     pub fn emit_array_drop<R: AllocatorResolver>(
         &mut self,
         element: &DropKind<'a, 'bump>,
         element_ty: &HirType<'a, 'bump>,
-        len: usize,
+        len: &HirExpr<'a, 'bump>,
         array_addr: Value,
         resolver: &mut R,
         span: SourceSpan<'a>,
     ) {
         const UNROLL_MAX: usize = 8;
+        let len = const_array_len(&*resolver, len, self.constants);
         if len == 0 || !element.is_droppable() {
             return;
         }
@@ -1379,11 +1415,12 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
                 len,
             } => {
                 debug_assert!(
-                    owner.map_or(true, |o| drop_state
-                        .map_or(true, |ds| !ds.has_moved_below(o, &self.move_prefix))),
+                    owner
+                        .is_none_or(|o| drop_state
+                            .is_none_or(|ds| !ds.has_moved_below(o, &self.move_prefix))),
                     "move recorded below an array; index moves aren't tracked"
                 );
-                self.emit_array_drop(element, element_ty, *len, elem_addr, resolver, span);
+                self.emit_array_drop(element, element_ty, len, elem_addr, resolver, span);
             }
             DropKind::Nullable { inner, inner_ty } => {
                 let Some(SsaType::Pointer(_, loaded_ty)) =
@@ -1445,11 +1482,6 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
         }
     }
 
-    /// Drops every owned chain hanging off `base` (an address / `User` value of
-    /// `struct_name`). This is also the entry point `DropGlueBuilder` should call
-    /// for each struct, so nested lists and lists inside fields get dropped.
-    ///
-    /// `owner`/`drop_state` are only used to skip chain heads that were moved out.
     pub fn emit_owned_chain_field_drops<R: AllocatorResolver>(
         &mut self,
         struct_name: StrId,
@@ -1479,18 +1511,6 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
         }
     }
 
-    /// Emits:
-    ///
-    /// ```text
-    /// pre:   alloc = <resolve once>; head = load base.head; jump cond
-    /// cond:  cur = phi [pre: head, body: next]
-    ///        if cur == null goto after else body
-    /// body:  node = cur; next = node.link      // read before free
-    ///        drop node's non-link fields
-    ///        free_raw(alloc, node)
-    ///        jump cond
-    /// after: ...
-    /// ```
     fn emit_owned_chain_drop<R: AllocatorResolver>(
         &mut self,
         chain: &OwnedChain<'a, 'bump>,
@@ -1500,7 +1520,7 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
     ) {
         let head_ssa = lower_type_hir(&chain.head_field_ty, self.enums, self.structs);
         if head_ssa.is_tagged_nullable() {
-            return; // only pointer-optimized nullables / plain owned pointers
+            return; // only pointer-optimized nullables or plain owned pointers
         }
         let link_ssa = lower_type_hir(&chain.link_field_ty, self.enums, self.structs);
         let node_ssa = lower_type_hir(&chain.node_ty, self.enums, self.structs);
@@ -1597,7 +1617,7 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
         self.emit(Instruction::Cast {
             dest: node,
             value: Operand::Value(cur),
-            kind: cast_kind(&node_ptr_ty, &node_ptr_ty),
+            kind: cast_kind(&node_ptr_ty, &node_ptr_ty, span),
         });
         self.current_block_data
             .value_types
@@ -1630,7 +1650,7 @@ impl<'x, 'a, 'bump, 'f> DropEmitter<'x, 'a, 'bump, 'f> {
             self.emit(Instruction::Cast {
                 dest: retyped,
                 value: Operand::Value(next_raw),
-                kind: cast_kind(&head_ssa, &head_ssa),
+                kind: cast_kind(&head_ssa, &head_ssa, span),
             });
             self.current_block_data
                 .value_types

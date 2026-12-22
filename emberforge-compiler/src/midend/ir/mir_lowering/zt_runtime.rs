@@ -7,7 +7,7 @@ use crate::midend::ir::mir_lowering::FunctionLowerer;
 use smallvec::smallvec;
 
 impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
-    /// Emits a call to the runtime's `__zeta_memset(ptr, value, size)`.
+    ///`__zeta_memset(ptr, value, size)`
     pub(super) fn emit_memset(&mut self, ptr: Value, value: i64, size: usize) {
         let memset_fn = StrId::from_static("__zeta_memset");
 
@@ -43,7 +43,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     }
 
     pub(super) fn emit_debug_panic(&mut self, msg: Value) {
-        let panic_fn = StrId::from_static("zeta_debug_debug_panic");
+        let panic_fn = StrId::from_static("_Z_zetaF4zeta5debug11debug_panic");
         self.emit(Instruction::Call {
             dest: None,
             func: Operand::FunctionRef(panic_fn),
@@ -52,7 +52,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         self.emit(Instruction::Ret { value: None });
     }
 
-    /// `__zeta_memmove(dst, src, size_bytes)`. Overlap-safe.
+    /// `__zeta_memmove(dst, src, size_bytes)`
     pub(super) fn emit_memmove(&mut self, dst: Value, src: Value, size: Value) {
         let f = StrId::from_static("__zeta_memmove");
         self.emit(Instruction::Call {

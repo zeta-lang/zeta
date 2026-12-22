@@ -11,7 +11,7 @@ use ir::{
 };
 
 /// A bound inside an `ensures` range.
-/// `Param`/`ParamLen` carry a constant offset so that `path.len + 1` and `n - 2` are expressible.
+/// a `Param` or `ParamLen` carry a constant offset so that `path.len + 1` and `n - 2` are expressible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactBound {
     Const(i64),
@@ -20,11 +20,11 @@ pub enum FactBound {
     Binder(StrId),
 }
 
-/// What an init fact is about: an argument, or the function's (named) return value.
+/// What an init fact is about, such as an argument, or the function's (named) return value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactTarget {
     Param(usize),
-    /// The return binder (`func f(): cbuf <- T`) whose name is the payload.
+    /// The return binder such as `func f(): cbuf <- T` whose name (cbuf) is the payload.
     Ret(StrId),
 }
 
@@ -134,18 +134,18 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
     }
 
-    fn split_conjuncts<'e>(e: &'e HirExpr<'a, 'bump>, out: &mut Vec<&'e HirExpr<'a, 'bump>>) {
-        match Self::as_binary(e) {
+    fn split_conjuncts<'e>(expr: &'e HirExpr<'a, 'bump>, out: &mut Vec<&'e HirExpr<'a, 'bump>>) {
+        match Self::as_binary(expr) {
             Some((l, Operator::LogicalAnd, r)) => {
                 Self::split_conjuncts(l, out);
                 Self::split_conjuncts(r, out);
             }
-            _ => out.push(e),
+            _ => out.push(expr),
         }
     }
 
-    fn init_predicate<'e>(e: &'e HirExpr<'a, 'bump>) -> InitPred<'e, 'a, 'bump> {
-        match Self::as_binary(e) {
+    fn init_predicate<'e>(expr: &'e HirExpr<'a, 'bump>) -> InitPred<'e, 'a, 'bump> {
+        match Self::as_binary(expr) {
             Some((l, op, HirExpr::Uninit { .. })) => match op {
                 Operator::NotEquals => InitPred::Target(l, true),
                 Operator::Equals => InitPred::Target(l, false),
@@ -157,8 +157,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
     /// Tiny constant evaluator: the only `ensures` conditions the checker can prove on its own
     /// besides init facts it verifies at `return`.
-    fn const_bool(e: &HirExpr<'a, 'bump>) -> Option<bool> {
-        match e {
+    fn const_bool(expr: &HirExpr<'a, 'bump>) -> Option<bool> {
+        match expr {
             HirExpr::Boolean(b, _) => Some(*b),
             HirExpr::Comparison {
                 left, op, right, ..
@@ -200,8 +200,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     }
 
     /// Operands of a relational `ensures`: literals, parameters, and `+ - *` of those.
-    fn rel_operand_ok(e: &HirExpr<'a, 'bump>, params: &ParamMap<'a, 'bump>) -> bool {
-        match e {
+    fn rel_operand_ok(expr: &HirExpr<'a, 'bump>, params: &ParamMap<'a, 'bump>) -> bool {
+        match expr {
             HirExpr::Number(..) => true,
             HirExpr::Ident(n, _) => params.contains_key(n),
             HirExpr::Binary {
@@ -312,8 +312,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     /// `subst[param]`. Only literals, substituted parameters and `+ - *` with a literal are
     /// understood; anything else is `None` (never an `Opaque`, so nothing is ever "provable"
     /// by accident).
-    fn ensures_bound(e: &HirExpr<'a, 'bump>, subst: &FxHashMap<StrId, Bound>) -> Option<Bound> {
-        match e {
+    fn ensures_bound(expr: &HirExpr<'a, 'bump>, subst: &FxHashMap<StrId, Bound>) -> Option<Bound> {
+        match expr {
             HirExpr::Number(v, _) => Some(Bound::Const(*v)),
             HirExpr::Ident(n, _) => subst.get(n).cloned(),
             HirExpr::Binary {
@@ -513,7 +513,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     pub(crate) fn check_ensures_at_fallthrough(&mut self, func: &HirFunc<'a, 'bump>) {
         let is_void = func
             .return_type
-            .map_or(true, |t| matches!(t.kind, HirTypeKind::Void));
+            .is_none_or(|t| matches!(t.kind, HirTypeKind::Void));
         if is_void {
             self.check_ensures_conditions_at_exit(func);
         }
@@ -760,7 +760,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             ty = def.fields.iter().find(|f| f.name == *field)?.field_type;
         }
         match Self::strip_ref(&ty).kind {
-            HirTypeKind::Array(_, l) => Some(l),
+            HirTypeKind::Array(_, l) => self.array_len_value(l),
             _ => None,
         }
     }
@@ -1241,8 +1241,14 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             (None, None) if path.is_empty() => match (target, root_ty.kind) {
                 (FactTarget::Param(p), _) => (FactBound::Const(0), FactBound::ParamLen(p, 0)),
                 (FactTarget::Ret(_), HirTypeKind::Array(_, l)) => {
+                    let Some(l) = self.array_len_value(l) else {
+                        return Err(
+                           "array length in the return type must be a compile-time constant (an integer literal or a `const`) to use it in `ensures`".into(),
+                       );
+                    };
                     (FactBound::Const(0), FactBound::Const(l as i64))
                 }
+
                 (FactTarget::Ret(_), _) => {
                     return Err(
                         "a whole-place predicate on the return binding needs an array type; write an explicit range like `x[0..<n]`".into(),
@@ -1288,13 +1294,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     }
 
     /// Resolve a bound to a compile-time constant using only the function's own signature.
-    fn const_fact_bound(b: FactBound, params: &ParamMap<'a, 'bump>) -> Option<i64> {
+    fn const_fact_bound(&self, b: FactBound, params: &ParamMap<'a, 'bump>) -> Option<i64> {
         match b {
             FactBound::Const(c) => Some(c),
             FactBound::ParamLen(j, off) => {
                 let (_, t) = params.values().find(|(i, _)| *i == j)?;
                 match Self::strip_ref(t).kind {
-                    HirTypeKind::Array(_, l) => Some(l as i64 + off),
+                    HirTypeKind::Array(_, l) => Some(self.array_len_value(l)? as i64 + off),
                     _ => None,
                 }
             }
@@ -1342,8 +1348,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             }
             let shown: String = f.path.iter().map(|s| format!(".{}", s)).collect();
             let (Some(lo), Some(hi)) = (
-                Self::const_fact_bound(f.lo, &params),
-                Self::const_fact_bound(f.hi, &params),
+                self.const_fact_bound(f.lo, &params),
+                self.const_fact_bound(f.hi, &params),
             ) else {
                 self.record(TypeErrorKind::Generic(format!(
                     "can't prove the `ensures` on `{}{}`: its bounds aren't compile-time constants; mark the function `unsafe` to trust it",
@@ -1425,7 +1431,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         _ => None,
                     },
                     other => match self.peek_type(other).kind {
-                        HirTypeKind::Array(_, l) => Some(l as i64 + off),
+                        HirTypeKind::Array(_, l) => Some(self.array_len_value(l)? as i64 + off),
                         _ => None,
                     },
                 },
@@ -1549,7 +1555,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let (root, mut path) = self.static_field_path(target)?;
         let len = if f.path.is_empty() {
             match self.peek_type(target).kind {
-                HirTypeKind::Array(_, l) => Some(l),
+                HirTypeKind::Array(_, l) => self.array_len_value(l),
                 _ => None,
             }
         } else {
@@ -1575,9 +1581,10 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                             _ => None,
                         },
                         other => match self.peek_type(other).kind {
-                            HirTypeKind::Array(_, l) => {
-                                Some(InstBound::Const(l as i64 + off + shift))
-                            }
+                            HirTypeKind::Array(_, l) => Some(InstBound::Const(
+                                self.array_len_value(l)? as i64 + off + shift,
+                            )),
+
                             _ => None,
                         },
                     },
@@ -1594,6 +1601,26 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             hi: conv(f.hi)?,
             len,
         })
+    }
+
+    pub(crate) fn array_len_value(&self, len: &HirExpr<'a, 'bump>) -> Option<usize> {
+        if let HirExpr::Number(n, _) = len {
+            return usize::try_from(*n).ok();
+        }
+        usize::try_from(self.const_int_value(len, 0)?).ok()
+    }
+
+    /// Like [`Self::array_len_value`], but records a type error when the length isn't a
+    /// compile-time constant.
+    pub(crate) fn require_array_len(&mut self, len: &HirExpr<'a, 'bump>) -> Option<usize> {
+        let v = self.array_len_value(len);
+        if v.is_none() {
+            self.record(TypeErrorKind::Generic(format!(
+                    "array length `{}` must be a compile-time constant (an integer literal or a `const`); calling functions in a length requires `comptime`, which isn't supported yet",
+                    len
+                )));
+        }
+        v
     }
 
     /// `match (unsafe { call })` / `match call`: find the call node.
@@ -1703,8 +1730,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
     }
 
-    pub(crate) fn inst_bound_of(e: &HirExpr<'a, 'bump>) -> Option<InstBound> {
-        match e {
+    pub(crate) fn inst_bound_of(expr: &HirExpr<'a, 'bump>) -> Option<InstBound> {
+        match expr {
             HirExpr::Number(i, _) => Some(InstBound::Const(*i)),
             HirExpr::Ident(n, _) => Some(InstBound::Var(*n)),
             _ => None,

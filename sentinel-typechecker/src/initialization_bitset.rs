@@ -2,7 +2,6 @@ use super::bitset::{LocalBitSet, LocalId};
 use crate::initialization::{InitNode, InitStatus, join_init_nodes};
 use ir::ir_hasher::FxHashMap;
 
-/// Encoding: all-zero reads as `Initialized` (same as the old map's "missing key").
 ///   Initialized   = (maybe_uninit 0, definitely_uninit 0)
 ///   Uninitialized = (1, 1)
 ///   Maybe         = (1, 0)
@@ -11,8 +10,10 @@ use ir::ir_hasher::FxHashMap;
 pub struct FastInitState {
     maybe_uninit: LocalBitSet,
     definitely_uninit: LocalBitSet,
-    /// Locals that are not a plain `Whole(..)`: partially initialised structs and
-    /// arrays with interval ranges. Authoritative over the bits when present.
+    /// Locals that are not a plain `Whole(..)`, such as partially initialised structs and
+    /// arrays with interval ranges.
+    ///
+    /// Should be authoritative over the bits when present.
     structured: FxHashMap<LocalId, InitNode>,
 }
 

@@ -2,6 +2,7 @@ use crate::midend::copy_analysis::drop_emitter::{
     AllocatorResolver, DropEmitter, find_allocator_field,
 };
 use crate::midend::ir::block_data::CurrentBlockData;
+use crate::midend::ir::mir_lowering::const_table::ConstTable;
 use ir::hir::{
     self, DropKind, HirEnum, HirStruct, HirType, HirTypeKind, ProvenanceAnnotation, StrId,
 };
@@ -14,10 +15,8 @@ use ir::ssa_ir::{
     AllocatorKind, BasicBlock, BlockId, Function, Instruction, Operand, SsaType, Value,
 };
 use smallvec::SmallVec;
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
-use zetaruntime::bump::GrowableBump;
+use std::sync::{Arc, PoisonError, RwLock};
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::intern_fmt;
 use zetaruntime::string_pool::StringPool;
 
@@ -43,8 +42,7 @@ impl AllocatorResolver for GlueAllocatorResolver {
     }
 }
 
-/// Whole-program registry of which structs need drop glue and what each
-/// glue function is called
+/// Whole-program registry of which structs need drop glue and what each glue function is called
 pub struct DropGlueRegistry {
     is_droppable: HashMap<StrId, bool>,
     glue_names: HashMap<StrId, StrId>,
@@ -53,10 +51,14 @@ pub struct DropGlueRegistry {
 
 impl DropGlueRegistry {
     pub fn new<'a, 'bump>(registry: GlobalRegistry<'a, 'bump>, context: Arc<StringPool>) -> Self {
-        let drop_iface = StrId::from_static("Drop");
+        let bare_drop = StrId::from_static("Drop");
+        let known_drop = registry.known_type_named(&context, "Drop");
 
         let struct_names: Vec<StrId> = {
-            let structs = registry.structs.borrow();
+            let structs = registry
+                .structs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             structs
                 .iter()
                 .filter(|(_, hir_struct)| hir_struct.generics.is_none())
@@ -69,9 +71,12 @@ impl DropGlueRegistry {
         let implements_drop = |name: StrId| -> bool {
             registry
                 .struct_interfaces
-                .borrow()
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(&name)
-                .map(|ifaces| ifaces.contains(&drop_iface))
+                .map(|ifaces| {
+                    ifaces.contains(&bare_drop) || known_drop.is_some_and(|k| ifaces.contains(&k))
+                })
                 .unwrap_or(false)
         };
 
@@ -89,7 +94,10 @@ impl DropGlueRegistry {
                 let computed = if implements_drop(name) {
                     true
                 } else {
-                    let structs = registry.structs.borrow();
+                    let structs = registry
+                        .structs
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner);
                     match structs.get(&name) {
                         Some(hir_struct) => hir_struct.fields.iter().any(|f| {
                             Self::type_is_droppable(&f.field_type, &is_droppable, &context)
@@ -107,8 +115,7 @@ impl DropGlueRegistry {
         let mut glue_names: HashMap<StrId, StrId> = HashMap::default();
         for &name in &struct_names {
             if is_droppable.get(&name).copied().unwrap_or(false) {
-                let mangled_name = context.resolve_string(&name);
-                let glue_name = StrId(intern_fmt!(context, "{}_drop_glue", mangled_name));
+                let glue_name = StrId(intern_fmt!(context, "{}_drop_glue", name));
                 glue_names.insert(name, glue_name);
             }
         }
@@ -202,8 +209,7 @@ enum FieldDrop<'a, 'bump> {
     },
 }
 
-/// Builds SSA `Function` bodies for every droppable struct *owned* by one
-/// module.
+/// Builds SSA `Function` bodies for every droppable struct owned by one module.
 pub struct DropGlueBuilder;
 
 impl DropGlueBuilder {
@@ -216,9 +222,10 @@ impl DropGlueBuilder {
         allocator_kind: &HashMap<StrId, AllocatorKind>,
         context: Arc<StringPool>,
         struct_names_owned_by_this_module: &[StrId],
-        instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
-        bump: &'bump GrowableBump<'bump>,
+        instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        constants: &ConstTable<'a, 'bump>,
     ) -> Vec<(StrId, Function)> {
         struct_names_owned_by_this_module
             .iter()
@@ -235,6 +242,7 @@ impl DropGlueBuilder {
                     instantiated_functions.clone(),
                     instantiated_struct_methods.clone(),
                     bump,
+                    constants,
                 )
             })
             .collect()
@@ -249,9 +257,10 @@ impl DropGlueBuilder {
         allocator_kind: &HashMap<StrId, AllocatorKind>,
         context: Arc<StringPool>,
         struct_name: StrId,
-        instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
-        bump: &'bump GrowableBump<'bump>,
+        instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        constants: &ConstTable<'a, 'bump>,
     ) -> Option<(StrId, Function)> {
         let glue_name = glue_registry.glue_name_for(struct_name)?;
 
@@ -397,6 +406,7 @@ impl DropGlueBuilder {
             instantiated_functions.clone(),
             instantiated_struct_methods.clone(),
             bump,
+            constants,
         );
         let mut resolver = GlueAllocatorResolver;
 

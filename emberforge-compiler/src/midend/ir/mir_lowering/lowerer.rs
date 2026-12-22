@@ -3,24 +3,27 @@ use crate::midend::copy_analysis::drop_tracking::{DropMoveState, DropScope};
 use crate::midend::ir::block_data::CurrentBlockData;
 use crate::midend::ir::mir_lowering::const_table::ConstTable;
 use crate::midend::ir::mir_lowering::control_flow::LoopCtx;
-use codex_dependency_graph::DepGraph;
+use crate::midend::ir::mir_lowering::interfaces::IfaceInfo;
+
+use codex_dependency_graph::incremental::GraphDb;
 use ir::ast::FuncSafety;
 use ir::attributes::{AttrTarget, KnownKind};
+use ir::graph_ids::ModuleId;
 use ir::hir::{
-    DropKind, HirEnum, HirExpr, HirFunc, HirParam, HirStmt, HirStruct, HirType, HirTypeKind, StrId,
+    DropKind, HirEnum, HirExpr, HirFunc, HirParam, HirStmt, HirStruct, HirType, HirTypeKind,
+    RefKind, StrId,
 };
 use ir::ir_conversion::lower_type_hir;
 use ir::ir_hasher::{FxHashMap, HashMap, HashSet};
 use ir::registry::global_registry::GlobalRegistry;
 use ir::ssa_ir::{
-    AllocatorKind, AtomicOrdering, BasicBlock, BlockId, Function, Instruction, Operand, SsaType,
-    Value, cast_kind,
+    AllocatorKind, AtomicOrdering, BasicBlock, BlockId, CastKind, Function, Instruction, Operand,
+    SsaPointerKind, SsaType, Value,
 };
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::rc::Rc;
-use std::sync::Arc;
-use zetaruntime::bump::GrowableBump;
+use std::sync::{Arc, RwLock};
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
 
 #[derive(Clone, Copy)]
@@ -96,35 +99,33 @@ where
     pub(super) loop_stack: Vec<LoopCtx<'a, 'bump>>,
     pub(super) funcs: &'s HashMap<StrId, Function>,
     pub(super) struct_field_offsets: &'s HashMap<StrId, HashMap<StrId, usize>>,
-    pub(super) struct_method_slots: &'s HashMap<StrId, HashMap<StrId, usize>>,
     pub(super) struct_mangled_map: &'s HashMap<StrId, HashMap<StrId, StrId>>,
-    pub(super) struct_vtable_slots: &'s HashMap<StrId, Vec<StrId>>,
-    pub(super) interface_id_map: &'s HashMap<StrId, usize>,
-    pub(super) interface_method_slots: &'s HashMap<StrId, HashMap<StrId, usize>>,
+    pub(super) ifaces: &'s HashMap<StrId, IfaceInfo>,
+    /// Vtables this function needs: symbol -> methods in slot order.
+    pub(super) vtables: HashMap<StrId, Vec<StrId>>,
     pub(super) structs: &'s HashMap<StrId, HirStruct<'a, 'bump>>,
     pub(super) enum_variant_tags: &'s HashMap<StrId, HashMap<StrId, usize>>,
     pub(super) enums: &'s HashMap<StrId, HirEnum<'a, 'bump>>,
     pub(super) context: Arc<StringPool>,
     pub(super) extern_c_names: &'s HashSet<StrId>,
-    pub(super) dep_graph: &'s RefCell<DepGraph>,
-    pub(super) module_idx: usize,
+    pub(super) dep_graph: &'s RefCell<GraphDb<'a, 'bump>>,
+    pub(super) module_idx: ModuleId,
     pub(super) return_type: Option<HirType<'a, 'bump>>,
     pub(super) global_funcs: &'s HashMap<StrId, Function>,
     pub(super) scope_stack: Vec<DropScope<'a, 'bump>>,
     pub(super) drop_state: DropMoveState<'a, 'bump>,
     pub(super) glue_registry: &'s DropGlueRegistry,
     pub(super) allocator_kind: &'s HashMap<StrId, AllocatorKind>,
-    pub(super) interface_methods: &'s HashMap<StrId, Vec<(StrId, Vec<SsaType>, SsaType)>>,
-    pub(super) bump: &'s GrowableBump<'bump>,
-    pub(super) module_import_aliases: &'s HashMap<usize, HashMap<StrId, usize>>,
-    pub(super) module_named_imports: &'s HashMap<usize, HashMap<StrId, usize>>,
+    pub(super) bump: &'bump GrowableAtomicBump<'bump>,
+    pub(super) module_import_aliases: &'s HashMap<ModuleId, HashMap<StrId, ModuleId>>,
+    pub(super) module_named_imports: &'s HashMap<ModuleId, HashMap<StrId, ModuleId>>,
     pub(super) constants: &'s ConstTable<'a, 'bump>,
     pub(super) promoted_to_stack: HashSet<StrId>,
     pub(super) narrowed_fields: HashMap<(StrId, Vec<StrId>), Value>,
     pub(super) nullable_owned_locals: HashMap<StrId, HirType<'a, 'bump>>,
     pub(super) array_flags: HashMap<StrId, (Value, usize)>,
-    pub(super) instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    pub(super) instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+    pub(super) instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    pub(super) instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
     pub(super) registry: GlobalRegistry<'r, 'bump>,
     pub(super) owned_call_results: HashMap<Value, CallOwn>,
     pub(super) temp_values: HashMap<StrId, Value>,
@@ -148,27 +149,23 @@ where
         funcs: &'s HashMap<StrId, Function>,
         global_funcs: &'s HashMap<StrId, Function>,
         struct_field_offsets: &'s HashMap<StrId, HashMap<StrId, usize>>,
-        struct_method_slots: &'s HashMap<StrId, HashMap<StrId, usize>>,
         struct_mangled_map: &'s HashMap<StrId, HashMap<StrId, StrId>>,
-        struct_vtable_slots: &'s HashMap<StrId, Vec<StrId>>,
-        interface_id_map: &'s HashMap<StrId, usize>,
-        interface_method_slots: &'s HashMap<StrId, HashMap<StrId, usize>>,
+        ifaces: &'s HashMap<StrId, IfaceInfo>,
         structs: &'s HashMap<StrId, HirStruct<'a, 'bump>>,
         enum_variant_tags: &'s HashMap<StrId, HashMap<StrId, usize>>,
         context: Arc<StringPool>,
         extern_c_names: &'s HashSet<StrId>,
-        dep_graph: &'s RefCell<DepGraph>,
-        module_idx: usize,
+        dep_graph: &'s RefCell<GraphDb<'a, 'bump>>,
+        module_idx: ModuleId,
         glue_registry: &'s DropGlueRegistry,
         allocator_kind: &'s HashMap<StrId, AllocatorKind>,
-        interface_methods: &'s HashMap<StrId, Vec<(StrId, Vec<SsaType>, SsaType)>>,
-        bump: &'s GrowableBump<'bump>,
+        bump: &'bump GrowableAtomicBump<'bump>,
         enums: &'s HashMap<StrId, HirEnum<'a, 'bump>>,
-        module_import_aliases: &'s HashMap<usize, HashMap<StrId, usize>>,
-        module_named_imports: &'s HashMap<usize, HashMap<StrId, usize>>,
+        module_import_aliases: &'s HashMap<ModuleId, HashMap<StrId, ModuleId>>,
+        module_named_imports: &'s HashMap<ModuleId, HashMap<StrId, ModuleId>>,
         constants: &'s ConstTable<'a, 'bump>,
-        instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+        instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
         registry: GlobalRegistry<'r, 'bump>,
         func_sigs: &'s HashMap<StrId, CalleeSig<'a, 'bump>>,
     ) -> Result<Self, std::alloc::AllocError> {
@@ -178,11 +175,8 @@ where
             funcs,
             global_funcs,
             struct_field_offsets,
-            struct_method_slots,
             struct_mangled_map,
-            struct_vtable_slots,
-            interface_id_map,
-            interface_method_slots,
+            ifaces,
             structs,
             enum_variant_tags,
             context,
@@ -191,69 +185,6 @@ where
             module_idx,
             glue_registry,
             allocator_kind,
-            interface_methods,
-            bump,
-            enums,
-            module_import_aliases,
-            module_named_imports,
-            constants,
-            instantiated_functions,
-            instantiated_struct_methods,
-            registry,
-            func_sigs,
-        )
-    }
-
-    pub fn new_with_struct(
-        function: &'f mut Function,
-        hir_fn: &HirFunc<'a, 'bump>,
-        funcs: &'s HashMap<StrId, Function>,
-        global_funcs: &'s HashMap<StrId, Function>,
-        struct_field_offsets: &'s HashMap<StrId, HashMap<StrId, usize>>,
-        struct_method_slots: &'s HashMap<StrId, HashMap<StrId, usize>>,
-        struct_mangled_map: &'s HashMap<StrId, HashMap<StrId, StrId>>,
-        struct_vtable_slots: &'s HashMap<StrId, Vec<StrId>>,
-        interface_id_map: &'s HashMap<StrId, usize>,
-        interface_method_slots: &'s HashMap<StrId, HashMap<StrId, usize>>,
-        structs: &'s HashMap<StrId, HirStruct<'a, 'bump>>,
-        enum_variant_tags: &'s HashMap<StrId, HashMap<StrId, usize>>,
-        context: Arc<StringPool>,
-        extern_c_names: &'s HashSet<StrId>,
-        dep_graph: &'s RefCell<DepGraph>,
-        module_idx: usize,
-        glue_registry: &'s DropGlueRegistry,
-        allocator_kind: &'s HashMap<StrId, AllocatorKind>,
-        interface_methods: &'s HashMap<StrId, Vec<(StrId, Vec<SsaType>, SsaType)>>,
-        bump: &'s GrowableBump<'bump>,
-        enums: &'s HashMap<StrId, HirEnum<'a, 'bump>>,
-        module_import_aliases: &'s HashMap<usize, HashMap<StrId, usize>>,
-        module_named_imports: &'s HashMap<usize, HashMap<StrId, usize>>,
-        constants: &'s ConstTable<'a, 'bump>,
-        instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
-        registry: GlobalRegistry<'r, 'bump>,
-        func_sigs: &'s HashMap<StrId, CalleeSig<'a, 'bump>>,
-    ) -> Result<Self, std::alloc::AllocError> {
-        Self::new_internal(
-            function,
-            hir_fn,
-            funcs,
-            global_funcs,
-            struct_field_offsets,
-            struct_method_slots,
-            struct_mangled_map,
-            struct_vtable_slots,
-            interface_id_map,
-            interface_method_slots,
-            structs,
-            enum_variant_tags,
-            context,
-            extern_c_names,
-            dep_graph,
-            module_idx,
-            glue_registry,
-            allocator_kind,
-            interface_methods,
             bump,
             enums,
             module_import_aliases,
@@ -272,27 +203,23 @@ where
         funcs: &'s HashMap<StrId, Function>,
         global_funcs: &'s HashMap<StrId, Function>,
         struct_field_offsets: &'s HashMap<StrId, HashMap<StrId, usize>>,
-        struct_method_slots: &'s HashMap<StrId, HashMap<StrId, usize>>,
         struct_mangled_map: &'s HashMap<StrId, HashMap<StrId, StrId>>,
-        struct_vtable_slots: &'s HashMap<StrId, Vec<StrId>>,
-        interface_id_map: &'s HashMap<StrId, usize>,
-        interface_method_slots: &'s HashMap<StrId, HashMap<StrId, usize>>,
+        ifaces: &'s HashMap<StrId, IfaceInfo>,
         structs: &'s HashMap<StrId, HirStruct<'a, 'bump>>,
         enum_variant_tags: &'s HashMap<StrId, HashMap<StrId, usize>>,
         context: Arc<StringPool>,
         extern_c_names: &'s HashSet<StrId>,
-        dep_graph: &'s RefCell<DepGraph>,
-        module_idx: usize,
+        dep_graph: &'s RefCell<GraphDb<'a, 'bump>>,
+        module_idx: ModuleId,
         glue_registry: &'s DropGlueRegistry,
         allocator_kind: &'s HashMap<StrId, AllocatorKind>,
-        interface_methods: &'s HashMap<StrId, Vec<(StrId, Vec<SsaType>, SsaType)>>,
-        bump: &'s GrowableBump<'bump>,
+        bump: &'bump GrowableAtomicBump<'bump>,
         enums: &'s HashMap<StrId, HirEnum<'a, 'bump>>,
-        module_import_aliases: &'s HashMap<usize, HashMap<StrId, usize>>,
-        module_named_imports: &'s HashMap<usize, HashMap<StrId, usize>>,
+        module_import_aliases: &'s HashMap<ModuleId, HashMap<StrId, ModuleId>>,
+        module_named_imports: &'s HashMap<ModuleId, HashMap<StrId, ModuleId>>,
         constants: &'s ConstTable<'a, 'bump>,
-        instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+        instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
         registry: GlobalRegistry<'r, 'bump>,
         func_sigs: &'s HashMap<StrId, CalleeSig<'a, 'bump>>,
     ) -> Result<Self, std::alloc::AllocError> {
@@ -344,11 +271,9 @@ where
             var_map,
             loop_stack: Vec::new(),
             struct_field_offsets,
-            struct_method_slots,
             struct_mangled_map,
-            struct_vtable_slots,
-            interface_id_map,
-            interface_method_slots,
+            ifaces,
+            vtables: HashMap::default(),
             structs,
             enum_variant_tags,
             context,
@@ -362,7 +287,6 @@ where
             drop_state: DropMoveState::default(),
             glue_registry,
             allocator_kind,
-            interface_methods,
             bump,
             enums,
             module_import_aliases,
@@ -400,7 +324,7 @@ where
     fn resolve_constant_enum_variant_depth(
         &self,
         expr: &HirExpr<'a, 'bump>,
-        module: usize,
+        module: ModuleId,
         depth: u32,
     ) -> Option<(StrId, StrId)> {
         if depth > 16 {
@@ -422,12 +346,10 @@ where
                 self.resolve_constant_enum_variant_depth(c, m, depth + 1)
             }
             HirExpr::ModuleAccess(acc) if !acc.member.is_empty() => {
-                let (m, c) = self.constants.resolve_access(
-                    module,
-                    acc.path,
-                    acc.member,
-                    &self.dep_graph.borrow(),
-                )?;
+                let dg = self.dep_graph.borrow();
+                let (m, c) =
+                    self.constants
+                        .resolve_access(module, acc.path, acc.member, &dg.get_graph())?;
                 self.resolve_constant_enum_variant_depth(c, m, depth + 1)
             }
             _ => None,
@@ -435,7 +357,10 @@ where
     }
 
     /// The module-level const that `e` (`N` / `alias.N`) names, with its defining module.
-    pub(super) fn const_ref(&self, e: &HirExpr<'a, 'bump>) -> Option<(usize, HirExpr<'a, 'bump>)> {
+    pub(super) fn const_ref(
+        &self,
+        e: &HirExpr<'a, 'bump>,
+    ) -> Option<(ModuleId, HirExpr<'a, 'bump>)> {
         match e {
             HirExpr::Ident(name, _)
                 if !self.var_map.contains_key(name) && !self.is_static_name(name) =>
@@ -444,15 +369,12 @@ where
                     .resolve_bare(self.module_idx, *name)
                     .map(|(m, v)| (m, *v))
             }
-            HirExpr::ModuleAccess(acc) if !acc.member.is_empty() => self
-                .constants
-                .resolve_access(
-                    self.module_idx,
-                    acc.path,
-                    acc.member,
-                    &self.dep_graph.borrow(),
-                )
-                .map(|(m, v)| (m, *v)),
+            HirExpr::ModuleAccess(acc) if !acc.member.is_empty() => {
+                let dg = self.dep_graph.borrow();
+                self.constants
+                    .resolve_access(self.module_idx, acc.path, acc.member, &dg.get_graph())
+                    .map(|(m, v)| (m, *v))
+            }
             _ => None,
         }
     }
@@ -461,17 +383,18 @@ where
     /// and without the caller's locals.
     pub(super) fn lower_const_value(
         &mut self,
-        module: usize,
+        module: ModuleId,
         value: &HirExpr<'a, 'bump>,
         expected: Option<&SsaType>,
+        span: ir::span::SourceSpan<'a>,
     ) -> Value {
         assert!(self.const_depth < 64, "const definitions form a cycle");
         self.const_depth += 1;
         let prev_module = std::mem::replace(&mut self.module_idx, module);
         let saved_vars = std::mem::take(&mut self.var_map);
         let v = match expected {
-            Some(t) => self.lower_expr_expected(value, t),
-            None => self.lower_expr(value),
+            Some(t) => self.lower_expr_expected(value, t, span),
+            None => self.lower_expr(value, span),
         };
         self.var_map = saved_vars;
         self.module_idx = prev_module;
@@ -482,7 +405,8 @@ where
     pub fn known_type_target(&self, name: StrId) -> Option<AttrTarget> {
         self.registry
             .known
-            .borrow()
+            .read()
+            .unwrap()
             .get(&(KnownKind::Type, name))
             .copied()
     }
@@ -521,13 +445,14 @@ where
     pub(crate) fn lower_static_dynamic_init(
         &mut self,
         name: StrId,
-        module: usize,
+        module: ModuleId,
         value: &HirExpr<'a, 'bump>,
+        span: ir::span::SourceSpan<'a>,
     ) {
         let prev = std::mem::replace(&mut self.module_idx, module);
         let (addr, ty) = self.lower_static_addr(name).expect("static vanished");
-        let init = self.lower_init_operand(value, &ty);
-        self.store_init(addr, 0, &ty, init);
+        let init = self.lower_init_operand(value, &ty, span);
+        self.store_init(addr, 0, &ty, init, span);
         self.module_idx = prev;
     }
 
@@ -536,7 +461,7 @@ where
             match b {
                 HirStmt::Block { body, span } => {
                     self.scope_stack.push(DropScope::default());
-                    self.lower_stmt_seq(body);
+                    self.lower_stmt_seq(body, span);
 
                     let scope = self.scope_stack.pop().unwrap();
                     if !self.block_terminated() {
@@ -548,28 +473,33 @@ where
         }
     }
 
-    pub(super) fn lower_stmt_seq(&mut self, stmts: &[HirStmt<'a, 'bump>]) {
+    pub(super) fn lower_stmt_seq(
+        &mut self,
+        stmts: &[HirStmt<'a, 'bump>],
+        span: ir::span::SourceSpan<'a>,
+    ) {
         let mut remaining = stmts;
         while let Some((stmt, rest)) = remaining.split_first() {
             if self.block_terminated() {
                 break;
             }
-            self.lower_stmt_inner(stmt, Some(rest));
+            self.lower_stmt_inner(stmt, Some(rest), span);
             remaining = rest;
         }
     }
 
-    pub(super) fn lower_stmt(&mut self, stmt: &HirStmt<'a, 'bump>) {
-        self.lower_stmt_inner(stmt, None);
+    pub(super) fn lower_stmt(&mut self, stmt: &HirStmt<'a, 'bump>, span: ir::span::SourceSpan<'a>) {
+        self.lower_stmt_inner(stmt, None, span);
     }
 
     pub(super) fn lower_stmt_inner(
         &mut self,
         stmt: &HirStmt<'a, 'bump>,
         rest: Option<&[HirStmt<'a, 'bump>]>,
+        span: ir::span::SourceSpan<'a>,
     ) {
         let mark = self.pending_temps.len();
-        self.lower_stmt_dispatch(stmt, rest);
+        self.lower_stmt_dispatch(stmt, rest, span);
         let extend = matches!(stmt, HirStmt::Let { ty, .. } if !Self::is_plain_scalar(ty));
         if extend {
             self.pending_temps.truncate(mark); // stay in scope_stack until scope exit
@@ -582,12 +512,13 @@ where
         &mut self,
         stmt: &HirStmt<'a, 'bump>,
         rest: Option<&[HirStmt<'a, 'bump>]>,
+        span: ir::span::SourceSpan<'a>,
     ) {
         let temp_mark = self.pending_temps.len();
 
         match stmt {
             HirStmt::Expr(expr) => {
-                let v = self.lower_expr(expr);
+                let v = self.lower_expr(expr, span);
                 if matches!(expr, HirExpr::Call { .. } | HirExpr::InterfaceCall { .. }) {
                     let kind = self
                         .call_result_drop_kind(expr, v)
@@ -602,7 +533,7 @@ where
             }
             HirStmt::UnsafeBlock { body } => {
                 self.unsafe_depth += 1;
-                self.lower_stmt(body);
+                self.lower_stmt(body, span);
                 self.unsafe_depth -= 1;
             }
             HirStmt::If {
@@ -614,7 +545,7 @@ where
                 self.lower_if_stmt(cond, then_block, else_block, *span);
             }
             HirStmt::While { cond, body } => {
-                self.lower_while_loop(cond, body);
+                self.lower_while_loop(cond, body, span);
             }
             HirStmt::For {
                 init,
@@ -622,7 +553,7 @@ where
                 increment,
                 body,
             } => {
-                self.lower_for_loop(*init, *condition, *increment, body);
+                self.lower_for_loop(*init, *condition, *increment, body, span);
             }
             HirStmt::Let {
                 name,
@@ -656,7 +587,7 @@ where
                     arms,
                     span: *span,
                 };
-                let _ = self.lower_expr(&match_expr);
+                let _ = self.lower_expr(&match_expr, *span);
             }
             HirStmt::Defer(deferred) => {
                 // Push the deferred statement onto the current scope so it runs
@@ -706,7 +637,7 @@ where
     ) {
         for (name, ty) in params.iter().copied() {
             let v = self.current_block_data.fresh_value();
-            self.var_map.insert(name.clone(), v);
+            self.var_map.insert(name, v);
             self.current_block_data
                 .value_types
                 .insert(v, lower_type_hir(&ty, self.enums, self.structs));
@@ -714,76 +645,10 @@ where
 
         for (name, ty) in locals.iter().copied() {
             let v = self.current_block_data.fresh_value();
-            self.var_map.insert(name.clone(), v);
+            self.var_map.insert(name, v);
             self.current_block_data
                 .value_types
                 .insert(v, lower_type_hir(&ty, self.enums, self.structs));
-        }
-    }
-
-    pub(super) fn coerce_owned_ref(&mut self, v: Value, expected: &SsaType) -> Value {
-        let Some(have) = self.value_type(v).cloned() else {
-            return v;
-        };
-
-        match (&have, expected) {
-            // local `x: ^T`: `&x` is already the owned pointer word, only the type tag changes
-            (SsaType::Owned(pointee), SsaType::Pointer(_, want))
-                if !matches!(pointee.as_ref(), SsaType::Slice(_))
-                    && !matches!(want.as_ref(), SsaType::Owned(_)) =>
-            {
-                let dest = self.new_value();
-                self.emit(Instruction::Cast {
-                    dest,
-                    value: Operand::Value(v),
-                    kind: cast_kind(&have, expected),
-                });
-                self.current_block_data
-                    .value_types
-                    .insert(dest, expected.clone());
-                dest
-            }
-
-            // address of a slot holding `^T`: load the pointer word out of it
-            (SsaType::Pointer(_, slot), SsaType::Pointer(k, want))
-                if matches!(slot.as_ref(), SsaType::Owned(p)
-                            if !matches!(p.as_ref(), SsaType::Slice(_)))
-                    && !matches!(want.as_ref(), SsaType::Owned(_)) =>
-            {
-                let SsaType::Owned(pointee) = slot.as_ref() else {
-                    unreachable!()
-                };
-                let dest = self.new_value();
-                self.emit(Instruction::Load {
-                    dest,
-                    ptr: Operand::Value(v),
-                });
-                self.current_block_data
-                    .value_types
-                    .insert(dest, SsaType::Pointer(k.clone(), pointee.clone()));
-                dest
-            }
-
-            // address of a slot holding `?^T`: the pointer-optimized nullable bits are the pointer
-            (SsaType::Pointer(_, slot), SsaType::Nullable(want))
-                if !expected.is_tagged_nullable()
-                    && !slot.is_tagged_nullable()
-                    && matches!(slot.as_ref(), SsaType::Nullable(n)
-                            if matches!(n.as_ref(), SsaType::Owned(_)))
-                    && matches!(want.as_ref(), SsaType::Pointer(..)) =>
-            {
-                let dest = self.new_value();
-                self.emit(Instruction::Load {
-                    dest,
-                    ptr: Operand::Value(v),
-                });
-                self.current_block_data
-                    .value_types
-                    .insert(dest, expected.clone());
-                dest
-            }
-
-            _ => v,
         }
     }
 
@@ -791,8 +656,11 @@ where
         &mut self,
         expr: &HirExpr<'a, 'bump>,
         expected: &SsaType,
+        span: ir::span::SourceSpan<'a>,
     ) -> Value {
         match expr {
+            HirExpr::Null(_) => self.lower_null_ssa(expected),
+
             HirExpr::Number(n, _)
                 if expected.is_integer() || matches!(expected, SsaType::F32 | SsaType::F64) =>
             {
@@ -806,8 +674,11 @@ where
             } => self.lower_or_else(value, else_body, *span, Some(expected)),
 
             HirExpr::Binary {
-                left, op, right, ..
-            } => self.lower_expr_binary_expected(left, op, right, Some(expected)),
+                left,
+                op,
+                right,
+                span,
+            } => self.lower_expr_binary_expected(left, op, right, Some(expected), *span),
 
             HirExpr::Match {
                 expr: scrutinee,
@@ -829,25 +700,30 @@ where
             }
 
             HirExpr::Block {
-                body, is_unsafe, ..
+                body,
+                is_unsafe,
+                span,
             } => {
                 self.unsafe_depth += usize::from(*is_unsafe);
-                let v = self.lower_block_value(body);
+                let v = self.lower_block_value_inner(body, Some(expected), *span);
                 self.unsafe_depth -= usize::from(*is_unsafe);
                 v
             }
 
             _ => {
                 if let Some((m, v)) = self.const_ref(expr) {
-                    return self.lower_const_value(m, &v, Some(expected));
+                    return self.lower_const_value(m, &v, Some(expected), span);
                 }
-                let v = self.lower_expr(expr);
-                self.coerce_owned_ref(v, expected)
+                self.lower_expr(expr, span)
             }
         }
     }
 
-    pub fn lower_expr(&mut self, expr: &HirExpr<'a, 'bump>) -> Value {
+    pub fn lower_expr(
+        &mut self,
+        expr: &HirExpr<'a, 'bump>,
+        span: ir::span::SourceSpan<'a>,
+    ) -> Value {
         if !self.expr_overrides.is_empty() {
             if let Some(&v) = self.expr_overrides.get(&Self::expr_key(expr)) {
                 return v;
@@ -855,7 +731,7 @@ where
         }
         if matches!(expr, HirExpr::Ident(..) | HirExpr::ModuleAccess(..)) {
             if let Some((m, v)) = self.const_ref(expr) {
-                return self.lower_const_value(m, &v, None);
+                return self.lower_const_value(m, &v, None, span);
             }
         }
         match expr {
@@ -872,8 +748,8 @@ where
                 left,
                 op,
                 right,
-                span: _,
-            } => self.lower_expr_binary(left, op, right),
+                span,
+            } => self.lower_expr_binary(left, op, right, *span),
 
             HirExpr::Ident(name, span) => self.lower_ident_expr(name, span),
             HirExpr::StructInit {
@@ -907,26 +783,23 @@ where
             } => self.lower_call_expr(callee, args, *span),
 
             HirExpr::InterfaceCall {
-                callee,
-                args,
-                interface,
-                span: _,
-            } => self.lower_interface_call(callee, args, *interface),
+                callee, args, span, ..
+            } => self.lower_call_expr(callee, args, *span),
 
             HirExpr::Assignment {
                 target,
                 op,
                 value,
-                span: _,
-            } => self.lower_expr_assignment(target, *op, value),
+                span,
+            } => self.lower_expr_assignment(target, *op, value, *span),
 
             HirExpr::String(s, _) => self.lower_string_expr(s),
 
             HirExpr::Boolean(b, _) => self.lower_bool_expr(b),
 
-            HirExpr::Decimal(d, _) => self.lower_decimal_expr(d),
+            HirExpr::Decimal(d, _) => self.lower_decimal_expr(&d.get()),
 
-            HirExpr::Tuple(elements, _) => self.lower_tuple_expr(elements),
+            HirExpr::Tuple(elements, span) => self.lower_tuple_expr(elements, *span),
 
             HirExpr::InterpolatedString(_parts) => self.lower_interpolated_str(),
 
@@ -939,17 +812,41 @@ where
                 ..
             } => self.lower_enum_init(enum_name, variant, args, span),
 
-            HirExpr::ExprList { list, span: _ } => self.lower_expr_list_expr(list),
+            HirExpr::ExprList { list, span } => self.lower_expr_list_expr(list, *span),
 
             HirExpr::Comparison {
                 left,
                 op,
                 right,
-                span: _,
-            } => self.lower_comparison_expr(left, *op, right),
+                span,
+            } => self.lower_comparison_expr(left, *op, right, *span),
 
             HirExpr::This { .. } => self.lower_this_expr(),
-            HirExpr::Ref { expr, span, .. } => self.lower_place_addr(expr, span).0,
+            HirExpr::Ref {
+                expr,
+                ref_kind,
+                span,
+            } => {
+                let (addr, pointee_ty) = self.lower_place_addr(expr, span);
+                let ptr_kind = match ref_kind {
+                    RefKind::Shared => SsaPointerKind::RefShared,
+                    RefKind::Unique => SsaPointerKind::RefMut,
+                    RefKind::Alias => SsaPointerKind::RefAlias,
+                };
+                let ptr_ty = SsaType::Pointer(ptr_kind, Box::new(pointee_ty));
+                if self.value_type(addr) == Some(&ptr_ty) {
+                    addr
+                } else {
+                    let dest = self.new_value();
+                    self.emit(Instruction::Cast {
+                        dest,
+                        value: Operand::Value(addr),
+                        kind: CastKind::Bitcast,
+                    });
+                    self.current_block_data.value_types.insert(dest, ptr_ty);
+                    dest
+                }
+            }
 
             HirExpr::Deref { expr, span, .. } => self.lower_deref_expr(expr, *span),
             HirExpr::ModuleAccess(hir_module_access) => {
@@ -961,13 +858,19 @@ where
             HirExpr::Index {
                 object,
                 index,
-                span: _,
-            } => self.lower_index_expr(object, index),
-            HirExpr::ArrayLiteral { elements, span: _ } => self.lower_array_literal(elements),
+                span,
+            } => self.lower_index_expr(object, index, *span),
+            HirExpr::ArrayLiteral { elements, span } => self.lower_array_literal(elements, *span),
             HirExpr::GenericIdent(..) => unreachable!(),
             HirExpr::Cast {
                 expr, target_type, ..
-            } => self.lower_cast_expr(expr, target_type),
+            } => self.lower_cast_expr(expr, target_type, span),
+            HirExpr::Coerce {
+                expr,
+                kind,
+                target_type,
+                span,
+            } => self.lower_coerce_expr(expr, *kind, target_type, *span),
             HirExpr::Intrinsic {
                 kind,
                 type_args,
@@ -975,22 +878,26 @@ where
                 span,
             } => self.lower_intrinsic_expr(*kind, type_args, args, *span),
             HirExpr::Block {
-                body, is_unsafe, ..
+                body,
+                is_unsafe,
+                span,
             } => {
                 self.unsafe_depth += usize::from(*is_unsafe);
-                let v = self.lower_block_value(body);
+                let v = self.lower_block_value(body, *span);
                 self.unsafe_depth -= usize::from(*is_unsafe);
                 v
             }
             HirExpr::Match { expr, arms, span } => self.lower_match_expr(expr, arms, *span),
-            HirExpr::Range { start, end, .. } => self.lower_range_expr(start, end),
+            HirExpr::Range {
+                start, end, span, ..
+            } => self.lower_range_expr(start, end, *span),
             HirExpr::Slice {
                 object,
                 start,
                 end,
                 inclusive,
-                ..
-            } => self.lower_slice_expr(object, start, end, *inclusive),
+                span,
+            } => self.lower_slice_expr(object, start, end, *inclusive, *span),
             HirExpr::UnknownIntrinsic { span, name } => unreachable!("span {span} name {name}"),
             HirExpr::If { if_stmt, span: _ } => {
                 let HirStmt::If {
@@ -1030,6 +937,7 @@ where
             | SsaType::Array(..)
             | SsaType::Slice(_)
             | SsaType::Owned(_)
+            | SsaType::Interface(..)
             | SsaType::String => true,
             t @ SsaType::Nullable(_) => t.is_tagged_nullable(),
             _ => false,
@@ -1061,7 +969,8 @@ where
         self.current_block_data.fresh_value()
     }
 
-    pub(crate) fn finish(self) {
+    /// Writes the function out and returns the vtables it referenced.
+    pub(crate) fn finish(self) -> HashMap<StrId, Vec<StrId>> {
         // let n = self.current_block_data.func.name.as_str();
         // if n.contains("__closure_fn_29")
         //     || n.contains("invoke_scoped___closure_env_25_i64")
@@ -1075,7 +984,8 @@ where
         //         }
         //     }
         // }
-        self.current_block_data.finish()
+        self.current_block_data.finish();
+        self.vtables
     }
 }
 

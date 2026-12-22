@@ -6,8 +6,8 @@ use ir::{
     borrow_checker::{BorrowKind, LoanId},
     errors::type_error::{TypeCheckResult, TypeErrorKind},
     hir::{
-        AssignmentOperator, HirExpr, HirMatchArm, HirStmt, HirType, HirTypeKind, Operator, RefKind,
-        StrId, Visibility,
+        AssignmentOperator, HirCoercionKind, HirExpr, HirMatchArm, HirStmt, HirType, HirTypeKind,
+        Operator, StrId, Visibility,
     },
     ir_hasher::{FxHashMap, HashSet},
     span::SourceSpan,
@@ -16,7 +16,7 @@ use ir::{
 use crate::{
     TypeChecker,
     initialization::{BareImportKind, InitNode, InitStatus},
-    naming::{operator_symbol, type_to_string},
+    naming::type_to_string,
     statics::{self, StaticDecl},
     type_checker::{ConstDecl, Occurrence, SymbolId},
 };
@@ -68,8 +68,54 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             self.check_and_record_value_use(expr, &source_type);
         }
 
-        let result = self.check_cast_legality(&source_type, target_type);
-        self.recover(result, ());
+        *target_type
+    }
+
+    pub fn check_coerce_expr(
+        &mut self,
+        expr: &HirExpr<'a, 'bump>,
+        kind: HirCoercionKind,
+        target_type: &HirType<'a, 'bump>,
+    ) -> HirType<'a, 'bump> {
+        match kind {
+            HirCoercionKind::AutoPtr => {
+                let is_mut = matches!(
+                    target_type.kind,
+                    HirTypeKind::SafePointer {
+                        mutability_state: MutabilityState::Mut,
+                        ..
+                    } | HirTypeKind::UnsafePointer {
+                        mutability_state: MutabilityState::Mut,
+                        ..
+                    }
+                );
+                if is_mut {
+                    self.check_expr_as_place(expr);
+                } else {
+                    self.check_expr(expr);
+                }
+            }
+            HirCoercionKind::NullableOwnedToRef => {
+                self.check_expr_as_place(expr);
+            }
+            HirCoercionKind::ToNullable => {
+                let src_ty = self.check_expr(expr);
+                self.check_and_record_value_use(expr, &src_ty);
+            }
+            HirCoercionKind::Unsize => {
+                let src_ty = self.check_expr(expr);
+                if matches!(src_ty.kind, HirTypeKind::Array(..)) {
+                    self.check_and_record_value_use(expr, &src_ty);
+                }
+            }
+            HirCoercionKind::Downgrade => {
+                let src_ty = self.check_expr(expr);
+                self.check_and_record_value_use(expr, &src_ty);
+            }
+            HirCoercionKind::UnsizeDyn | HirCoercionKind::NeverToAny => {
+                self.check_expr(expr);
+            }
+        }
         *target_type
     }
 
@@ -77,24 +123,21 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         &mut self,
         elements: &&[HirExpr<'a, 'bump>],
     ) -> HirType<'a, 'bump> {
-        if elements.is_empty() {
-            self.record(TypeErrorKind::TypeCannotBeInferred);
+        let Some(first) = elements.first() else {
             return HirType::synthetic(HirTypeKind::Unknown);
-        }
-
-        let first_ty = self.check_expr(&elements[0]);
-        self.check_and_record_value_use(&elements[0], &first_ty);
-
+        };
+        let first_ty = self.check_expr(first);
+        self.check_and_record_value_use(first, &first_ty);
         for elem in &elements[1..] {
             let elem_ty = self.check_expr(elem);
             self.check_and_record_value_use(elem, &elem_ty);
-            let result = self.types_compatible(&first_ty, &elem_ty);
-            self.recover(result, ());
         }
 
         HirType::synthetic(HirTypeKind::Array(
             self.context.bump.alloc_value(first_ty),
-            elements.len(),
+            self.context
+                .bump
+                .alloc_value(HirExpr::Number(elements.len() as i64, self.current_span)),
         ))
     }
 
@@ -105,9 +148,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     ) -> HirType<'a, 'bump> {
         let usize_ty = HirType::synthetic(HirTypeKind::Usize);
         let object_ty = self.check_expr_suppressed(object);
-        let index_ty = self.check_expr_expected(index, &usize_ty);
-
-        self.recover(self.types_compatible(&usize_ty, &index_ty), ());
+        let _ = self.check_expr_expected(index, &usize_ty);
 
         if let Some((root, path)) = self.static_field_path(object) {
             if let Some(node) = self.init_node(root) {
@@ -295,9 +336,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         op: &Operator,
         right: &&HirExpr<'a, 'bump>,
     ) -> HirType<'a, 'bump> {
-        let (left_type, right_type) = self.check_operands(left, right);
-        let result = self.check_binary_op(&left_type, op, &right_type);
-        self.recover(result, HirType::synthetic(HirTypeKind::Unknown))
+        let (l, r) = self.check_operands(left, right);
+        self.binary_op_result_type(&l, op, &r)
     }
 
     pub fn check_comparison_expr(
@@ -306,9 +346,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         op: &Operator,
         right: &&HirExpr<'a, 'bump>,
     ) -> HirType<'a, 'bump> {
-        let (left_type, right_type) = self.check_operands(left, right);
-        let result = self.check_binary_op(&left_type, op, &right_type);
-        self.recover(result, HirType::synthetic(HirTypeKind::Unknown))
+        let (l, r) = self.check_operands(left, right);
+        self.binary_op_result_type(&l, op, &r)
     }
 
     fn is_definitely_initialized(&self, root: StrId, path: &[StrId]) -> bool {
@@ -531,9 +570,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         _ => None,
                     };
                     match self.const_int_value(index, 0) {
-                        Some(i) if !is_uninit_value => {
-                            self.mark_array_range(root, &path, i, i + 1, len)
-                        }
+                        Some(i) if !is_uninit_value => self.mark_array_range(
+                            root,
+                            &path,
+                            i,
+                            i + 1,
+                            len.map(|l| self.array_len_value(l)).flatten(),
+                        ),
                         Some(i) => {
                             let root_node = self
                                 .init_node(root)
@@ -573,42 +616,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             _ => {}
         }
 
-        use ir::hir::AssignmentOperator::*;
-        let bin_result = match op {
-            Assign => self.types_compatible(&target_type, &value_type),
-            AddAssign => self
-                .check_binary_op(&target_type, &Operator::Add, &value_type)
-                .map(|_| ()),
-            SubtractAssign => self
-                .check_binary_op(&target_type, &Operator::Subtract, &value_type)
-                .map(|_| ()),
-            MultiplyAssign => self
-                .check_binary_op(&target_type, &Operator::Multiply, &value_type)
-                .map(|_| ()),
-            DivideAssign => self
-                .check_binary_op(&target_type, &Operator::Divide, &value_type)
-                .map(|_| ()),
-            ModuloAssign => self
-                .check_binary_op(&target_type, &Operator::Modulo, &value_type)
-                .map(|_| ()),
-            BitAndAssign => self
-                .check_binary_op(&target_type, &Operator::BitAnd, &value_type)
-                .map(|_| ()),
-            BitOrAssign => self
-                .check_binary_op(&target_type, &Operator::BitOr, &value_type)
-                .map(|_| ()),
-            BitXorAssign => self
-                .check_binary_op(&target_type, &Operator::BitXor, &value_type)
-                .map(|_| ()),
-            ShiftLeftAssign => self
-                .check_binary_op(&target_type, &Operator::ShiftLeft, &value_type)
-                .map(|_| ()),
-            ShiftRightAssign => self
-                .check_binary_op(&target_type, &Operator::ShiftRight, &value_type)
-                .map(|_| ()),
-        };
-        self.recover(bin_result, ());
-
         target_type
     }
 
@@ -623,7 +630,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             return HirType::synthetic(HirTypeKind::Void);
         };
         let Some(ty_struct) = self.context.get_struct(struct_name_id) else {
-            self.record(TypeErrorKind::UndefinedType(struct_name_id.to_string()));
             return HirType::synthetic(HirTypeKind::Struct {
                 name: *struct_name_id,
                 unmangled_name: *struct_name_id,
@@ -660,43 +666,25 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 None
             });
 
-        let resolved_field_types: Vec<HirType<'a, 'bump>> = match (
-            is_generic_decl,
-            inferred_type_args,
-        ) {
-            (true, Some(ta)) => match self.instantiate_struct(*struct_name_id, ta) {
-                Some(fields) => fields.to_vec(),
-                None => {
+        let resolved_field_types: Vec<HirType<'a, 'bump>> =
+            match (is_generic_decl, inferred_type_args) {
+                (true, Some(ta)) => match self.instantiate_struct(*struct_name_id, ta) {
+                    Some(fields) => fields.to_vec(),
+                    None => ty_struct.fields.iter().map(|f| f.field_type).collect(),
+                },
+                (true, None) => match self.instantiate_struct(*struct_name_id, &[]) {
+                    Some(fields) => fields.to_vec(),
+                    None => ty_struct.fields.iter().map(|f| f.field_type).collect(),
+                },
+                (false, Some(_)) => {
                     self.record(TypeErrorKind::Generic(format!(
-                        "struct `{}` expects {} type argument(s), found {}",
+                        "struct `{}` is not generic; no type arguments expected",
                         struct_name_id,
-                        ty_struct.generics.map(|g| g.len()).unwrap_or(0),
-                        ta.len(),
                     )));
                     ty_struct.fields.iter().map(|f| f.field_type).collect()
                 }
-            },
-            (true, None) => match self.instantiate_struct(*struct_name_id, &[]) {
-                Some(fields) => fields.to_vec(),
-                None => {
-                    self.record(TypeErrorKind::Generic(format!(
-                    "struct `{}` is generic and requires explicit type arguments, e.g. `{}<Type> {{ .. }}`",
-                    struct_name_id, struct_name_id,
-                )));
-                    ty_struct.fields.iter().map(|f| f.field_type).collect()
-                }
-            },
-            (false, Some(_)) => {
-                self.record(TypeErrorKind::Generic(format!(
-                    "struct `{}` is not generic; no type arguments expected",
-                    struct_name_id,
-                )));
-                ty_struct.fields.iter().map(|f| f.field_type).collect()
-            }
-            (false, None) => ty_struct.fields.iter().map(|f| f.field_type).collect(),
-        };
-
-        let mut seen: HashSet<StrId> = HashSet::default();
+                (false, None) => ty_struct.fields.iter().map(|f| f.field_type).collect(),
+            };
 
         for field_init in args {
             let field_idx = ty_struct
@@ -705,10 +693,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 .position(|f| f.name == field_init.name);
 
             let Some(field_idx) = field_idx else {
-                self.record(TypeErrorKind::FieldNotFound {
-                    struct_name: struct_name_id.to_string(),
-                    field: field_init.name.to_string(),
-                });
                 self.check_expr(&field_init.value);
                 continue;
             };
@@ -724,22 +708,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
             let field_type = resolved_field_types[field_idx];
 
-            if !seen.insert(field_init.name) {
-                self.record(TypeErrorKind::Generic(format!(
-                    "field `{}` initialized more than once",
-                    field_init.name
-                )));
-            }
-
             let arg_type = self.check_expr_expected(&field_init.value, &field_type);
             self.check_and_record_value_use(&field_init.value, &arg_type);
-            let result = self.types_compatible(&field_type, &arg_type);
-            self.recover(result, ());
 
             self.occurrences.push(Occurrence {
                 span: field_init.name_span,
                 name: field_init.name,
-                hir_name: field_init.name,
+                mangled_name: field_init.name,
                 ty: field_type,
                 module_idx: self.context.current_module_idx,
                 symbol: SymbolId::Field {
@@ -763,12 +738,15 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             )));
         }
 
-        let result_ty = HirType::synthetic(HirTypeKind::Struct {
-            name: *struct_name_id,
-            unmangled_name: ty_struct.unmangled_name,
-            field_types: self.context.bump.alloc_slice(&resolved_field_types),
-            type_args: inferred_type_args.unwrap_or(&[]),
-        });
+        let result_ty = HirType::new(
+            HirTypeKind::Struct {
+                name: *struct_name_id,
+                unmangled_name: ty_struct.unmangled_name,
+                field_types: self.context.bump.alloc_slice(&resolved_field_types),
+                type_args: inferred_type_args.unwrap_or(&[]),
+            },
+            self.current_span,
+        );
         if let Some(owner) = self.context.struct_owner(struct_name_id) {
             self.record_item_occurrence_named(
                 *name_span,
@@ -792,20 +770,10 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
 
         let Some(func) = self.context.get_function(name) else {
-            self.record(TypeErrorKind::UndefinedFunction(name.to_string()));
-            return HirType::synthetic(HirTypeKind::Unknown);
+            return HirType::new(HirTypeKind::Unknown, self.current_span);
         };
 
         let declared_generics = func.generics.unwrap_or(&[]);
-
-        if type_args.len() > declared_generics.len() {
-            self.record(TypeErrorKind::Generic(format!(
-                "function `{}` expects at most {} generic argument(s), found {}",
-                name,
-                declared_generics.len(),
-                type_args.len(),
-            )));
-        }
 
         // Explicit args first, then fill remaining generics from their defaults
         // (same pattern check_call_expr uses for the `type_args: None` case).
@@ -820,12 +788,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     subs.insert(g.name, resolved);
                 }
                 None => {
-                    self.record(TypeErrorKind::Generic(format!(
-                        "function `{}` expects {} generic argument(s), found {}",
-                        name,
-                        declared_generics.len(),
-                        type_args.len(),
-                    )));
                     break;
                 }
             }
@@ -847,7 +809,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
         let unsubstituted_ret = func
             .return_type
-            .unwrap_or(HirType::synthetic(HirTypeKind::Void));
+            .unwrap_or(HirType::new(HirTypeKind::Void, func.name_span));
         let return_type = if subs.is_empty() {
             unsubstituted_ret
         } else {
@@ -862,15 +824,18 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             .map(|g| {
                 subs.get(&g.name)
                     .copied()
-                    .unwrap_or(HirType::synthetic(HirTypeKind::Unknown))
+                    .unwrap_or(HirType::new(HirTypeKind::Unknown, g.span))
             })
             .collect();
         self.record_instance_args(expr, &full_args);
 
-        HirType::synthetic(HirTypeKind::Lambda {
-            params: self.context.bump.alloc_slice(&param_types),
-            return_type: self.context.bump.alloc_value(return_type),
-        })
+        HirType::new(
+            HirTypeKind::Lambda {
+                params: self.context.bump.alloc_slice(&param_types),
+                return_type: self.context.bump.alloc_value(return_type),
+            },
+            self.current_span,
+        )
     }
 
     pub fn check_slice_expr(
@@ -880,13 +845,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         end: &&HirExpr<'a, 'bump>,
     ) -> HirType<'a, 'bump> {
         let object_ty = self.check_expr_suppressed(object);
-        let start_ty = self.check_expr(start);
-        let end_ty = self.check_expr(end);
-        if !self.is_integer(&start_ty) || !self.is_integer(&end_ty) {
-            self.record(TypeErrorKind::Generic(
-                "slice bounds must be integers".to_string(),
-            ));
-        }
         if matches!(Self::strip_ref(&object_ty).kind, HirTypeKind::Array(..)) {
             self.check_slice_range_init(object, start, end);
         }
@@ -901,7 +859,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 }
 
                 match inner.kind {
-                    HirTypeKind::Slice(inner) => HirType::synthetic(HirTypeKind::Slice(inner)),
+                    HirTypeKind::Slice(inner) => {
+                        HirType::new(HirTypeKind::Slice(inner), self.current_span)
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -921,13 +881,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 }
 
                 HirTypeKind::String => HirType::synthetic(HirTypeKind::String),
-                _ => {
-                    self.record(TypeErrorKind::Generic(format!(
-                        "cannot slice type `{}`",
-                        object_ty
-                    )));
-                    HirType::synthetic(HirTypeKind::Unknown)
-                }
+                _ => HirType::synthetic(HirTypeKind::Unknown),
             },
         }
     }
@@ -942,18 +896,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let end_ty = self.check_expr(end);
         self.check_and_record_value_use(start, &start_ty);
         self.check_and_record_value_use(end, &end_ty);
-        if !self.is_integer(&start_ty) {
-            self.record(TypeErrorKind::Generic(format!(
-                "range bounds must be integers, found `{}`",
-                type_to_string(&start_ty, &self.context.string_pool)
-            )));
-        }
-        let result = self.types_compatible(&start_ty, &end_ty);
-        self.recover(result, ());
-        HirType::synthetic(HirTypeKind::Range {
-            elem: self.context.bump.alloc_value(start_ty),
-            inclusive: *inclusive,
-        })
+        HirType::new(
+            HirTypeKind::Range {
+                elem: self.context.bump.alloc_value(start_ty),
+                inclusive: *inclusive,
+            },
+            self.current_span,
+        )
     }
 
     pub fn check_block_expr(
@@ -1028,13 +977,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             }
 
             if let Some(guard) = arm.guard {
-                let guard_type = self.check_expr(guard);
-                if guard_type.kind != HirTypeKind::Boolean {
-                    self.record(TypeErrorKind::TypeMismatch {
-                        expected: "bool".to_string(),
-                        found: type_to_string(&guard_type, &self.context.string_pool).to_string(),
-                    });
-                }
+                let _ = self.check_expr(guard);
             }
 
             let arm_ty = self
@@ -1061,8 +1004,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.join_value_types(&arm_types)
     }
 
-    fn is_lit(e: &HirExpr<'a, 'bump>) -> bool {
-        matches!(e, HirExpr::Number(..) | HirExpr::Decimal(..))
+    fn is_lit(expr: &HirExpr<'a, 'bump>) -> bool {
+        matches!(expr, HirExpr::Number(..) | HirExpr::Decimal(..))
     }
 
     fn check_operands(
@@ -1084,14 +1027,18 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
     }
 
-    fn lookup_module_const_with_owner(&self, name: StrId) -> Option<(ConstDecl<'a, 'bump>, usize)> {
+    fn lookup_module_const_with_owner(
+        &self,
+        name: StrId,
+    ) -> Option<(ConstDecl<'a, 'bump>, ir::graph_ids::ModuleId)> {
         let cur = self.context.current_module_idx;
         if let Some(t) = self.module_consts.get(&cur).and_then(|m| m.get(&name)) {
             return Some((*t, cur));
         }
 
         let imp = self.imports_by_module.get(&cur)?;
-        let mut mods: Vec<usize> = imp.named.get(&name).copied().into_iter().collect();
+        let mut mods: Vec<ir::graph_ids::ModuleId> =
+            imp.named.get(&name).copied().into_iter().collect();
         mods.extend(imp.modules.iter().copied());
         mods.extend(imp.wildcard.iter().copied());
         mods.into_iter()
@@ -1101,14 +1048,15 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     pub fn lookup_module_static_with_owner(
         &self,
         name: StrId,
-    ) -> Option<(StaticDecl<'a, 'bump>, usize)> {
+    ) -> Option<(StaticDecl<'a, 'bump>, ir::graph_ids::ModuleId)> {
         let cur = self.context.current_module_idx;
         if let Some(t) = self.module_statics.get(&cur).and_then(|m| m.get(&name)) {
             return Some((*t, cur));
         }
 
         let imp = self.imports_by_module.get(&cur)?;
-        let mut mods: Vec<usize> = imp.named.get(&name).copied().into_iter().collect();
+        let mut mods: Vec<ir::graph_ids::ModuleId> =
+            imp.named.get(&name).copied().into_iter().collect();
         mods.extend(imp.modules.iter().copied());
         mods.extend(imp.wildcard.iter().copied());
         mods.into_iter()
@@ -1157,7 +1105,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             self.occurrences.push(Occurrence {
                 span: *span,
                 name: *name,
-                hir_name: *name,
+                mangled_name: *name,
                 ty,
                 module_idx: self.context.current_module_idx,
                 symbol: symbol_id,
@@ -1256,8 +1204,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     ) -> HirType<'a, 'bump> {
         self.set_span(span);
         let Some(enum_def) = self.context.get_enum(enum_name) else {
-            self.record(TypeErrorKind::UndefinedType(enum_name.to_string()));
-            return HirType::synthetic(HirTypeKind::Unknown);
+            return HirType::new(HirTypeKind::Unknown, self.current_span);
         };
         self.check_bare_name_import(
             self.context.enum_owner(enum_name),
@@ -1274,11 +1221,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
         let variant_def = enum_def.variants.iter().find(|v| v.name == variant);
         let Some(variant_def) = variant_def else {
-            self.record(TypeErrorKind::Generic(format!(
-                "enum `{}` has no variant `{}`",
-                enum_name, variant
-            )));
-            return HirType::synthetic(HirTypeKind::Unknown);
+            return HirType::new(HirTypeKind::Unknown, self.current_span);
         };
 
         let is_generic_decl = enum_def.generics.is_some_and(|g| !g.is_empty());
@@ -1312,15 +1255,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     .find(|(name, _)| *name == *variant)
                     .map(|(_, fields)| fields.to_vec())
                     .unwrap_or_else(|| variant_def.fields.iter().map(|f| f.field_type).collect()),
-                None => {
-                    self.record(TypeErrorKind::Generic(format!(
-                        "enum `{}` expects {} type argument(s), found {}",
-                        enum_name,
-                        enum_def.generics.map(|g| g.len()).unwrap_or(0),
-                        ta.len(),
-                    )));
-                    variant_def.fields.iter().map(|f| f.field_type).collect()
-                }
+                None => variant_def.fields.iter().map(|f| f.field_type).collect(),
             },
             (true, None) => variant_def
                 .fields
@@ -1345,8 +1280,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
 
         let mut arg_types: Vec<HirType<'a, 'bump>> = Vec::with_capacity(args.len());
-        let mut deferred: Vec<usize> = Vec::new(); // args whose field type still has an unresolved generic
-        for (i, (arg, field_type)) in args.iter().zip(resolved_field_types.iter()).enumerate() {
+        for (arg, field_type) in args.iter().zip(resolved_field_types.iter()) {
             let still_generic = is_generic_decl
                 && type_args.is_none()
                 && matches!(field_type.kind, HirTypeKind::Generic(_));
@@ -1356,11 +1290,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 self.check_expr_expected(arg, field_type)
             };
             self.check_and_record_value_use(arg, &arg_type);
-            if still_generic {
-                deferred.push(i);
-            } else {
-                self.recover(self.types_compatible(field_type, &arg_type), ());
-            }
             arg_types.push(arg_type);
         }
 
@@ -1375,28 +1304,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             let mut subs = infer_subs; // expected-derived entries take priority
             for (declared_field, actual_ty) in variant_def.fields.iter().zip(arg_types.iter()) {
                 self.unify_generic(&declared_field.field_type, actual_ty, &mut subs);
-            }
-            let unresolved: Vec<&str> = generics
-                .iter()
-                .filter(|g| !subs.contains_key(&g.name))
-                .map(|g| g.name.as_str())
-                .collect();
-            if !unresolved.is_empty() {
-                self.record(TypeErrorKind::Generic(format!(
-                    "enum `{}` is generic and its type argument(s) {} could not be inferred; \
-                     add explicit type arguments, e.g. `{}<Type>::{}(..)`",
-                    enum_name,
-                    unresolved.join(", "),
-                    enum_name,
-                    variant,
-                )));
-            }
-            // Late compat check for args whose field type was a bare generic.
-            for i in deferred {
-                let want = self.substitute_type_local(&variant_def.fields[i].field_type, &subs);
-                if !matches!(want.kind, HirTypeKind::Generic(_)) {
-                    self.recover(self.types_compatible(&want, &arg_types[i]), ());
-                }
             }
             let inferred: Vec<HirType<'a, 'bump>> = generics
                 .iter()
@@ -1429,7 +1336,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             self.occurrences.push(Occurrence {
                 span: variant_span,
                 name: *variant,
-                hir_name: *variant,
+                mangled_name: *variant,
                 ty: result_ty,
                 module_idx: self.context.current_module_idx,
                 symbol: SymbolId::Variant {
@@ -1583,129 +1490,44 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         ty
     }
 
-    pub fn check_binary_op(
+    pub fn binary_op_result_type(
         &self,
         left: &HirType<'a, 'bump>,
         op: &Operator,
         right: &HirType<'a, 'bump>,
-    ) -> TypeCheckResult<'a, HirType<'a, 'bump>> {
+    ) -> HirType<'a, 'bump> {
         use Operator::*;
-
-        if matches!(op, Add | Subtract)
-            && matches!(left.kind, HirTypeKind::UnsafePointer { .. })
-            && self.is_integer(right)
-        {
-            return Ok(*left);
-        }
 
         match op {
             Add | Subtract | Multiply | Divide | Modulo => {
-                if self.is_numeric(left) && self.is_numeric(right) {
-                    // `0 - x` with a float `x` should yield the float type.
-                    let is_float = |t: &HirType<'a, 'bump>| {
-                        matches!(t.kind, HirTypeKind::F32 | HirTypeKind::F64)
-                    };
-                    Ok(if is_float(right) && !is_float(left) {
-                        *right
-                    } else {
-                        *left
-                    })
+                let is_float =
+                    |t: &HirType<'a, 'bump>| matches!(t.kind, HirTypeKind::F32 | HirTypeKind::F64);
+                if is_float(right) && !is_float(left) {
+                    *right
                 } else {
-                    Err(TypeErrorKind::InvalidBinaryOp {
-                        op: operator_symbol(op),
-                        left: type_to_string(left, &self.context.string_pool).to_string(),
-                        right: type_to_string(right, &self.context.string_pool).to_string(),
-                    }
-                    .at(self.current_span))
+                    *left
                 }
             }
-
-            Equals | NotEquals => {
-                if matches!((&left.kind, &right.kind), (HirTypeKind::Generic(a), HirTypeKind::Generic(b)) if a == b)
-                {
-                    return Ok(HirType::synthetic(HirTypeKind::Boolean));
-                }
-
-                if self.is_comparable(left) && self.is_comparable(right) {
-                    Ok(HirType::synthetic(HirTypeKind::Boolean))
-                } else if self.is_reference_like(left)
-                    && self.is_reference_like(right)
-                    && self.types_structurally_equal(left, right)
-                {
-                    // Raw pointer address comparison
-                    Ok(HirType::synthetic(HirTypeKind::Boolean))
-                } else if self.nullable_equality_compatible(left, right) {
-                    Ok(HirType::synthetic(HirTypeKind::Boolean))
-                } else {
-                    Err(TypeErrorKind::InvalidBinaryOp {
-                        op: operator_symbol(op),
-                        left: type_to_string(left, &self.context.string_pool).to_string(),
-                        right: type_to_string(right, &self.context.string_pool).to_string(),
-                    }
-                    .at(self.current_span))
-                }
-            }
-
-            LessThan | LessThanOrEqual | GreaterThan | GreaterThanOrEqual => {
-                if self.is_comparable(left) && self.is_comparable(right) {
-                    Ok(HirType::synthetic(HirTypeKind::Boolean))
-                } else {
-                    Err(TypeErrorKind::InvalidBinaryOp {
-                        op: operator_symbol(op),
-                        left: type_to_string(left, &self.context.string_pool).to_string(),
-                        right: type_to_string(right, &self.context.string_pool).to_string(),
-                    }
-                    .at(self.current_span))
-                }
-            }
-
-            LogicalAnd | LogicalOr => {
-                if left.kind == HirTypeKind::Boolean && right.kind == HirTypeKind::Boolean {
-                    Ok(HirType::synthetic(HirTypeKind::Boolean))
-                } else {
-                    Err(TypeErrorKind::InvalidBinaryOp {
-                        op: operator_symbol(op),
-                        left: type_to_string(left, &self.context.string_pool).to_string(),
-                        right: type_to_string(right, &self.context.string_pool).to_string(),
-                    }
-                    .at(self.current_span))
-                }
-            }
-
-            BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight => {
-                if self.is_integer(left) && self.is_integer(right) {
-                    Ok(*left)
-                } else {
-                    Err(TypeErrorKind::InvalidBinaryOp {
-                        op: operator_symbol(op),
-                        left: type_to_string(left, &self.context.string_pool).to_string(),
-                        right: type_to_string(right, &self.context.string_pool).to_string(),
-                    }
-                    .at(self.current_span))
-                }
-            }
-
-            _ => Err(TypeErrorKind::Generic(format!(
-                "operator `{}` cannot appear in this position",
-                operator_symbol(op)
-            ))
-            .at(self.current_span)),
+            Equals | NotEquals | LessThan | LessThanOrEqual | GreaterThan | GreaterThanOrEqual
+            | LogicalAnd | LogicalOr => HirType::synthetic(HirTypeKind::Boolean),
+            BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight => *left,
+            _ => HirType::synthetic(HirTypeKind::Unknown),
         }
     }
 
     pub fn check_bare_name_import(
         &mut self,
-        _declaring_module: Option<usize>, // keep the signature, ignore it
+        _declaring_module: Option<ir::graph_ids::ModuleId>, // keep the signature, ignore it
         name: StrId,
         name_str: &str,
         kind: BareImportKind,
     ) {
         let current = self.context.current_module_idx;
-        let by_module: &FxHashMap<usize, HashSet<StrId>> = match kind {
+        let by_module: &FxHashMap<ir::graph_ids::ModuleId, HashSet<StrId>> = match kind {
             BareImportKind::Struct => &self.structs_by_module,
             BareImportKind::Enum => &self.enums_by_module,
         };
-        let declaring: Vec<usize> = by_module
+        let declaring: Vec<ir::graph_ids::ModuleId> = by_module
             .iter()
             .filter(|(_, s)| s.contains(&name))
             .map(|(&m, _)| m)
@@ -1723,8 +1545,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         if explicit {
             return;
         }
-        let wildcard: Vec<usize> = imp.map(|i| i.wildcard.clone()).unwrap_or_default();
-        let visible: Vec<usize> = wildcard
+        let wildcard: Vec<ir::graph_ids::ModuleId> =
+            imp.map(|i| i.wildcard.clone()).unwrap_or_default();
+        let visible: Vec<ir::graph_ids::ModuleId> = wildcard
             .iter()
             .copied()
             .filter(|m| declaring.contains(m))
@@ -1774,20 +1597,21 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     pub fn check_visibility(
         &self,
         visibility: Visibility,
-        declaring_module_idx: usize,
+        declaring_module_idx: ir::graph_ids::ModuleId,
         item_kind: &str,
         item_name: &str,
     ) -> TypeCheckResult<'a, ()> {
+        let db = self.context.dep_graph.borrow();
+        let dg = db.get_graph();
+        let cur = self.context.current_module_idx;
         let visible = match visibility {
             Visibility::Public => true,
-            Visibility::Private => self.context.current_module_idx == declaring_module_idx,
-            // TODO: Module can't be implemented until we implement the build system and modules
-            // For now, it's equivalent to `internal`
-            Visibility::Module | Visibility::Internal => {
-                let cur = self.package_root(self.context.current_module_idx);
-                let decl = self.package_root(declaring_module_idx);
-                cur.is_some() && cur == decl
+            Visibility::Private => cur == declaring_module_idx,
+            Visibility::Module => {
+                dg.get_unit_of(cur) == dg.get_unit_of(declaring_module_idx)
+                    && dg.get_package_segments(cur) == dg.get_package_segments(declaring_module_idx)
             }
+            Visibility::Internal => dg.get_unit_of(cur) == dg.get_unit_of(declaring_module_idx),
         };
 
         if visible {
@@ -1799,14 +1623,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             ))
             .at(self.current_span))
         }
-    }
-
-    /// Package identity for visibility: the library root, e.g. `zeta`.
-    fn package_root(&self, module_idx: usize) -> Option<String> {
-        let dg = self.context.dep_graph.borrow();
-        let pkg = dg.get_module_package(module_idx)?;
-        let s = pkg.to_string();
-        Some(s.split("::").next().unwrap_or(&s).to_string())
     }
 
     fn field_receiver_type(
@@ -1901,121 +1717,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         ty
     }
 
-    pub fn check_cast_legality(
-        &self,
-        source: &HirType<'a, 'bump>,
-        target: &HirType<'a, 'bump>,
-    ) -> TypeCheckResult<'a, ()> {
-        if self.types_structurally_equal(source, target) {
-            return Ok(());
-        }
-
-        let is_ptr = |t: &HirType<'a, 'bump>| {
-            matches!(
-                t.kind,
-                HirTypeKind::SafePointer { .. }
-                    | HirTypeKind::UnsafePointer { .. }
-                    | HirTypeKind::OwnedPointer { .. }
-            )
-        };
-
-        // `void` as a pointee acts as a wildcard, like C's `void*`: any pointee
-        // type may be cast to/from a pointer-to-void.
-        let is_void = |t: &HirType<'a, 'bump>| matches!(t.kind, HirTypeKind::Void);
-        let pointee_compatible = |a: &HirType<'a, 'bump>, b: &HirType<'a, 'bump>| {
-            is_void(a) || is_void(b) || self.types_structurally_equal(a, b)
-        };
-
-        let ok = match (&source.kind, &target.kind) {
-            _ if self.is_numeric(source) && self.is_numeric(target) => true,
-            (HirTypeKind::Char, _) if self.is_numeric(target) => true,
-            (HirTypeKind::Boolean, _) if self.is_numeric(target) => true,
-
-            (
-                HirTypeKind::Ref {
-                    inner: src,
-                    ref_kind,
-                    ..
-                },
-                HirTypeKind::SafePointer {
-                    inner: dst,
-                    mutability_state,
-                }
-                | HirTypeKind::UnsafePointer {
-                    inner: dst,
-                    mutability_state,
-                },
-            ) => {
-                let mut_ok =
-                    *ref_kind != RefKind::Shared || *mutability_state == MutabilityState::Const;
-                mut_ok
-                    && match &src.kind {
-                        HirTypeKind::Array(e, _) | HirTypeKind::Slice(e) => {
-                            pointee_compatible(e, dst) || pointee_compatible(src, dst)
-                        }
-                        _ => pointee_compatible(src, dst),
-                    }
-            }
-
-            (
-                HirTypeKind::Lambda { .. },
-                HirTypeKind::SafePointer { inner: dst, .. }
-                | HirTypeKind::UnsafePointer { inner: dst, .. },
-            ) if is_void(dst) => true,
-
-            (
-                HirTypeKind::SafePointer { .. } | HirTypeKind::UnsafePointer { .. },
-                HirTypeKind::UnsafePointer { .. },
-            ) => true,
-
-            (
-                HirTypeKind::UnsafePointer { inner: src, .. },
-                HirTypeKind::SafePointer { inner: dst, .. },
-            )
-            | (
-                HirTypeKind::SafePointer { inner: src, .. },
-                HirTypeKind::SafePointer { inner: dst, .. },
-            ) => pointee_compatible(src, dst),
-
-            (HirTypeKind::Slice(src), HirTypeKind::SafePointer { inner: dst, .. }) => {
-                pointee_compatible(src, dst)
-            }
-            (HirTypeKind::Slice(src), HirTypeKind::UnsafePointer { inner: dst, .. }) => {
-                pointee_compatible(src, dst)
-            }
-            (HirTypeKind::Array(src, _), HirTypeKind::SafePointer { inner: dst, .. }) => {
-                pointee_compatible(src, dst)
-            }
-            (HirTypeKind::Array(src, _), HirTypeKind::UnsafePointer { inner: dst, .. }) => {
-                pointee_compatible(src, dst)
-            }
-
-            (
-                HirTypeKind::OwnedPointer { inner: owned, .. },
-                HirTypeKind::SafePointer { inner: dst, .. }
-                | HirTypeKind::UnsafePointer { inner: dst, .. },
-            ) => match &owned.kind {
-                HirTypeKind::Slice(src) => pointee_compatible(src, dst),
-                _ => pointee_compatible(owned, dst),
-            },
-
-            _ if is_ptr(source) && self.is_integer(target) => true,
-            _ if self.is_integer(source) && is_ptr(target) => true,
-            _ => false,
-        };
-
-        if ok {
-            Ok(())
-        } else {
-            Err(TypeErrorKind::Generic(format!(
-                "cannot cast `{}` as `{}`: no defined conversion between these types",
-                type_to_string(source, &self.context.string_pool),
-                type_to_string(target, &self.context.string_pool),
-            ))
-            .at(self.current_span))
-        }
-    }
-
     pub fn check_or_else_expr(
         &mut self,
         value: &HirExpr<'a, 'bump>,
@@ -2027,13 +1728,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let inner = match value_ty.kind {
             HirTypeKind::Nullable(inner) => *inner,
             HirTypeKind::Unknown => value_ty,
-            _ => {
-                self.record(TypeErrorKind::Generic(format!(
-                    "`else` used on non-nullable type `{}`",
-                    type_to_string(&value_ty, &self.context.string_pool)
-                )));
-                value_ty
-            }
+            _ => value_ty,
         };
 
         // The else body only runs when the value is null.
@@ -2044,10 +1739,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             // Diverges (return/break/panic): that path never reaches the code after us.
             self.move_state = before;
         } else {
-            if !matches!(inner.kind, HirTypeKind::Unknown) {
-                let r = self.types_compatible(&inner, &else_ty);
-                self.recover(r, ());
-            }
             let mut joined = before;
             joined.join_assign(&self.move_state);
             self.move_state = joined;
@@ -2101,7 +1792,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.occurrences.push(Occurrence {
             span: span,
             name: field,
-            hir_name: field,
+            mangled_name: field,
             ty,
             module_idx: self.context.current_module_idx,
             symbol: SymbolId::Field {
@@ -2244,7 +1935,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 ..ty.span
             },
             name: field,
-            hir_name: field,
+            mangled_name: field,
             ty: decl.field_type,
             module_idx: self.context.current_module_idx,
             symbol: SymbolId::Field {

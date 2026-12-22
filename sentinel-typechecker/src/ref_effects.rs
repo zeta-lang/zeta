@@ -179,7 +179,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     }
                 }
             }
-            HirExpr::Cast { expr: inner, .. } => {
+            HirExpr::Cast { expr: inner, .. } | HirExpr::Coerce { expr: inner, .. } => {
                 self.collect_root_accesses_expr(inner, root, writes, reads);
             }
             HirExpr::Intrinsic { args, .. } => {

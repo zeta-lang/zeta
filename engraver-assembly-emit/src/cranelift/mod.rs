@@ -5,6 +5,23 @@ use ir::ssa_ir::SsaType;
 pub mod cranelift_backend;
 mod cranelift_intrinsics;
 
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BackendError {
+    #[error("unsupported target: {0}")]
+    UnsupportedTarget(#[from] cranelift_codegen::isa::LookupError),
+
+    #[error("failed to construct target ISA: {0}")]
+    Isa(#[source] cranelift_codegen::CodegenError),
+
+    #[error("failed to configure Cranelift settings: {0}")]
+    Settings(#[from] cranelift_codegen::settings::SetError),
+
+    #[error("failed to create object module: {0}")]
+    ObjectBuilder(#[from] cranelift_module::ModuleError),
+}
+
 fn clif_type(ty: &SsaType) -> Type {
     match ty {
         SsaType::I8 => types::I8,
@@ -31,11 +48,11 @@ fn clif_type(ty: &SsaType) -> Type {
         SsaType::Enum { .. } => types::I64,   // Tagged union, passed by reference
         SsaType::Tuple(_) => types::I64,      // Tuples passed by reference
         SsaType::Pointer(_, _) => types::I64, // Pointers are 64-bit
-        SsaType::Dyn => types::I64,           // Trait object (fat pointer)
+        SsaType::Dyn => types::I64,           // Interface object (fat pointer)
         SsaType::Slice(_) => types::I64,      // Slice (fat pointer)
         SsaType::Null => types::I64,
         SsaType::Char => types::I32,
-        SsaType::Interface(_str_id, _) => todo!(),
+        SsaType::Interface(..) => types::I64,
         SsaType::Nullable(_ssa_type) => types::I64, // pointer
         SsaType::Array(_, _) => types::I64,         // pointer
         SsaType::Owned(_) => types::I64,            // Pointers are 64-bit

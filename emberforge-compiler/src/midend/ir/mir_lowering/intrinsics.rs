@@ -56,24 +56,24 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         place: &HirExpr<'a, 'bump>,
         new_expr: &HirExpr<'a, 'bump>,
-        span: &SourceSpan<'a>,
+        span: SourceSpan<'a>,
     ) -> Value {
         self.record_move_if_any(new_expr);
 
         if let HirExpr::Ident(name, ident_span) = place {
-            let rhs = self.lower_expr(new_expr);
-            let old = self.lower_expr(place);
+            let rhs = self.lower_expr(new_expr, span);
+            let old = self.lower_expr(place, span);
             self.record_move_if_any(place);
             self.handle_ident(AssignmentOperator::Assign, rhs, *name, *ident_span);
             return old;
         }
 
-        let (addr, ty) = self.lower_place_addr(place, span);
-        let init = self.lower_init_operand(new_expr, &ty);
+        let (addr, ty) = self.lower_place_addr(place, &span);
+        let init = self.lower_init_operand(new_expr, &ty, span);
 
         let old = self.load_by_value(addr, &ty);
 
-        self.store_init(addr, 0, &ty, init);
+        self.store_init(addr, 0, &ty, init, span);
 
         match self.static_field_path_mir(place) {
             Some((root, path)) => self
@@ -107,37 +107,37 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         use ir::hir::IntrinsicKind;
 
         match kind {
-            IntrinsicKind::PtrRead => self.emit_ptr_read_intrinsic(type_args, args),
-            IntrinsicKind::PtrWrite => self.emit_ptr_write_intrinsic(type_args, args),
-            IntrinsicKind::PtrCopy => self.emit_ptr_copy_intrinsic(type_args, args, true),
+            IntrinsicKind::PtrRead => self.emit_ptr_read_intrinsic(type_args, args, span),
+            IntrinsicKind::PtrWrite => self.emit_ptr_write_intrinsic(type_args, args, span),
+            IntrinsicKind::PtrCopy => self.emit_ptr_copy_intrinsic(type_args, args, true, span),
             IntrinsicKind::PtrCopyNonoverlapping => {
-                self.emit_ptr_copy_intrinsic(type_args, args, false)
+                self.emit_ptr_copy_intrinsic(type_args, args, false, span)
             }
             IntrinsicKind::DropInPlace => self.emit_drop_in_place_intrinsic(type_args, args, span),
-            IntrinsicKind::FnPtr => {
-                panic!("fn_ptr intrinsic is not supported");
+            IntrinsicKind::FuncPtr => {
+                panic!("func_ptr intrinsic is not supported");
             }
-            IntrinsicKind::Leak => self.emit_leak_intrinsic(args),
+            IntrinsicKind::Leak => self.emit_leak_intrinsic(args, span),
             IntrinsicKind::Replace => {
                 let place_expr: &HirExpr<'a, 'bump> = match &args[0] {
                     HirExpr::Ref { expr, .. } => expr,
                     other => other,
                 };
-                self.lower_replace_intrinsic(place_expr, &args[1], &span)
+                self.lower_replace_intrinsic(place_expr, &args[1], span)
             }
-            IntrinsicKind::Reinterpret => self.emit_reinterpret_intrinsic(type_args, args),
+            IntrinsicKind::Reinterpret => self.emit_reinterpret_intrinsic(type_args, args, span),
             IntrinsicKind::Unreachable => self.emit_unreachable_intrinsic(),
             IntrinsicKind::SizeOf | IntrinsicKind::AlignOf | IntrinsicKind::TypeName => {
                 self.emit_native_intrinsic(kind, type_args)
             }
 
-            IntrinsicKind::AssertAlign => self.emit_assert_align_intrinsic(args),
+            IntrinsicKind::AssertAlign => self.emit_assert_align_intrinsic(args, span),
 
             IntrinsicKind::AssumeInit => self.emit_assume_init_intrinsic(args),
 
-            IntrinsicKind::MemForget => self.emit_mem_forget_intrinsic(args),
+            IntrinsicKind::MemForget => self.emit_mem_forget_intrinsic(args, span),
 
-            IntrinsicKind::Own => self.emit_own_intrinsic(args),
+            IntrinsicKind::Own => self.emit_own_intrinsic(args, span),
             IntrinsicKind::AtomicLoad
             | IntrinsicKind::AtomicStore
             | IntrinsicKind::AtomicSwap
@@ -147,7 +147,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             | IntrinsicKind::AtomicFetchAnd
             | IntrinsicKind::AtomicFetchOr
             | IntrinsicKind::AtomicFetchXor
-            | IntrinsicKind::AtomicFence => self.lower_atomic(kind, type_args, args),
+            | IntrinsicKind::AtomicFence => self.lower_atomic(kind, type_args, args, span),
 
             IntrinsicKind::CpuRelax => self.emit_cpu_relax_intrinsic(),
         }
@@ -168,8 +168,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         dest
     }
 
-    fn emit_own_intrinsic(&mut self, args: &[HirExpr<'a, 'bump>]) -> Value {
-        let ptr_val = self.lower_expr(&args[0]);
+    fn emit_own_intrinsic(&mut self, args: &[HirExpr<'a, 'bump>], span: SourceSpan<'a>) -> Value {
+        let ptr_val = self.lower_expr(&args[0], span);
         let ptr_ty = self
             .current_block_data
             .value_types
@@ -192,8 +192,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         match len_cap_exprs {
             // Owned slice: {ptr, len, cap} fat pointer, 24 bytes.
             Some((len_expr, cap_expr)) => {
-                let len_val = self.lower_expr(len_expr);
-                let cap_val = self.lower_expr(cap_expr);
+                let len_val = self.lower_expr(len_expr, span);
+                let cap_val = self.lower_expr(cap_expr, span);
 
                 let fat_ptr = self.current_block_data.fresh_value();
                 let fat_ptr_layout_ty = SsaType::Tuple(vec![
@@ -240,7 +240,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 self.emit(Instruction::Cast {
                     dest,
                     value: Operand::Value(ptr_val),
-                    kind: cast_kind(&ptr_ty, &owned_ty),
+                    kind: cast_kind(&ptr_ty, &owned_ty, span),
                 });
                 self.current_block_data.value_types.insert(dest, owned_ty);
                 dest
@@ -248,11 +248,15 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
     }
 
-    fn emit_mem_forget_intrinsic(&mut self, args: &[HirExpr<'a, 'bump>]) -> Value {
+    fn emit_mem_forget_intrinsic(
+        &mut self,
+        args: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
+    ) -> Value {
         // Mark moved so emit_scope_drops skips it, then evaluate and discard.
         // No instruction is needed: the forgetting is the absence of a drop.
         self.record_arg_move(&args[0]);
-        let _ = self.lower_expr(&args[0]);
+        let _ = self.lower_expr(&args[0], span);
 
         let dest = self.current_block_data.fresh_value();
         self.current_block_data
@@ -281,9 +285,13 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         dest
     }
 
-    fn emit_assert_align_intrinsic(&mut self, args: &[HirExpr<'a, 'bump>]) -> Value {
-        let ptr_val = self.lower_expr(&args[0]);
-        let align_val = self.lower_expr(&args[1]);
+    fn emit_assert_align_intrinsic(
+        &mut self,
+        args: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
+    ) -> Value {
+        let ptr_val = self.lower_expr(&args[0], span);
+        let align_val = self.lower_expr(&args[1], span);
 
         // mask = align - 1; misaligned if (ptr & mask) != 0
         let one = self.current_block_data.fresh_value();
@@ -424,8 +432,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         type_args: &[HirType<'a, 'bump>],
         args: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
     ) -> Value {
-        let src = self.lower_expr(&args[0]);
+        let src = self.lower_expr(&args[0], span);
         let src_ty = self
             .current_block_data
             .value_types
@@ -437,7 +446,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         if src_ty == target_ty {
             src
         } else {
-            let kind = cast_kind(&src_ty, &target_ty);
+            let kind = cast_kind(&src_ty, &target_ty, span);
             let dest = self.current_block_data.fresh_value();
             self.emit(Instruction::Cast {
                 dest,
@@ -449,11 +458,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
     }
 
-    fn emit_leak_intrinsic(&mut self, args: &[HirExpr<'a, 'bump>]) -> Value {
+    fn emit_leak_intrinsic(&mut self, args: &[HirExpr<'a, 'bump>], span: SourceSpan<'a>) -> Value {
         // Mark `ctx` moved so emit_scope_drops skips it, and clear array flags if any.
         self.record_arg_move(&args[0]);
 
-        let mut src = self.lower_expr(&args[0]);
+        let mut src = self.lower_expr(&args[0], span);
         let mut src_ty = self.current_block_data.value_types[&src].clone();
 
         let dst_ty = match &src_ty {
@@ -489,7 +498,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         self.emit(Instruction::Cast {
             dest,
             value: Operand::Value(src),
-            kind: cast_kind(&src_ty, &dst_ty),
+            kind: cast_kind(&src_ty, &dst_ty, span),
         });
         self.current_block_data.value_types.insert(dest, dst_ty);
         dest
@@ -501,7 +510,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         args: &[HirExpr<'a, 'bump>],
         span: SourceSpan<'a>,
     ) -> Value {
-        let ptr = self.lower_expr(&args[0]);
+        let ptr = self.lower_expr(&args[0], span);
         let kind = match type_args.first() {
             Some(t) => t.drop_kind(),
             None => {
@@ -525,6 +534,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         kind: IntrinsicKind,
         type_args: &[HirType<'a, 'bump>],
         args: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
     ) -> Value {
         // index of the (success) ordering arg, and of the failure arg for CAS
         let (ord_idx, fail_idx) = match kind {
@@ -542,8 +552,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         };
 
         // Static if it resolves to a constant variant, otherwise lowered as a runtime value.
-        let succ = self.lower_ordering_sel(&args[ord_idx]);
-        let fail = fail_idx.map(|i| self.lower_ordering_sel(&args[i]));
+        let succ = self.lower_ordering_sel(&args[ord_idx], span);
+        let fail = fail_idx.map(|i| self.lower_ordering_sel(&args[i], span));
 
         let mut ops: SmallVec<Operand, 4> = SmallVec::new();
 
@@ -559,7 +569,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 "atomic: unsupported width {size}"
             );
 
-            let ptr = self.lower_expr(&args[0]);
+            let ptr = self.lower_expr(&args[0], span);
             ops.push(Operand::Value(ptr));
 
             match kind {
@@ -571,12 +581,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 | IntrinsicKind::AtomicFetchAnd
                 | IntrinsicKind::AtomicFetchOr
                 | IntrinsicKind::AtomicFetchXor => {
-                    let value = self.lower_expr_expected(&args[1], &ty);
+                    let value = self.lower_expr_expected(&args[1], &ty, span);
                     ops.push(Operand::Value(value));
                 }
                 IntrinsicKind::AtomicCas => {
-                    let expected = self.lower_expr_expected(&args[1], &ty);
-                    let desired = self.lower_expr_expected(&args[2], &ty);
+                    let expected = self.lower_expr_expected(&args[1], &ty, span);
+                    let desired = self.lower_expr_expected(&args[2], &ty, span);
                     ops.push(Operand::Value(expected));
                     ops.push(Operand::Value(desired));
                 }
@@ -919,10 +929,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
     }
 
-    fn lower_ordering_sel(&mut self, expr: &HirExpr<'a, 'bump>) -> OrdSel {
+    fn lower_ordering_sel(&mut self, expr: &HirExpr<'a, 'bump>, span: SourceSpan<'a>) -> OrdSel {
         match self.try_static_ordering(expr) {
             Some(o) => OrdSel::Static(o),
-            None => OrdSel::Dynamic(self.lower_expr(expr)),
+            None => OrdSel::Dynamic(self.lower_expr(expr, span)),
         }
     }
 
@@ -1009,8 +1019,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         type_args: &[HirType<'a, 'bump>],
         args: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
     ) -> Value {
-        let ptr = self.lower_expr(&args[0]);
+        let ptr = self.lower_expr(&args[0], span);
         let ty = self.ptr_pointee_ty("$ptr_read", ptr, type_args);
         self.load_by_value(ptr, &ty)
     }
@@ -1019,13 +1030,14 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         type_args: &[HirType<'a, 'bump>],
         args: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
     ) -> Value {
         self.record_move_if_any(&args[1]);
-        let ptr = self.lower_expr(&args[0]);
+        let ptr = self.lower_expr(&args[0], span);
         let ty = self.ptr_pointee_ty("$ptr_write", ptr, type_args);
-        let init = self.lower_init_operand(&args[1], &ty);
+        let init = self.lower_init_operand(&args[1], &ty, span);
         // No load and no drop of the old value: that is the whole point.
-        self.store_init(ptr, 0, &ty, init);
+        self.store_init(ptr, 0, &ty, init, span);
         self.unit_value()
     }
 
@@ -1034,11 +1046,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         type_args: &[HirType<'a, 'bump>],
         args: &[HirExpr<'a, 'bump>],
         overlapping: bool,
+        span: SourceSpan<'a>,
     ) -> Value {
-        let src = self.lower_expr(&args[0]);
-        let dst = self.lower_expr(&args[1]);
+        let src = self.lower_expr(&args[0], span);
+        let dst = self.lower_expr(&args[1], span);
         let ty = self.ptr_pointee_ty("$ptr_copy", src, type_args);
-        let count = self.lower_expr_expected(&args[2], &SsaType::Usize);
+        let count = self.lower_expr_expected(&args[2], &SsaType::Usize, span);
 
         let elem = ir::layout::sizeof_ssa(&ty, TargetInfo { ptr_bytes: 8 })
             .expect("$ptr_copy: element type has no known size");

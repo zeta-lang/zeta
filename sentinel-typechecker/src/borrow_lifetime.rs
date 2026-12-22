@@ -1,6 +1,6 @@
 use ir::{borrow_checker::LoanId, errors::type_error::TypeErrorKind, hir::StrId};
 
-use crate::{TypeChecker, auto_traits::AutoTrait};
+use crate::{TypeChecker, auto_interfaces::AutoInterface};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holder {
@@ -32,7 +32,7 @@ pub struct ObState {
 #[derive(Clone, Debug, Default)]
 pub struct CalleeConcurrency {
     /// (normal param index, Send/Sync bounds on that param's generic type)
-    pub auto_bounds: Vec<(usize, Vec<AutoTrait>)>,
+    pub auto_bounds: Vec<(usize, Vec<AutoInterface>)>,
     /// Normal param indices whose generic is declared `&static`.
     pub static_params: Vec<usize>,
 }

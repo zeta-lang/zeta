@@ -95,7 +95,10 @@ where
                 v.visit_expr(e);
             }
         }
-        HirExpr::Deref { expr, .. } | HirExpr::Cast { expr, .. } | HirExpr::Ref { expr, .. } => {
+        HirExpr::Deref { expr, .. }
+        | HirExpr::Cast { expr, .. }
+        | HirExpr::Coerce { expr, .. }
+        | HirExpr::Ref { expr, .. } => {
             v.visit_expr(expr);
         }
         HirExpr::Index { object, index, .. } => {
