@@ -3,7 +3,7 @@ use ir::diagnostics_context::{DiagnosticWarning, ParserDiagnosticsContext};
 use ir::errors::error::{DiagnosticError, ParseErrorKind};
 use ir::span::SourceSpan;
 use std::sync::Arc;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
 
 use crate::tokenizer::lexer::Lexer;
@@ -16,7 +16,7 @@ pub(crate) struct BinderCtx<'a, 'bump> {
 
 pub struct DescentParser<'a, 'bump> {
     pub(crate) cursor: Cursor<'a>,
-    pub(crate) bump: &'bump GrowableBump,
+    pub(crate) bump: &'bump GrowableAtomicBump<'bump>,
     pub(crate) string_pool: Arc<StringPool>,
     pub(crate) diag: ParserDiagnosticsContext<'a, 'bump>,
     pub(crate) pending_attrs: &'bump [Attribute<'a, 'bump>],
@@ -38,19 +38,6 @@ thread_local! {
     static DECL_SEP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-thread_local! {
-    static ACTIVE_STRING_POOL: std::cell::RefCell<Option<Arc<StringPool>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn set_active_string_pool(pool: Option<Arc<StringPool>>) {
-    ACTIVE_STRING_POOL.with(|p| *p.borrow_mut() = pool);
-}
-
-pub(crate) fn active_string_pool() -> Option<Arc<StringPool>> {
-    ACTIVE_STRING_POOL.with(|p| p.borrow().clone())
-}
-
 pub(crate) fn set_decl_sep(pos: Option<usize>) {
     DECL_SEP.with(|d| d.set(pos));
 }
@@ -59,14 +46,11 @@ pub(crate) fn at_decl_sep(pos: usize) -> bool {
     DECL_SEP.with(|d| d.get() == Some(pos))
 }
 
-pub type TopLevelParseResult<'a, 'bump> = Result<
-    (
-        Vec<Stmt<'a, 'bump>>,
-        Vec<DiagnosticError<'a>>,
-        Vec<DiagnosticWarning<'a>>,
-    ),
-    DiagnosticError<'a>,
->;
+pub type TopLevelParseResult<'a, 'bump> = (
+    Vec<Stmt<'a, 'bump>>,
+    Vec<DiagnosticError<'a>>,
+    Vec<DiagnosticWarning<'a>>,
+);
 
 impl<'a, 'bump> DescentParser<'a, 'bump>
 where
@@ -74,10 +58,9 @@ where
 {
     pub fn parse(
         string_pool: Arc<StringPool>,
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
         tokens: Tokens<'a>,
     ) -> TopLevelParseResult<'a, 'bump> {
-        set_active_string_pool(Some(string_pool.clone()));
         let parser = DescentParser {
             cursor: Cursor::new(tokens, 0),
             string_pool,
@@ -88,9 +71,7 @@ where
             binder_ctx: None,
         };
 
-        let result = parser.parse_toplevel();
-        set_active_string_pool(None);
-        result
+        parser.parse_toplevel()
     }
 
     fn parse_toplevel(mut self) -> TopLevelParseResult<'a, 'bump> {
@@ -110,7 +91,7 @@ where
         }
 
         let (errors, warnings) = self.diag.into_diagnostics();
-        Ok((stmts, errors, warnings))
+        (stmts, errors, warnings)
     }
 
     pub(crate) fn parse_stmt(
@@ -239,15 +220,15 @@ where
         if self.eat(k) {
             Ok(())
         } else {
-            let err = DiagnosticError {
-                kind: ParseErrorKind::UnexpectedToken {
+            let err = DiagnosticError::new_full(
+                ParseErrorKind::UnexpectedToken {
                     expected: k,
                     found: self.cursor.peek(),
                 },
-                span: self.cur_span(),
-                context: Vec::new(),
-                notes: vec![what.to_string()],
-            };
+                self.cur_span(),
+                Vec::new(),
+                vec![what.to_string()],
+            );
             self.diag.record(err.clone());
             Err(err)
         }
@@ -337,15 +318,15 @@ where
             _ => {
                 let tok = self.cursor.peek_token();
                 let text = tok.text.unwrap_or_default();
-                let err = DiagnosticError {
-                    kind: ParseErrorKind::UnexpectedTokenOneOf {
+                let err = DiagnosticError::new_full(
+                    ParseErrorKind::UnexpectedTokenOneOf {
                         expected: vec![TokenKind::Ident, TokenKind::Number, TokenKind::String],
                         found: self.cursor.peek(),
                     },
-                    span: self.cur_span(),
-                    context: Vec::new(),
-                    notes: vec![format!("expected an attribute argument, found `{text}`")],
-                };
+                    self.cur_span(),
+                    Vec::new(),
+                    vec![format!("expected an attribute argument, found `{text}`")],
+                );
                 self.diag.record(err.clone());
                 Err(err)
             }
@@ -363,28 +344,22 @@ pub fn parse_program<'a, 'bump>(
     src: &str,
     file_name: &'static str,
     context: Arc<StringPool>,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> ParseResult<'a, 'bump> {
     let lexer: Lexer = Lexer::new(context.clone());
     let tokens: Tokens<'a> = lexer.tokenize(src, file_name);
 
-    set_active_string_pool(Some(context.clone()));
     let parser = DescentParser {
         cursor: Cursor::new(tokens, 0),
         string_pool: context,
-        bump: &bump,
+        bump,
         diag: ParserDiagnosticsContext::new(false),
         pending_close_angle: 0,
         pending_attrs: &[],
         binder_ctx: None,
     };
 
-    let toplevel = parser.parse_toplevel();
-    set_active_string_pool(None);
-    let (stmts, errors, warnings) = match toplevel {
-        Ok(s) => s,
-        Err(e) => (Vec::new(), vec![e], Vec::new()),
-    };
+    let (stmts, errors, warnings) = parser.parse_toplevel();
 
     ParseResult {
         statements: stmts,
@@ -393,7 +368,7 @@ pub fn parse_program<'a, 'bump>(
 }
 
 /// Collects parser diagnostics (errors, warnings, notes) instead of panicking
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ParserDiagnostics<'a> {
     pub errors: Vec<DiagnosticError<'a>>,
     pub warnings: Vec<DiagnosticWarning<'a>>,
@@ -401,10 +376,7 @@ pub struct ParserDiagnostics<'a> {
 
 impl<'a> ParserDiagnostics<'a> {
     pub fn new() -> Self {
-        ParserDiagnostics {
-            errors: Vec::new(),
-            warnings: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn add_error(&mut self, error: DiagnosticError<'a>) {

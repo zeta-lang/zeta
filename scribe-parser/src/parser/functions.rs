@@ -1,7 +1,7 @@
 use crate::parser::descent_parser::{BinderCtx, DescentParser};
 use ir::ast::{
-    EnsuresClause, ExternModifier, FuncDecl, FuncModifiers, FuncSafety, Generic, InlineModifier,
-    ReturnBinder, Stmt, Type, Visibility,
+    AstExecutionMode, EnsuresClause, ExternModifier, FuncDecl, FuncModifiers, FuncSafety, Generic,
+    InlineModifier, ReturnBinder, Stmt, Type, Visibility,
 };
 use ir::errors::error::{DiagnosticError, ParseErrorKind};
 use ir::hir::StrId;
@@ -136,6 +136,7 @@ where
         let mut inline_modifier = InlineModifier::None;
         let mut extern_modifier = ExternModifier::None;
         let mut func_safety = FuncSafety::Safe;
+        let mut execution_mode = AstExecutionMode::Runtime;
 
         loop {
             match cursor.peek() {
@@ -159,6 +160,33 @@ where
                         ));
                     }
                     inline_modifier = InlineModifier::Inline;
+                    cursor.advance();
+                }
+                TokenKind::Comptime => {
+                    if execution_mode == AstExecutionMode::Comptime {
+                        let mut expected_modifiers = Vec::new();
+                        if func_safety != FuncSafety::Unsafe {
+                            expected_modifiers.push(TokenKind::Unsafe);
+                        }
+                        if extern_modifier == ExternModifier::None {
+                            expected_modifiers.push(TokenKind::Extern);
+                        }
+                        if inline_modifier != InlineModifier::Inline
+                            && inline_modifier != InlineModifier::Noinline
+                        {
+                            expected_modifiers.push(TokenKind::Inline);
+                            expected_modifiers.push(TokenKind::Noinline);
+                        }
+
+                        return Err(DiagnosticError::new(
+                            ParseErrorKind::UnexpectedTokenOneOf {
+                                expected: expected_modifiers,
+                                found: cursor.peek(),
+                            },
+                            cursor.peek_token().span,
+                        ));
+                    }
+                    execution_mode = AstExecutionMode::Comptime;
                     cursor.advance();
                 }
                 TokenKind::Noinline => {
@@ -211,7 +239,7 @@ where
             extern_modifier,
             inline_modifier,
             func_safety,
-            execution_mode: ir::ast::AstExecutionMode::Runtime,
+            execution_mode,
         })
     }
 }

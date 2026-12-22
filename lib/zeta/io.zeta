@@ -7,12 +7,12 @@ import zeta::file.FileWriter;
 import zeta::file.FileReader;
 import zeta::sync::spinlock.SpinLock;
 import zeta::utils::mallocator.Mallocator;
-import zeta::utils::array_list.ArrayList;
+import zeta::utils::array_list.DynamicArray;
 
-public interface Writer {
-    public unsafe func write_raw(&mut this, bytes: &[]u8): usize;
+public Writer :: interface {
+    public write_raw :: unsafe func(&mut this, bytes: &[]u8): usize;
 
-    public func write(&mut this, s: str) {
+    public write :: func(&mut this, s: str) {
         let bytes: &[]u8 = s.as_bytes();
         let written: usize = 0;
         while (written < bytes.len) {
@@ -26,15 +26,15 @@ public interface Writer {
         }
     }
 
-    func writeln(&mut this, s: str) {
+    writeln :: func(&mut this, s: str) {
         this.write(s);
         this.write("\n");
     }
-}
+};
 
-public struct StdOutWriter {}
+public StdOutWriter :: struct {};
 impl StdOutWriter by Writer {
-    unsafe func write_raw(&mut this, bytes: &[]u8): usize {
+    write_raw :: unsafe func(&mut this, bytes: &[]u8): usize {
         let n: isize = libc.write(1, bytes as [*]const void, bytes.len);
         if (n < 0) {
             debug.debug_panic("write to stdout failed");
@@ -43,9 +43,9 @@ impl StdOutWriter by Writer {
     }
 }
 
-public struct StdErrWriter {}
+public StdErrWriter :: struct {};
 impl StdErrWriter by Writer {
-    unsafe func write_raw(&mut this, bytes: &[]u8): usize {
+    write_raw :: unsafe func(&mut this, bytes: &[]u8): usize {
         let n: isize = libc.write(2, bytes as [*]const void, bytes.len);
         if (n < 0) {
             debug.debug_panic("write to stderr failed");
@@ -54,14 +54,14 @@ impl StdErrWriter by Writer {
     }
 }
 
-public func stdout(): FileWriter {
+public stdout :: func(): FileWriter {
     return File.stdout().writer();
-}
+};
 
-public func stderr(): FileWriter {
+public stderr :: func(): FileWriter {
     return File.stderr().writer();
-}
+};
 
-public func stdin(): FileReader {
+public stdin :: func(): FileReader {
     return File.stdin().reader();
-}
+};

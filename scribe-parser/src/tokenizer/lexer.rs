@@ -771,7 +771,7 @@ fn keyword_or_ident(text: &str) -> TokenKind {
     }
 }
 
-fn lex_number<'a>(
+fn lex_number(
     src: &str,
     bytes: &[u8],
     pos: &mut usize,
@@ -893,8 +893,8 @@ fn consume_digits_while(
 
 #[inline]
 fn consume_suffix(bytes: &[u8], pos: &mut usize, column: &mut usize) {
-    if bytes.get(*pos).map_or(false, |b| b.is_ascii_alphabetic()) {
-        while bytes.get(*pos).map_or(false, |b| b.is_ascii_alphanumeric()) {
+    if bytes.get(*pos).is_some_and(|b| b.is_ascii_alphabetic()) {
+        while bytes.get(*pos).is_some_and(|b| b.is_ascii_alphanumeric()) {
             *pos += 1;
             *column += 1;
         }

@@ -3,19 +3,19 @@ package zeta::io_channel;
 import zeta::io_error.IOError;
 import zeta::utils::mallocator.Mallocator;
 import zeta::alloc::allocator.Allocator;
-import zeta::utils::array_list.ArrayList;
+import zeta::utils::array_list.DynamicArray;
 import zeta::result.Result;
 import zeta::string.String;
 
-public interface ReadChannel {
-    unsafe func read_raw(&mut this, buffer: &mut []u8): Result<n <- usize, IOError>
+public ReadChannel :: interface {
+    read_raw :: unsafe func(&mut this, buffer: &mut []u8): Result<n <- usize, IOError>
     ensures buffer[0..<n] != uninit;
-}
+};
 
-public interface WriteChannel {
-    public unsafe func write_raw(&mut this, bytes: &[]u8): Result<usize, IOError>;
+public WriteChannel :: interface {
+    public write_raw :: unsafe func(&mut this, bytes: &[]u8): Result<usize, IOError>;
 
-    public func write_all(&mut this, bytes: &[]u8): Result<usize, IOError> {
+    public write_all :: func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         let mut written: usize = 0;
         while (written < bytes.len) {
             let n: usize = match (unsafe { this.write_raw(bytes[written..<bytes.len]) }) {
@@ -30,4 +30,4 @@ public interface WriteChannel {
         
         return Result.Ok { value: written };
     }
-}
+};

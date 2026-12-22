@@ -1,36 +1,37 @@
 package zeta::alloc::allocator;
 
-public interface Allocator {
-    public func alloc<T>(&this): ^T;
+#[known]
+public Allocator :: interface {
+    public alloc<T> :: func(&this): ^T;
 
-    public func calloc<T>(&this, count: usize): ^[]T;
+    public calloc<T> :: func(&this, count: usize): ^[]T;
 
-    public func realloc<T>(
+    public realloc<T> :: func(
         &this,
         value: ^[]T,
         new_len: usize
     ): ^[]T;
 
-    public func new<T>(&this, value: T): ^T;
+    public new<T> :: func(&this, value: T): ^T;
 
-    public func free<T>(&this, value: ^T);
+    public free<T> :: func(&this, value: ^T);
 
-    public func free_slice<T>(&this, value: ^[]T);
+    public free_slice<T> :: func(&this, value: ^[]T);
 
-    public unsafe func alloc_raw(
+    public alloc_raw :: unsafe func(
         &this,
         size: usize,
         align: usize
     ): [*]mut u8;
 
-    public unsafe func calloc_raw(
+    public calloc_raw :: unsafe func(
         &this,
         count: usize,
         size: usize,
         align: usize
     ): [*]mut u8;
 
-    public unsafe func realloc_raw(
+    public realloc_raw :: unsafe func(
         &this,
         ptr: [*]mut u8,
         old_size: usize,
@@ -38,29 +39,30 @@ public interface Allocator {
         align: usize
     ): [*]mut u8;
 
-    public unsafe func free_raw(
+    public free_raw :: unsafe func(
         &this,
         ptr: [*]mut u8,
         size: usize,
         align: usize
     );
-}
+};
 
-public interface RawAllocator {
-    public unsafe func alloc_raw(
+#[known]
+public RawAllocator :: interface {
+    public alloc_raw :: unsafe func(
         &this,
         size: usize,
         align: usize
     ): [*]mut u8;
 
-    public unsafe func calloc_raw(
+    public calloc_raw :: unsafe func(
         &this,
         count: usize,
         size: usize,
         align: usize
     ): [*]mut u8;
 
-    public unsafe func realloc_raw(
+    public realloc_raw :: unsafe func(
         &this,
         ptr: [*]mut u8,
         old_size: usize,
@@ -68,10 +70,10 @@ public interface RawAllocator {
         align: usize
     ): [*]mut u8;
 
-    public unsafe func free_raw(
+    public free_raw :: unsafe func(
         &this,
         ptr: [*]mut u8,
         size: usize,
         align: usize
     );
-}
+};

@@ -7,19 +7,19 @@ import zeta::time::libc_time;
 import zeta::debug;
 
 
-public struct Instant {
+public Instant :: struct {
     seconds: i64,
     nanosecond: i32,
-}
+};
 
 impl Instant {
-    public func now(): Instant {
+    public now :: func(): Instant {
         let mut ts: Timespec = Timespec.new(0, 0);
 
         let result: i32 = unsafe {
             libc_time.clock_gettime(
                 libc_time.CLOCK_MONOTONIC,
-                &mut ts
+                (&mut ts) as [*]mut Timespec
             )
         };
 
@@ -34,7 +34,7 @@ impl Instant {
         };
     }
 
-    public func add(&this, duration: Duration): Instant {
+    public add :: func(&this, duration: Duration): Instant {
         let mut seconds: i64 =
             this.seconds + duration.total_seconds();
 
@@ -58,15 +58,15 @@ impl Instant {
         };
     }
 
-    public func subtract(&this, duration: Duration): Instant {
+    public subtract :: func(&this, duration: Duration): Instant {
         return this.add(duration.negate());
     }
 
-    public func elapsed(&this): Duration {
+    public elapsed :: func(&this): Duration {
         return Instant.now().difference(*this);
     }
 
-    public func difference(&this, earlier: Instant): Duration {
+    public difference :: func(&this, earlier: Instant): Duration {
         return Duration.normalize(
             this.seconds - earlier.seconds,
             (this.nanosecond as i64) -

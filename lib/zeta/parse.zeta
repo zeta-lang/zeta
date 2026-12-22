@@ -3,7 +3,7 @@ package zeta::parse;
 import zeta::string.String;
 import zeta::utils::mallocator.Mallocator;
 
-public enum ParseErrorKind {
+public ParseErrorKind :: enum {
     EmptyInput,
     InvalidDigit,
     InvalidSign,
@@ -15,24 +15,19 @@ public enum ParseErrorKind {
     UnexpectedEnd,
     UnexpectedCharacter,
     TrailingCharacters,
-}
+};
 
-public struct ParseError {
+public ParseError :: struct {
     public kind: ParseErrorKind,
     public position: usize,
-}
+};
 
-public interface Parse {
+public Parse :: interface {
     // String -> type.
-    func parse(s: str): Result<This, ParseError>;
-}
+    parse :: func(s: str): Result<This, ParseError>;
+};
 
-public interface ToString {
-    // Type -> String.
-    func to_string(&this): String<Mallocator>;
-}
-
-func digit_value(byte: u8): ?u8 {
+digit_value :: func(byte: u8): ?u8 {
     if (byte >= ('0' as u8) && byte <= ('9' as u8)) {
         return byte - ('0' as u8);
     }
@@ -46,9 +41,9 @@ func digit_value(byte: u8): ?u8 {
     }
 
     return null;
-}
+};
 
-func parse_u64_radix(s: str, radix: u8): Result<u64, ParseError> {
+parse_u64_radix :: func(s: str, radix: u8): Result<u64, ParseError> {
     let input: &[]u8 = s.trim().as_bytes();
 
     if (input.len == 0) {
@@ -129,9 +124,9 @@ func parse_u64_radix(s: str, radix: u8): Result<u64, ParseError> {
     }
 
     return Result.Ok { value };
-}
+};
 
-func parse_u64(s: str): Result<u64, ParseError> {
+parse_u64 :: func(s: str): Result<u64, ParseError> {
     let mut input: str = s.trim();
 
     let bytes: &[]u8 = input.as_bytes();
@@ -180,9 +175,9 @@ func parse_u64(s: str): Result<u64, ParseError> {
         };
 
     return parse_u64_radix(input, radix);
-}
+};
 
-func parse_i64(s: str): Result<i64, ParseError> {
+parse_i64 :: func(s: str): Result<i64, ParseError> {
     let input: str = s.trim();
     let bytes: &[]u8 = input.as_bytes();
 
@@ -249,22 +244,22 @@ func parse_i64(s: str): Result<i64, ParseError> {
     }
 
     return Result.Ok { value: -(magnitude as i64) };
-}
+};
 
 impl u64 by Parse {
-    func parse(s: str): Result<u64, ParseError> {
+    parse :: func(s: str): Result<u64, ParseError> {
         return parse_u64(s);
     }
 }
 
 impl i64 by Parse {
-    func parse(s: str): Result<i64, ParseError> {
+    parse :: func(s: str): Result<i64, ParseError> {
         return parse_i64(s);
     }
 }
 
 impl u32 by Parse {
-    func parse(s: str): Result<u32, ParseError> {
+    parse :: func(s: str): Result<u32, ParseError> {
         let value: u64 = match (parse_u64(s)) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> return Result.Err { error },
@@ -284,7 +279,7 @@ impl u32 by Parse {
 }
 
 impl i32 by Parse {
-    func parse(s: str): Result<i32, ParseError> {
+    parse :: func(s: str): Result<i32, ParseError> {
         let value: i64 = match (parse_i64(s)) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> return Result.Err { error },
@@ -304,7 +299,7 @@ impl i32 by Parse {
 }
 
 impl usize by Parse {
-    func parse(s: str): Result<usize, ParseError> {
+    parse :: func(s: str): Result<usize, ParseError> {
         let value: u64 = match (parse_u64(s)) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> return Result.Err { error },
@@ -314,7 +309,7 @@ impl usize by Parse {
     }
 }
 
-func parse_f64(s: str): Result<f64, ParseError> {
+parse_f64 :: func(s: str): Result<f64, ParseError> {
     let input: str = s.trim();
     let bytes: &[]u8 = input.as_bytes();
 
@@ -461,16 +456,16 @@ func parse_f64(s: str): Result<f64, ParseError> {
     }
 
     return Result.Ok { value };
-}
+};
 
 impl f64 by Parse {
-    func parse(s: str): Result<f64, ParseError> {
+    parse :: func(s: str): Result<f64, ParseError> {
         return parse_f64(s);
     }
 }
 
 impl f32 by Parse {
-    func parse(s: str): Result<f32, ParseError> {
+    parse :: func(s: str): Result<f32, ParseError> {
         let value: f64 = match (parse_f64(s)) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> return Result.Err { error },
@@ -481,7 +476,7 @@ impl f32 by Parse {
 }
 
 impl bool by Parse {
-    func parse(s: str): Result<bool, ParseError> {
+    parse :: func(s: str): Result<bool, ParseError> {
         let input: str = s.trim();
 
         if (input.eq_ignore_ascii_case("true")) {

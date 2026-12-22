@@ -5,17 +5,19 @@ package zeta::lang::traits;
 ///
 /// because the compiler performs the copy itself; implementing `Copy` is
 /// just a promise that doing so is always safe and cheap.
-public interface Copy {
-}
+#[known]
+public Copy :: interface {
+};
 
 /// Types that support making an explicit, possibly expensive duplicate of
 /// themselves (allocations, refcount bumps, deep copies of owned data...).
 ///
 /// Unlike `Copy`, cloning is never implicit and must be spelled out with a
 /// call to `.clone()`.
-public interface Clone {
-    func clone(&this): This;
-}
+#[known]
+public Clone :: interface {
+    clone :: func(&this): This;
+};
 
 /// Types that need to run cleanup logic before their storage is reclaimed,
 /// e.g. freeing memory, closing file handles, releasing locks, etc.
@@ -24,9 +26,10 @@ public interface Clone {
 /// exactly once and may still mutate its own fields while tearing down.
 ///
 /// This is incompatible with `Copy`.
-public interface Drop {
-    public func drop(mut this): void;
-}
+#[known]
+public Drop :: interface {
+    public drop :: func(mut this): void;
+};
 
 /// Explicit equality. There is intentionally no operator-overload mechanism
 /// here; callers use `.eq()` / `.ne()`.
@@ -34,27 +37,36 @@ public interface Drop {
 /// For example:
 ///     a.eq(b)
 ///     a.ne(b)
-public interface PartialEq {
-    public func eq(&this, other: &This): bool;
-    public func ne(&this, other: &This): bool;
-}
+#[known]
+public PartialEq :: interface {
+    public eq :: func(&this, other: &This): bool;
+    public ne :: func(&this, other: &This): bool;
+};
 
 /// Marker meaning equality is an equivalence relation for this type.
 ///
 /// A type implementing Eq should also implement PartialEq.
-public interface Eq {
-}
+#[known]
+public Eq :: interface {
+};
 
-/// Auto marker: a value of this type can be moved to another thread.
+/// a value of this type can be moved to another thread.
 /// Derived structurally by the compiler. Raw pointers
 /// opt out, so wrappers over them need `unsafe impl X by Send`.
-public interface Send {
-}
+#[known]
+public Send :: unsafe interface {
+};
 
-/// Auto marker: `&T` can be shared between threads (so `&T: Send` if `T: Sync`).
-public interface Sync {
-}
+/// `&T` can be shared between threads (so `&T: Send` if `T: Sync`).
+#[known]
+public Sync :: unsafe interface {
+};
 
-public interface Hash {
-    public func hash(&this): usize;
-}
+#[known]
+public Hash :: interface {
+    public hash :: func(&this): usize;
+};
+
+unsafe impl i32 by Send {}
+unsafe impl i64 by Send {}
+unsafe impl str by Send {}

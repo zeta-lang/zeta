@@ -3,22 +3,22 @@ package zeta::sync::mutex;
 import zeta::libc;
 import zeta::libc.PthreadMutex;
 
-public struct Mutex<T> {
+public Mutex<T> :: struct {
     raw: libc.PthreadMutex,
     value: T,
-}
+};
 
 // Locking hands `T` to whichever thread gets the lock, so `T` must be `Send`.
 unsafe impl<T: Send> Mutex<T> by Send {}
 unsafe impl<T: Send> Mutex<T> by Sync {}
 
-public struct MutexGuard<T> {
+public MutexGuard<T> :: struct {
     mutex: &alias Mutex<T>,
     ptr: [*]mut T,
-}
+};
 
 impl<T> Mutex<T> {
-    public func new(value: T): Mutex<T> {
+    public new :: func(value: T): Mutex<T> {
         let mut m: Mutex<T> = Mutex<T> {
             raw: libc.PthreadMutex { opaque: undefined },
             value: value,
@@ -29,7 +29,7 @@ impl<T> Mutex<T> {
         return m;
     }
 
-    public func lock(&alias this): MutexGuard<T> {
+    public lock :: func(&alias this): MutexGuard<T> {
         if (libc.pthread_mutex_lock(&alias this.raw as [*]mut libc.PthreadMutex) != 0) {
             libc.abort();
         }
@@ -39,7 +39,7 @@ impl<T> Mutex<T> {
     }
 
     /// Returns null if the lock is already held.
-    public func try_lock(&alias this): ?MutexGuard<T> {
+    public try_lock :: func(&alias this): ?MutexGuard<T> {
         if (libc.pthread_mutex_trylock(&alias this.raw as [*]mut libc.PthreadMutex) == 0) {
             let ptr: [*]mut T = &alias this.value as [*]mut T;
             return MutexGuard<T> { mutex: this, ptr: ptr };
@@ -49,27 +49,27 @@ impl<T> Mutex<T> {
 }
 
 impl<T> Mutex<T> by Drop {
-    func drop(mut this) {
+    drop :: func(mut this) {
         libc.pthread_mutex_destroy(&mut this.raw as [*]mut libc.PthreadMutex);
     }
 }
 
 impl<T> MutexGuard<T> {
-    public func get(&this): &T {
+    public get :: func(&this): &T {
         return unsafe { &(*this.ptr) };
     }
 
-    public func get_mut(&mut this): &mut T {
+    public get_mut :: func(&mut this): &mut T {
         return unsafe { &mut (*this.ptr) };
     }
 
-    public func set(&mut this, value: T) {
+    public set :: func(&mut this, value: T) {
         *this.get_mut() = value;
     }
 }
 
 impl<T> MutexGuard<T> by Drop {
-    func drop(mut this) {
+    drop :: func(mut this) {
         if (libc.pthread_mutex_unlock(&alias this.mutex.raw as [*]mut libc.PthreadMutex) != 0) {
             libc.abort();
         }

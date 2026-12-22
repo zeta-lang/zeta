@@ -2,7 +2,7 @@
 package zeta::thread::scope;
 
 import zeta::utils::mallocator.Mallocator;
-import zeta::utils.ArrayList;
+import zeta::utils::array_list.DynamicArray;
 import zeta::libc.Pthread;
 import zeta::libc;
 import zeta::debug;
@@ -15,38 +15,38 @@ import zeta::sync::mutex.MutexGuard;
 import zeta::thread::threads;
 import zeta::thread::threads.ThreadCtxHeader;
 
-struct ScopedThread {
+ScopedThread :: struct {
     tid: Pthread,
     joined: bool,
-}
+};
 
-struct ScopeState {
-    threads: ArrayList<ScopedThread, Mallocator>,
-}
+ScopeState :: struct {
+    threads: DynamicArray<ScopedThread, Mallocator>,
+};
 
-public struct Scope {
+public Scope :: struct {
     state: Mutex<ScopeState>,
-}
+};
 
 // Shared between the worker thread and the handle, so dropping the handle early
 // can never free memory the worker is about to write.
-struct ScopedSlot<R> {
+ScopedSlot<R> :: struct {
     manual result: ?R,
-}
+};
 
-struct ScopedCtx<F, R> {
+ScopedCtx<F, R> :: struct {
     header: ThreadCtxHeader,   // MUST be first field
     func_: F,
     slot: Arc<ScopedSlot<R>>,
-}
+};
 
-public struct ScopedJoinHandle<R> {
+public ScopedJoinHandle<R> :: struct {
     scope: &alias Scope,
     index: usize,
     slot: Arc<ScopedSlot<R>>,
-}
+};
 
-public func invoke_scoped<F: func(): R, R>(arg: [*]mut void): void {
+public invoke_scoped<F: func(): R, R> :: func(arg: [*]mut void): void {
     let raw: [*]mut ScopedCtx<F, R> = arg as [*]mut ScopedCtx<F, R>;
     let alloc: Mallocator = Mallocator {};
 
@@ -60,16 +60,16 @@ public func invoke_scoped<F: func(): R, R>(arg: [*]mut void): void {
     unsafe { $drop_in_place(&mut (*raw).slot); }
 
     let owned: ^ScopedCtx<F, R> = unsafe { $own(raw, alloc) };
-}
+};
 
 impl Scope {
-    public func new(): Scope {
+    public new :: func(): Scope {
         return Scope {
-            state: Mutex.new(ScopeState { threads: ArrayList.new() }),
+            state: Mutex.new(ScopeState { threads: DynamicArray.new() }),
         };
     }
 
-    public func spawn<F: Send + func(): R, R: Send>(&alias this, f: F): ScopedJoinHandle<R> {
+    public spawn<F: Send + func(): R, R: Send> :: func(&alias this, f: F): ScopedJoinHandle<R> {
         let alloc: Mallocator = Mallocator {};
 
         let slot: Arc<ScopedSlot<R>> = Arc.new(ScopedSlot<R> { result: null });
@@ -97,7 +97,7 @@ impl Scope {
         };
     }
 
-    public func join_all(&alias this) {
+    public join_all :: func(&alias this) {
         let mut i: usize = 0;
 
         while (true) {
@@ -119,7 +119,7 @@ impl Scope {
 
             if (pending) {
                 let mut retval: [*]mut void = uninit;
-                unsafe { libc.pthread_join(tid, &mut retval); }
+                unsafe { libc.pthread_join(tid, (&mut retval) as [*]mut [*]mut void); }
             }
 
             i += 1;
@@ -128,7 +128,7 @@ impl Scope {
 }
 
 impl<R> ScopedJoinHandle<R> {
-    public func join(mut this): Result<R, i32> {
+    public join :: func(mut this): Result<R, i32> {
         let mut tid: Pthread = uninit;
         let mut pending: bool = false;
 
@@ -142,7 +142,7 @@ impl<R> ScopedJoinHandle<R> {
 
         if (pending) {
             let mut retval: [*]mut void = uninit;
-            let ret: i32 = unsafe { libc.pthread_join(tid, &mut retval) };
+            let ret: i32 = unsafe { libc.pthread_join(tid, (&mut retval) as [*]mut [*]mut void) };
 
             if (ret != 0) {
                 unsafe { $drop_in_place(&mut this.slot); }
@@ -165,7 +165,7 @@ impl<R> ScopedJoinHandle<R> {
     }
 }
 
-public func scope<F: func(&alias Scope): R, R>(body: F): R {
+public scope<F: func(&alias Scope): R, R> :: func(body: F): R {
     let mut s: Scope = Scope.new();
 
     let result: R = body(&alias s);
@@ -173,4 +173,4 @@ public func scope<F: func(&alias Scope): R, R>(body: F): R {
     s.join_all();
 
     return result;
-}
+};

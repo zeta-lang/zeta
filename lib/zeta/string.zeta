@@ -4,21 +4,23 @@ import zeta::io_channel.WriteChannel;
 import zeta::io_error.IOError;
 import zeta::libc;
 import zeta::debug;
+import zeta::strings.Utf8ConversionError;
 import zeta::utils::mallocator.Mallocator;
 import zeta::alloc::allocator.Allocator;
-import zeta::utils::array_list.ArrayList;
+import zeta::utils::array_list.DynamicArray;
 
-public struct String<A: Allocator = Mallocator> {
-    data: ArrayList<u8, A>,
-}
+#[known]
+public String<A: Allocator + Clone = Mallocator> :: struct {
+    data: DynamicArray<u8, A>,
+};
 
-impl<A: Allocator = Mallocator> String<A> {
-    public func new(): String<Mallocator> {
+impl<A: Allocator + Clone = Mallocator> String<A> {
+    public new :: func(): String<Mallocator> {
         let alloc: Mallocator = Mallocator {};
-        return String<Mallocator> { data: ArrayList.new_in<u8, Mallocator>(alloc) };
+        return String<Mallocator> { data: DynamicArray.new_in<u8, Mallocator>(alloc) };
     }
 
-    public func from(string: str): String<Mallocator> {
+    public from :: func(string: str): String<Mallocator> {
         let alloc: Mallocator = Mallocator {};
         let mut heap_string: String<Mallocator> = String.with_capacity_in<Mallocator>(string.len() + 16, alloc);
         heap_string.push_str(string);
@@ -31,7 +33,7 @@ impl<A: Allocator = Mallocator> String<A> {
     /// # Safety
     /// `ptr` must be non-null and point to a NUL-terminated buffer
     /// that stays valid for the duration of the call.
-    public unsafe func from_cstr(ptr: [*]const u8): Result<String<Mallocator>, Utf8ConversionError> {
+    public from_cstr :: unsafe func(ptr: [*]const u8): Result<String, Utf8ConversionError> {
         let len: usize = libc.strlen(ptr);
         let bytes: &[]u8 = ptr[0..<len];
 
@@ -45,65 +47,65 @@ impl<A: Allocator = Mallocator> String<A> {
         }
     }
 
-    public unsafe func from_cstr_unchecked(ptr: [*]const u8): String<Mallocator> {
+    public from_cstr_unchecked :: unsafe func(ptr: [*]const u8): String<Mallocator> {
         let len: usize = libc.strlen(ptr);
         let bytes: &[]u8 = ptr[0..<len];
         return String.from<Mallocator>(str.from_utf8_unchecked(bytes));
     }
 
-    public func with_capacity(capacity: usize): String<Mallocator> {
+    public with_capacity :: func(capacity: usize): String<Mallocator> {
         let alloc: Mallocator = Mallocator {};
-        return String<Mallocator> { data: ArrayList.with_capacity_in<u8, Mallocator>(capacity, alloc) };
+        return String<Mallocator> { data: DynamicArray.with_capacity_in<u8, Mallocator>(capacity, alloc) };
     }
 
-    public func new_in(alloc: A): String<A> {
-        return String<A> { data: ArrayList.new_in<u8, A>(alloc) };
+    public new_in :: func(alloc: A): String<A> {
+        return String<A> { data: DynamicArray.new_in<u8, A>(alloc) };
     }
 
-    public func from_in(string: str, alloc: A): String<A> {
+    public from_in :: func(string: str, alloc: A): String<A> {
         let mut heap_string: String<A> = String.with_capacity_in<A>(string.len() + 16, alloc);
         heap_string.push_str(string);
         return heap_string;
     }
 
-    public func with_capacity_in(capacity: usize, alloc: A): String<A> {
-        return String<A> { data: ArrayList.with_capacity_in<u8, A>(capacity, alloc) };
+    public with_capacity_in :: func(capacity: usize, alloc: A): String<A> {
+        return String<A> { data: DynamicArray.with_capacity_in<u8, A>(capacity, alloc) };
     }
 
-    public func push_byte(&mut this, byte: u8) {
+    public push_byte :: func(&mut this, byte: u8) {
         this.data.push(byte);
     }
 
-    public func push_str(&mut this, s: str) {
+    public push_str :: func(&mut this, s: str) {
         let bytes: &[]u8 = s.as_bytes();
         for (let mut i: usize = 0; i < bytes.len; i += 1) {
             this.data.push(bytes[i]);
         }
     }
 
-    public func len(&this): usize {
+    public len :: func(&this): usize {
         return this.data.len();
     }
 
-    public func as_bytes(&this): &[]u8 {
+    public as_bytes :: func(&this): &[]u8 {
         return this.data.as_slice();
     }
 
-    public func as_str(&this): str {
+    public as_str :: func(&this): str {
         // SAFETY: invariant is that only valid UTF-8 is ever pushed via
         // push_str/push_byte-of-ASCII.
         unsafe { return str.from_utf8_unchecked(this.as_bytes()); }
     }
 
-    public func write(&mut this, string: str): Result<usize, IOError> {
+    public write :: func(&mut this, string: str): Result<usize, IOError> {
         return this.write_bytes(string.as_bytes());
     }
 
-    public func write_bytes(&mut this, bytes: &[]u8): Result<usize, IOError> {
+    public write_bytes :: func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         unsafe { return this.write_raw(bytes); };
     }
 
-    public func write_all(&mut this, bytes: &[]u8): Result<usize, IOError> {
+    public write_all :: func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         let mut written: usize = 0;
         while (written < bytes.len) {
             let n: usize = match (unsafe { this.write_raw(bytes[written..<bytes.len]) }) {
@@ -118,20 +120,20 @@ impl<A: Allocator = Mallocator> String<A> {
         return Result.Ok { value: written };
     }
 
-    public func writeln(&mut this, s: str): Result<usize, IOError> {
+    public writeln :: func(&mut this, s: str): Result<usize, IOError> {
         return match (this.write_all(s.as_bytes())) {
             case Result.Err { error } -> Result.Err { error },
             case Result.Ok { value } -> this.write_all("\n".as_bytes()),
         }
     }
 
-    public func flush(&mut this): Result<bool, IOError> {
+    public flush :: func(&mut this): Result<bool, IOError> {
         return Result.Ok { value: false };
     }
 }
 
-impl<A: Allocator> String<A> by WriteChannel {
-    unsafe func write_raw(&mut this, bytes: &[]u8): Result<usize, IOError> {
+impl<A: Allocator + Clone> String<A> by WriteChannel {
+    write_raw :: unsafe func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         for (let mut i: usize = 0; i < bytes.len; i += 1) {
             this.data.push(bytes[i]);
         }

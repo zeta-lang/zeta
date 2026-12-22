@@ -1,35 +1,35 @@
 package zeta::time::libc_time;
 
-public struct Timespec {
+public Timespec :: struct {
     tv_sec: i64,
     tv_nsec: i64,
-}
+};
 
 impl Timespec {
-    public func new(tv_sec: i64, tv_nsec: i64): Timespec {
+    public new :: func(tv_sec: i64, tv_nsec: i64): Timespec {
         return Timespec { tv_sec, tv_nsec };
     }
     
-    public func tv_sec(&this): i64 {
+    public tv_sec :: func(&this): i64 {
         return this.tv_sec;
     }
 
-    public func tv_nsec(&this): i64 {
+    public tv_nsec :: func(&this): i64 {
         return this.tv_nsec;
     }
 }
 
-public unsafe extern "C" func clock_gettime(
+public clock_gettime :: unsafe extern "C" func(
     clock_id: i32,
     tp: [*]mut Timespec
 ): i32;
 
-public unsafe extern "C" func nanosleep(
+public nanosleep :: unsafe extern "C" func(
     req: [*]const Timespec,
     rem: [*]mut Timespec
 ): i32;
 
-public unsafe extern "C" func clock_nanosleep(
+public clock_nanosleep :: unsafe extern "C" func(
     clock_id: i32,
     flags: i32,
     request: [*]const Timespec,
@@ -39,10 +39,10 @@ public unsafe extern "C" func clock_nanosleep(
 
 // Linux/POSIX clock IDs.
 
-public const CLOCK_REALTIME: i32 = 0;
-public const CLOCK_MONOTONIC: i32 = 1;
+public CLOCK_REALTIME: i32 :: 0;
+public CLOCK_MONOTONIC: i32 :: 1;
 
 // clock_nanosleep flags.
 
-public const TIMER_ABSTIME: i32 = 1;
-public const TIMER_RELATIVE: i32 = 0;
+public TIMER_ABSTIME: i32 :: 1;
+public TIMER_RELATIVE: i32 :: 0;

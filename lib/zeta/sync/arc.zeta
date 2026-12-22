@@ -2,33 +2,32 @@ package zeta::sync::arc;
 
 import zeta::utils::mallocator.Mallocator;
 import zeta::alloc::allocator.Allocator;
-import zeta::lang::traits.Clone;
 import zeta::sync::atomic.Atomic;
 import zeta::sync::atomic.Ordering;
 import zeta::libc;
 import zeta::io;
 
-public struct ArcInner<T> {
+public ArcInner<T> :: struct {
     strong: Atomic<usize>,
     value: T,
-}
+};
 
-public struct Arc<T, A: Allocator = Mallocator> {
+public Arc<T, A: Allocator = Mallocator> :: struct {
     manual inner: [*]mut ArcInner<T>,
     alloc: A
-}
+};
 
 // Sharing an Arc across threads shares the T, so T must be both.
 unsafe impl<T: Send + Sync, A: Allocator + Clone + Send> Arc<T, A> by Send {}
 unsafe impl<T: Send + Sync, A: Allocator + Clone + Sync> Arc<T, A> by Sync {}
 
 impl<T, A: Allocator + Clone = Mallocator> Arc<T, A> {
-    public func new(value: T): Arc<T> {
+    public new :: func(value: T): Arc<T> {
         let alloc: Mallocator = Mallocator {};
         return Arc.new_in(value, alloc);
     }
 
-    public func new_in(value: T, alloc: A): Arc<T, A> {
+    public new_in :: func(value: T, alloc: A): Arc<T, A> {
         let inner: ^ArcInner<T> = alloc.new(ArcInner<T> {
             strong: Atomic.new(1),
             value: value,
@@ -39,7 +38,7 @@ impl<T, A: Allocator + Clone = Mallocator> Arc<T, A> {
         return Arc<T, A> { inner: raw, alloc };
     }
 
-    public func clone(&this): Arc<T, A> {
+    public clone :: func(&this): Arc<T, A> {
         let prev: usize = unsafe { (*this.inner).strong.fetch_add(1, Ordering.Relaxed) };
 
         if (prev > 2147483647) {
@@ -49,27 +48,27 @@ impl<T, A: Allocator + Clone = Mallocator> Arc<T, A> {
         return Arc<T, A> { inner: this.inner, alloc: this.alloc.clone() };
     }
 
-    public func get(&this): &T {
+    public get :: func(&this): &T {
         let r: &T = unsafe { &(*this.inner).value };
         return r;
     }
 
-    public func get_alias(&alias this): &alias T {
+    public get_alias :: func(&alias this): &alias T {
         let r: &alias T = unsafe { &alias (*this.inner).value };
         return r;
     }
 
-    public func as_ptr(&this): [*]mut T {
+    public as_ptr :: func(&this): [*]mut T {
         return unsafe { &mut (*this.inner).value as [*]mut T };
     }
 
-    public func strong_count(&this): usize {
+    public strong_count :: func(&this): usize {
         return unsafe { (*this.inner).strong.load(Ordering.SeqCst) };
     }
 }
 
 impl<T, A: Allocator + Clone> Arc<T, A> by Drop {
-    func drop(mut this) {
+    drop :: func(mut this) {
         let raw: [*]mut ArcInner<T> = this.inner;
 
         let prev: usize = unsafe { (*raw).strong.fetch_sub(1, Ordering.Release) };

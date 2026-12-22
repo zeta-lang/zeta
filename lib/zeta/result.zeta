@@ -2,94 +2,95 @@ package zeta::result;
 
 import zeta::debug;
 
-public enum Result<T, E> {
+#[known]
+public Result<T, E> :: enum {
     Ok { value: T },
     Err { error: E },
-}
+};
 
 impl<T, E> Result<T, E> {
-    public func is_ok(&this): bool {
+    public is_ok :: func(&this): bool {
         return match (this) {
             case Result.Ok { value } -> true,
             case Result.Err { error } -> false,
         };
     }
 
-    public func is_err(&this): bool {
+    public is_err :: func(&this): bool {
         return !this.is_ok();
     }
 
-    public func unwrap(this): T {
+    public unwrap :: func(this): T {
         return match (this) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> debug.debug_panic("called unwrap() on an Err value"),
         };
     }
 
-    public func unwrap_err(this): E {
+    public unwrap_err :: func(this): E {
         return match (this) {
             case Result.Ok { value } -> debug.debug_panic("called unwrap_err() on an Ok value"),
             case Result.Err { error } -> error,
         };
     }
 
-    public func expect(this, msg: str): T {
+    public expect :: func(this, msg: str): T {
         return match (this) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> debug.debug_panic(msg),
         };
     }
 
-    public func unwrap_or(this, default: T): T {
+    public unwrap_or :: func(this, default: T): T {
         return match (this) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> default,
         };
     }
 
-    public func unwrap_or_else<F: func(E): T>(this, f: F): T {
+    public unwrap_or_else<F: func(E): T> :: func(this, f: F): T {
         return match (this) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> f(error),
         };
     }
 
-    public func ok(this): ?T {
+    public ok :: func(this): ?T {
         return match (this) {
             case Result.Ok { value } -> value,
             case Result.Err { error } -> null,
         };
     }
 
-    public func err(this): ?E {
+    public err :: func(this): ?E {
         return match (this) {
             case Result.Ok { value } -> null,
             case Result.Err { error } -> error,
         };
     }
 
-    public func map<U, F: func(T): U>(this, f: F): Result<U, E> {
+    public map<U, F: func(T): U> :: func(this, f: F): Result<U, E> {
         return match (this) {
             case Result.Ok { value } -> Result.Ok { value: f(value) },
             case Result.Err { error } -> Result.Err { error },
         };
     }
 
-    public func map_err<F2, F: func(E): F2>(this, f: F): Result<T, F2> {
+    public map_err<F2, F: func(E): F2> :: func(this, f: F): Result<T, F2> {
         return match (this) {
             case Result.Ok { value } -> Result.Ok { value },
             case Result.Err { error } -> Result.Err { error: f(error) },
         };
     }
 
-    public func and_then<U, F: func(T): Result<U, E>>(this, f: F): Result<U, E> {
+    public and_then<U, F: func(T): Result<U, E>> :: func(this, f: F): Result<U, E> {
         return match (this) {
             case Result.Ok { value } -> f(value),
             case Result.Err { error } -> Result.Err { error },
         };
     }
 
-    public func map_or<U, F: func(T): U>(this, default: U, f: F): U {
+    public map_or<U, F: func(T): U> :: func(this, default: U, f: F): U {
         return match (this) {
             case Result.Ok { value } -> f(value),
             case Result.Err { error } -> default,

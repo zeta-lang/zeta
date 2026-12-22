@@ -1,6 +1,6 @@
-use crate::parser::descent_parser::{
-    BinderCtx, DescentParser, active_string_pool, at_decl_sep, token_to_visibility,
-};
+use std::sync::Arc;
+
+use crate::parser::descent_parser::{BinderCtx, DescentParser, at_decl_sep, token_to_visibility};
 use ir::ast::{
     Block, EffectAccess, EffectSegment, EnumVariant, Expr, Field, Generic, MatchArm,
     MutabilityState, NormalParam, Param, ParamPassingKind, ProvenanceAnnotation,
@@ -12,7 +12,8 @@ use ir::errors::error::{DiagnosticError, ParseErrorKind};
 
 use ir::tokens::TokenKind::LBracket;
 use ir::tokens::{Cursor, TokenKind};
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
+use zetaruntime::string_pool::StringPool;
 
 impl<'a, 'bump> DescentParser<'a, 'bump>
 where
@@ -383,11 +384,9 @@ where
             TokenKind::Mul => {
                 self.cursor.advance();
                 match self.cursor.expect_or(TokenKind::Mut, TokenKind::Const) {
-                    Ok(token) if token.kind == TokenKind::Mut => {
-                        return Ok(ParamPassingKind::MutSafePtr);
-                    }
+                    Ok(token) if token.kind == TokenKind::Mut => Ok(ParamPassingKind::MutSafePtr),
                     Ok(token) if token.kind == TokenKind::Const => {
-                        return Ok(ParamPassingKind::ConstSafePtr);
+                        Ok(ParamPassingKind::ConstSafePtr)
                     }
                     Ok(_) => unreachable!(),
                     Err(_) => todo!(),
@@ -401,11 +400,9 @@ where
                 self.cursor.expect(TokenKind::RBracket)?;
 
                 match self.cursor.expect_or(TokenKind::Mut, TokenKind::Const) {
-                    Ok(token) if token.kind == TokenKind::Mut => {
-                        return Ok(ParamPassingKind::MutSafePtr);
-                    }
+                    Ok(token) if token.kind == TokenKind::Mut => Ok(ParamPassingKind::MutSafePtr),
                     Ok(token) if token.kind == TokenKind::Const => {
-                        return Ok(ParamPassingKind::ConstSafePtr);
+                        Ok(ParamPassingKind::ConstSafePtr)
                     }
                     Ok(_) => unreachable!(),
                     Err(_) => todo!(),
@@ -414,24 +411,27 @@ where
 
             _ => {
                 if self.cursor.consume(TokenKind::Mut) {
-                    return Ok(ParamPassingKind::MoveMut);
+                    Ok(ParamPassingKind::MoveMut)
+                } else {
+                    Ok(ParamPassingKind::Move)
                 }
-                Ok(ParamPassingKind::Move)
             }
         }
     }
 
     pub fn parse_type_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
         pending: &mut u8,
     ) -> Result<Type<'a, 'bump>, DiagnosticError<'a>> {
-        Self::parse_type_in(bump, cursor, pending, &mut None)
+        Self::parse_type_in(bump, string_pool, cursor, pending, &mut None)
     }
 
     pub(crate) fn parse_type(&mut self) -> Result<Type<'a, 'bump>, DiagnosticError<'a>> {
         Self::parse_type_in(
             self.bump,
+            &self.string_pool,
             &mut self.cursor,
             &mut self.pending_close_angle,
             &mut self.binder_ctx,
@@ -439,7 +439,7 @@ where
     }
 
     pub(crate) fn try_binder_in(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
         cursor: &mut Cursor<'a>,
         binders: &mut Option<BinderCtx<'a, 'bump>>,
     ) -> Result<(), DiagnosticError<'a>> {
@@ -483,7 +483,8 @@ where
     }
 
     pub(crate) fn parse_type_in(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
         pending: &mut u8,
         binders: &mut Option<BinderCtx<'a, 'bump>>,
@@ -493,7 +494,13 @@ where
 
         match cursor.peek() {
             TokenKind::LBracket => {
-                let kind = Self::parse_bracket_type_kind_impl(bump, cursor, pending, binders)?;
+                let kind = Self::parse_bracket_type_kind_impl(
+                    bump,
+                    string_pool,
+                    cursor,
+                    pending,
+                    binders,
+                )?;
                 let nullable = cursor.consume(TokenKind::Question);
                 return Ok(Type {
                     kind,
@@ -508,7 +515,13 @@ where
 
                 if cursor.peek() == LBracket {
                     let bracket_span = cursor.peek_token().span;
-                    let kind = Self::parse_bracket_type_kind_impl(bump, cursor, pending, binders)?;
+                    let kind = Self::parse_bracket_type_kind_impl(
+                        bump,
+                        string_pool,
+                        cursor,
+                        pending,
+                        binders,
+                    )?;
                     let nullable = cursor.consume(TokenKind::Question);
 
                     return Ok(match kind {
@@ -550,10 +563,21 @@ where
 
                     if is_dyn {
                         let mut bounds = Vec::new();
-                        bounds.push(Self::parse_core_type_impl(bump, cursor, pending, binders)?);
+                        bounds.push(Self::parse_core_type_impl(
+                            bump,
+                            string_pool,
+                            cursor,
+                            pending,
+                            binders,
+                        )?);
                         while cursor.consume(TokenKind::Add) {
-                            bounds
-                                .push(Self::parse_core_type_impl(bump, cursor, pending, binders)?);
+                            bounds.push(Self::parse_core_type_impl(
+                                bump,
+                                string_pool,
+                                cursor,
+                                pending,
+                                binders,
+                            )?);
                         }
                         return Ok(Type {
                             kind: TypeKind::Ref {
@@ -572,7 +596,8 @@ where
                         });
                     }
 
-                    let inner = Self::parse_core_type_impl(bump, cursor, pending, binders)?;
+                    let inner =
+                        Self::parse_core_type_impl(bump, string_pool, cursor, pending, binders)?;
 
                     return Ok(Type {
                         kind: TypeKind::Ref {
@@ -592,8 +617,13 @@ where
 
                 if cursor.peek() == TokenKind::LBracket {
                     let bracket_span = cursor.peek_token().span;
-                    let bracket =
-                        Self::parse_bracket_type_kind_impl(bump, cursor, pending, binders)?;
+                    let bracket = Self::parse_bracket_type_kind_impl(
+                        bump,
+                        string_pool,
+                        cursor,
+                        pending,
+                        binders,
+                    )?;
 
                     let kind = match bracket {
                         TypeKind::Slice { inner } => TypeKind::OwnedPointer {
@@ -619,7 +649,8 @@ where
                     });
                 }
 
-                let inner = Self::parse_core_type_impl(bump, cursor, pending, binders)?;
+                let inner =
+                    Self::parse_core_type_impl(bump, string_pool, cursor, pending, binders)?;
 
                 return Ok(Type {
                     kind: TypeKind::OwnedPointer {
@@ -638,10 +669,22 @@ where
         if is_dyn {
             let mut bounds = Vec::new();
 
-            bounds.push(Self::parse_core_type_impl(bump, cursor, pending, binders)?);
+            bounds.push(Self::parse_core_type_impl(
+                bump,
+                string_pool,
+                cursor,
+                pending,
+                binders,
+            )?);
 
             while cursor.consume(TokenKind::Add) {
-                bounds.push(Self::parse_core_type_impl(bump, cursor, pending, binders)?);
+                bounds.push(Self::parse_core_type_impl(
+                    bump,
+                    string_pool,
+                    cursor,
+                    pending,
+                    binders,
+                )?);
             }
 
             return Ok(Type {
@@ -653,7 +696,7 @@ where
             });
         }
 
-        let mut ty = Self::parse_core_type_impl(bump, cursor, pending, binders)?;
+        let mut ty = Self::parse_core_type_impl(bump, string_pool, cursor, pending, binders)?;
 
         ty.nullable = nullable;
 
@@ -662,7 +705,8 @@ where
 
     /// Assumes `[` has already been consumed. Parses `]inner`, `N]inner`, or `*]mut/const inner`.
     fn parse_bracket_type_kind_inner_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
         pending: &mut u8,
         binders: &mut Option<BinderCtx<'a, 'bump>>,
@@ -671,22 +715,22 @@ where
 
         if token.kind == TokenKind::RBracket {
             cursor.advance();
-            let inner = Self::parse_type_impl(bump, cursor, pending)?;
+            let inner = Self::parse_type_impl(bump, string_pool, cursor, pending)?;
             let inner_ref = bump.alloc_value(inner);
-            return Ok(TypeKind::Slice { inner: inner_ref });
+            Ok(TypeKind::Slice { inner: inner_ref })
         } else if token.kind != TokenKind::Mul {
-            let length = Self::parse_array_length_impl(bump, cursor)?;
+            let length = Self::parse_array_length_impl(bump, string_pool, cursor)?;
             cursor.expect(TokenKind::RBracket)?;
 
-            let inner = Self::parse_core_type_impl(bump, cursor, pending, binders)?;
+            let inner = Self::parse_core_type_impl(bump, string_pool, cursor, pending, binders)?;
             let inner_ref = bump.alloc_value(inner);
-            return Ok(TypeKind::Array {
+            Ok(TypeKind::Array {
                 inner: inner_ref,
                 length,
-            });
+            })
         } else {
             cursor.advance(); // consume *
-            cursor.expect(TokenKind::RBracket)?; // consume ]
+            cursor.expect(TokenKind::RBracket)?;
 
             let mutability_token = cursor.expect_or(TokenKind::Mut, TokenKind::Const)?;
             let mutability_state = match mutability_token.kind {
@@ -694,20 +738,17 @@ where
                 _ => MutabilityState::Const,
             };
 
-            let inner = Self::parse_core_type_impl(bump, cursor, pending, binders)?;
+            let inner = Self::parse_core_type_impl(bump, string_pool, cursor, pending, binders)?;
             let inner_ref = bump.alloc_value(inner);
-            return Ok(TypeKind::UnsafePointer {
+            Ok(TypeKind::UnsafePointer {
                 inner: inner_ref,
                 mutability_state,
-            });
+            })
         }
     }
 
-    /// `&static`, `&this`, `&this.field`, `&name` in a generic bound position, i.e. a `&`
-    /// followed by a provenance and then the end of the bound (`+`, `,`, `>`, `>>`, `=`).
-    /// Anything else (`&Trait`, `&[T]`) is left for `parse_type`; the cursor is restored.
     fn parse_min_provenance_bound_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
         cursor: &mut Cursor<'a>,
     ) -> Result<Option<ProvenanceAnnotation<'bump>>, DiagnosticError<'a>> {
         if cursor.peek() != TokenKind::BitAnd {
@@ -771,7 +812,7 @@ where
     }
 
     fn parse_optional_provenance_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
         cursor: &mut Cursor<'a>,
     ) -> Result<Option<ProvenanceAnnotation<'bump>>, DiagnosticError<'a>> {
         // &static Player: the referent lives forever.
@@ -855,25 +896,25 @@ where
 
     /// Consumes `[` itself, then delegates. Use this when `[` hasn't been consumed yet.
     fn parse_bracket_type_kind_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
         pending: &mut u8,
         binders: &mut Option<BinderCtx<'a, 'bump>>,
     ) -> Result<TypeKind<'a, 'bump>, DiagnosticError<'a>> {
         cursor.expect(TokenKind::LBracket)?;
-        Self::parse_bracket_type_kind_inner_impl(bump, cursor, pending, binders)
+        Self::parse_bracket_type_kind_inner_impl(bump, string_pool, cursor, pending, binders)
     }
 
     fn parse_array_length_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
     ) -> Result<&'bump Expr<'a, 'bump>, DiagnosticError<'a>> {
-        let string_pool = active_string_pool()
-            .expect("array lengths are only parsed while a DescentParser is running");
         let mut sub = DescentParser {
             cursor: cursor.clone(),
             bump,
-            string_pool,
+            string_pool: string_pool.clone(),
             diag: ParserDiagnosticsContext::new(false),
             pending_attrs: &[],
             pending_close_angle: 0,
@@ -885,7 +926,8 @@ where
     }
 
     fn parse_anon_enum_type_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
     ) -> Result<TypeKind<'a, 'bump>, DiagnosticError<'a>> {
         cursor.expect(TokenKind::LBrace)?;
@@ -923,7 +965,8 @@ where
                         let (field_name, field_span) = cursor.expect_ident()?;
                         cursor.expect(TokenKind::Colon)?;
                         let mut inner_pending = 0u8;
-                        let field_type = Self::parse_type_impl(bump, cursor, &mut inner_pending)?;
+                        let field_type =
+                            Self::parse_type_impl(bump, string_pool, cursor, &mut inner_pending)?;
                         fields.push(Field {
                             name: field_name,
                             field_type,
@@ -955,14 +998,15 @@ where
     }
 
     fn parse_variant_union_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
         pending: &mut u8,
         first: Type<'a, 'bump>,
     ) -> Result<TypeKind<'a, 'bump>, DiagnosticError<'a>> {
         let mut members = vec![first];
         while cursor.consume(TokenKind::OrOr) {
-            members.push(Self::parse_type_impl(bump, cursor, pending)?);
+            members.push(Self::parse_type_impl(bump, string_pool, cursor, pending)?);
         }
         cursor.expect(TokenKind::RParen)?;
 
@@ -1002,7 +1046,8 @@ where
     }
 
     fn parse_anon_struct_type_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
     ) -> Result<TypeKind<'a, 'bump>, DiagnosticError<'a>> {
         cursor.expect(TokenKind::LBrace)?;
@@ -1022,7 +1067,7 @@ where
 
             // Field types get their own `>>` bookkeeping, the struct body is a fresh scope.
             let mut inner_pending = 0u8;
-            let field_type = Self::parse_type_impl(bump, cursor, &mut inner_pending)?;
+            let field_type = Self::parse_type_impl(bump, string_pool, cursor, &mut inner_pending)?;
 
             if cursor.peek() == TokenKind::Dot {
                 return Err(DiagnosticError::unsupported_disjoint_borrow(
@@ -1050,7 +1095,8 @@ where
     }
 
     fn parse_core_type_impl(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        string_pool: &Arc<StringPool>,
         cursor: &mut Cursor<'a>,
         pending: &mut u8,
         binders: &mut Option<BinderCtx<'a, 'bump>>,
@@ -1084,13 +1130,17 @@ where
 
             TokenKind::Type => TypeKind::Type,
 
-            TokenKind::Struct => Self::parse_anon_struct_type_impl(bump, cursor)?,
+            TokenKind::Struct => Self::parse_anon_struct_type_impl(bump, string_pool, cursor)?,
 
-            TokenKind::Enum => Self::parse_anon_enum_type_impl(bump, cursor)?,
+            TokenKind::Enum => Self::parse_anon_enum_type_impl(bump, string_pool, cursor)?,
 
-            TokenKind::LBracket => {
-                Self::parse_bracket_type_kind_inner_impl(bump, cursor, pending, binders)?
-            }
+            TokenKind::LBracket => Self::parse_bracket_type_kind_inner_impl(
+                bump,
+                string_pool,
+                cursor,
+                pending,
+                binders,
+            )?,
 
             TokenKind::Mul => {
                 let mutability_token = cursor.expect_or(TokenKind::Mut, TokenKind::Const)?;
@@ -1099,7 +1149,7 @@ where
                     // I wish rust knew that only Mut and Const is possible here :(
                     _ => MutabilityState::Const,
                 };
-                let inner = Self::parse_type_impl(bump, cursor, pending)?;
+                let inner = Self::parse_type_impl(bump, string_pool, cursor, pending)?;
                 let inner_ref = bump.alloc_value(inner);
                 TypeKind::SafePointer {
                     inner: inner_ref,
@@ -1109,7 +1159,7 @@ where
 
             TokenKind::BitXor => {
                 let allocator = Self::parse_optional_provenance_impl(bump, cursor)?;
-                let inner = Self::parse_type_impl(bump, cursor, pending)?;
+                let inner = Self::parse_type_impl(bump, string_pool, cursor, pending)?;
                 let inner_ref = bump.alloc_value(inner);
                 TypeKind::OwnedPointer {
                     inner: inner_ref,
@@ -1130,7 +1180,7 @@ where
                         cursor.advance(); // consume the parameter name
                         cursor.advance(); // consume ':'
                     }
-                    params.push(Self::parse_type_impl(bump, cursor, pending)?);
+                    params.push(Self::parse_type_impl(bump, string_pool, cursor, pending)?);
                     if cursor.peek() == TokenKind::Comma {
                         cursor.advance();
                     }
@@ -1139,7 +1189,7 @@ where
 
                 let return_type = if cursor.peek() == TokenKind::Colon {
                     cursor.advance();
-                    Self::parse_type_impl(bump, cursor, pending)?
+                    Self::parse_type_impl(bump, string_pool, cursor, pending)?
                 } else {
                     Type::void(sp)
                 };
@@ -1157,11 +1207,16 @@ where
                 let mut trailing_comma = false;
                 if cursor.peek() != TokenKind::RParen {
                     loop {
-                        types.push(Self::parse_type_impl(bump, cursor, pending)?);
+                        types.push(Self::parse_type_impl(bump, string_pool, cursor, pending)?);
                         if types.len() == 1 && cursor.peek() == TokenKind::OrOr {
                             let first = types.pop().unwrap();
-                            let kind =
-                                Self::parse_variant_union_impl(bump, cursor, pending, first)?;
+                            let kind = Self::parse_variant_union_impl(
+                                bump,
+                                string_pool,
+                                cursor,
+                                pending,
+                                first,
+                            )?;
                             return Ok(Type {
                                 kind,
                                 nullable: false,
@@ -1195,8 +1250,7 @@ where
 
                 let mut path = Vec::new();
 
-                while cursor.peek() == TokenKind::ColonColon && !at_decl_sep(cursor.pos() as usize)
-                {
+                while cursor.peek() == TokenKind::ColonColon && !at_decl_sep(cursor.pos()) {
                     cursor.advance(); // ::
 
                     path.push(name);
@@ -1254,7 +1308,9 @@ where
                         }
                         let bound = Self::try_binder_in(bump, cursor, binders);
                         let arg = match bound {
-                            Ok(()) => Self::parse_type_in(bump, cursor, pending, binders),
+                            Ok(()) => {
+                                Self::parse_type_in(bump, string_pool, cursor, pending, binders)
+                            }
                             Err(e) => Err(e),
                         };
                         if let Some(c) = binders.as_mut() {

@@ -52,7 +52,7 @@ where
                 let mut c = self.cursor.clone();
                 c.advance(); // NAME
                 c.advance(); // ::
-                !Self::path_call_follows(self.bump, &mut c)
+                !Self::path_call_follows(self.bump, &self.string_pool, &mut c)
             }
             TokenKind::Lt => {
                 // `NAME<T, U: Display> ::`, parsed speculatively so `a < b;` is untouched.
@@ -64,7 +64,7 @@ where
                     && {
                         let mut c = self.cursor.clone();
                         c.advance(); // ::
-                        !Self::path_call_follows(self.bump, &mut c)
+                        !Self::path_call_follows(self.bump, &self.string_pool, &mut c)
                     };
                 self.cursor.reset(checkpoint);
                 self.pending_close_angle = saved_pending;
@@ -75,7 +75,11 @@ where
     }
 
     /// With `c` just after a `::`: is this `a::b.c<T>::d(`, i.e. a path followed by a call?
-    fn path_call_follows(bump: &'bump zetaruntime::bump::GrowableBump, c: &mut Cursor<'a>) -> bool {
+    fn path_call_follows(
+        bump: &'bump zetaruntime::arena::GrowableAtomicBump<'bump>,
+        string_pool: &std::sync::Arc<zetaruntime::string_pool::StringPool>,
+        c: &mut Cursor<'a>,
+    ) -> bool {
         if c.peek() != TokenKind::Ident {
             return false;
         }
@@ -93,7 +97,7 @@ where
                     c.advance();
                     let mut pending = 0u8;
                     loop {
-                        if Self::parse_type_impl(bump, c, &mut pending).is_err() {
+                        if Self::parse_type_impl(bump, string_pool, c, &mut pending).is_err() {
                             return false;
                         }
                         if !c.consume(TokenKind::Comma) {
@@ -119,7 +123,7 @@ where
         loop {
             match c.peek() {
                 TokenKind::EOF | TokenKind::Semicolon => return None,
-                TokenKind::ColonColon if depth <= 0 => return Some(c.pos() as usize),
+                TokenKind::ColonColon if depth <= 0 => return Some(c.pos()),
                 TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace | TokenKind::Lt => {
                     depth += 1
                 }
@@ -195,8 +199,32 @@ where
             }
             TokenKind::Interface | TokenKind::Sealed => {
                 self.reject_annotation(&h, true);
+                let is_unsafe = self.cursor.consume(TokenKind::Unsafe);
                 let is_sealed = self.cursor.consume(TokenKind::Sealed);
-                self.parse_interface_decl(visibility, is_sealed, h.name, h.name_span, h.generics)?
+                self.parse_interface_decl(
+                    visibility,
+                    is_sealed,
+                    is_unsafe,
+                    h.name,
+                    h.name_span,
+                    h.generics,
+                )?
+            }
+            TokenKind::Unsafe
+                if self.cursor.peek_n_kind(1) == TokenKind::Interface
+                    || self.cursor.peek_n_kind(1) == TokenKind::Sealed =>
+            {
+                self.reject_annotation(&h, true);
+                let is_unsafe = self.cursor.consume(TokenKind::Unsafe);
+                let is_sealed = self.cursor.consume(TokenKind::Sealed);
+                self.parse_interface_decl(
+                    visibility,
+                    is_sealed,
+                    is_unsafe,
+                    h.name,
+                    h.name_span,
+                    h.generics,
+                )?
             }
             _ if self.at_func_decl() => {
                 self.reject_annotation(&h, false);
@@ -278,19 +306,13 @@ where
     /// `comptime { ... }`. `comptime` is matched as an identifier; if the lexer has a real
     /// keyword token for it, compare against that here instead.
     fn at_comptime_block(&self) -> bool {
-        self.cursor.peek() == TokenKind::Ident
-            && self
-                .cursor
-                .peek_token()
-                .text
-                .is_some_and(|t| t.as_str() == "comptime")
-            && self.cursor.peek_n_kind(1) == TokenKind::LBrace
+        self.cursor.peek() == TokenKind::Comptime && self.cursor.peek_n_kind(1) == TokenKind::LBrace
     }
 
     /// The span of the first call that would be evaluated by the value expression itself
     /// (calls inside lambda bodies run later, so they don't count).
-    fn first_call(e: &Expr<'a, 'bump>) -> Option<SourceSpan<'a>> {
-        match e {
+    fn first_call(expr: &Expr<'a, 'bump>) -> Option<SourceSpan<'a>> {
+        match expr {
             Expr::Call { span, .. } => Some(*span),
             Expr::Binary { left, right, .. } => {
                 Self::first_call(left).or_else(|| Self::first_call(right))
@@ -312,7 +334,7 @@ where
 
     /// Struct/enum/interface/alias declarations are always of type `type`, functions have
     /// a type of their own, so `NAME: T :: struct {}` only makes sense with `T = type`.
-    fn reject_annotation(&mut self, h: &DeclHeader<'a, 'bump>, allow_type: bool) {
+    pub(crate) fn reject_annotation(&mut self, h: &DeclHeader<'a, 'bump>, allow_type: bool) {
         let Some(annotation) = h.annotation else {
             return;
         };
@@ -352,7 +374,7 @@ where
         match self.cursor.peek() {
             TokenKind::Func | TokenKind::Inline | TokenKind::Noinline | TokenKind::Extern => true,
             // `unsafe { ... }` is an expression, `unsafe func` is a function.
-            TokenKind::Unsafe => matches!(
+            TokenKind::Unsafe | TokenKind::Comptime => matches!(
                 self.cursor.peek_n_kind(1),
                 TokenKind::Func | TokenKind::Extern | TokenKind::Inline | TokenKind::Noinline
             ),
@@ -426,6 +448,25 @@ where
     fn rhs_is_type_alias(&mut self) -> bool {
         let candidate = match self.cursor.peek() {
             TokenKind::Question | TokenKind::Dyn | TokenKind::BitXor | TokenKind::Func => true,
+            TokenKind::U8
+            | TokenKind::U16
+            | TokenKind::U32
+            | TokenKind::U64
+            | TokenKind::U128
+            | TokenKind::I8
+            | TokenKind::I16
+            | TokenKind::I32
+            | TokenKind::I64
+            | TokenKind::I128
+            | TokenKind::Usize
+            | TokenKind::Isize
+            | TokenKind::F32
+            | TokenKind::F64
+            | TokenKind::Boolean
+            | TokenKind::Str
+            | TokenKind::Void
+            | TokenKind::Never
+            | TokenKind::Char => true,
             TokenKind::Mul => matches!(
                 self.cursor.peek_n_kind(1),
                 TokenKind::Mut | TokenKind::Const
@@ -449,7 +490,7 @@ where
         let mut c = self.cursor.clone();
         let mut pending = 0u8;
         let is_func_type = self.cursor.peek() == TokenKind::Func;
-        Self::parse_type_impl(self.bump, &mut c, &mut pending).is_ok()
+        Self::parse_type_impl(self.bump, &self.string_pool, &mut c, &mut pending).is_ok()
             && match c.peek() {
                 // A function type must be terminated by `;` (`at_func_decl` already routed
                 // everything else to the function path).
@@ -599,6 +640,7 @@ where
     ) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
         let is_unsafe = self.cursor.consume(TokenKind::Unsafe);
         let token = self.cursor.expect(TokenKind::Impl)?;
+        let outer_attrs = std::mem::take(&mut self.pending_attrs);
 
         // Check for generic impl: impl<T> ...
         let generics = if self.cursor.peek() == TokenKind::Lt {
@@ -611,9 +653,9 @@ where
 
         let interface = if self.cursor.peek() == TokenKind::By {
             self.cursor.advance();
-            let trait_name = self.parse_type()?;
+            let interface_name = self.parse_type()?;
 
-            Some(trait_name)
+            Some(interface_name)
         } else {
             None
         };
@@ -691,6 +733,7 @@ where
         }
 
         self.cursor.expect(TokenKind::RBrace)?;
+        self.pending_attrs = outer_attrs;
 
         let impl_decl = ImplDecl {
             generics,
@@ -809,11 +852,13 @@ where
         &mut self,
         visibility: Visibility,
         is_sealed: bool,
+        is_unsafe: bool,
         name: StrId,
         name_span: SourceSpan<'a>,
         generics: Option<&'bump [Generic<'a, 'bump>]>,
     ) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
         let token = self.cursor.expect(TokenKind::Interface)?;
+        let outer_attrs = std::mem::take(&mut self.pending_attrs);
 
         // Parse optional permits clause for sealed interfaces
         let permits = if self.cursor.peek() == TokenKind::Permits {
@@ -861,6 +906,7 @@ where
         }
 
         self.cursor.expect(TokenKind::RBrace)?;
+        self.pending_attrs = outer_attrs;
 
         let interface_decl = InterfaceDecl {
             name,
@@ -873,6 +919,7 @@ where
                 Some(self.bump.alloc_slice(&methods))
             },
             generics,
+            is_unsafe,
             name_span,
             span: token.span,
         };
