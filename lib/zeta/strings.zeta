@@ -7,17 +7,17 @@ import zeta::lang::traits.Eq;
 
 import zeta::result.Result;
 
-public struct Utf8Decode {
+public Utf8Decode :: struct {
     value: u32,
     width: usize,
-}
+};
 
-public struct Chars {
+public Chars :: struct {
     remaining: str,
-}
+};
 
 impl Chars {
-    public func next(&mut this): ?u32 {
+    public next :: func(&mut this): ?u32 {
         
         if (this.remaining.is_empty()) {
             return null;
@@ -38,14 +38,14 @@ impl Chars {
     }
 }
 
-public struct Split {
+public Split :: struct {
     remaining: str,
     delimiter: u8,
     finished: bool,
-}
+};
 
 impl Split {
-    public func next(&mut this): ?str {
+    public next :: func(&mut this): ?str {
         if (this.finished) {
             return null;
         }
@@ -73,7 +73,7 @@ impl Split {
     }
 }
 
-func decode_utf8_first(s: str): Result<Utf8Decode, bool> {
+decode_utf8_first :: func(s: str): Result<Utf8Decode, bool> {
     let bytes: &[]u8 = s.as_bytes();
 
     if (bytes.len == 0) {
@@ -191,25 +191,25 @@ func decode_utf8_first(s: str): Result<Utf8Decode, bool> {
     }
 
     return Result.Err { error: false };
-}
+};
 
-public func ascii_lower(byte: u8): u8 {
+public ascii_lower :: func(byte: u8): u8 {
     if (byte >= ('A' as u8) && byte <= ('Z' as u8)) {
         return byte + 32;
     }
 
     return byte;
-}
+};
 
-public func ascii_upper(byte: u8): u8 {
+public ascii_upper :: func(byte: u8): u8 {
     if (byte >= ('a' as u8) && byte <= ('z' as u8)) {
         return byte - 32;
     }
     return byte;
-}
+};
 
 impl str {
-    public func from_utf8(bytes: &[]u8): Result<str, Utf8ConversionError> {
+    public from_utf8 :: func(bytes: &[]u8): Result<str, Utf8ConversionError> {
         let mut offset: usize = 0;
 
         while (offset < bytes.len) {
@@ -232,18 +232,18 @@ impl str {
         }
     }
 
-    public unsafe func from_utf8_unchecked(bytes: &[]u8): str {
+    public from_utf8_unchecked :: unsafe func(bytes: &[]u8): str {
         return $reinterpret<str>(bytes);   // identical {ptr,len} layout
     }
 
-    public func as_bytes(&this): &[]u8 {
+    public as_bytes :: func(&this): &[]u8 {
         unsafe {
             let data_ptr: [*]const u8 = *($reinterpret<[*]const [*]const u8>(this));
             return data_ptr[0..<this.len()];
         }
     }
 
-    public func get(&this, index: usize): ?u8 {
+    public get :: func(&this, index: usize): ?u8 {
         if (index >= this.len()) {
             return null;
         }
@@ -252,22 +252,22 @@ impl str {
         return bytes[index];
     }
 
-    public func get_slice(&this, start: usize, end: usize): str {
+    public get_slice :: func(&this, start: usize, end: usize): str {
         return this[start..<end];
     }
 
-    public func is_empty(&this): bool {
+    public is_empty :: func(&this): bool {
         return this.len() == 0;
     }
 
-    public func len(&this): usize {
+    public len :: func(&this): usize {
         unsafe {
             let words: [*]const usize = $reinterpret<[*]const usize>(this);
             return words[1];
         }
     }
 
-    public func trim_start(&this): str {
+    public trim_start :: func(&this): str {
         let bytes: &[]u8 = this.as_bytes();
 
         let mut start: usize = 0;
@@ -288,7 +288,7 @@ impl str {
         return this[start..<bytes.len];
     }
 
-    public func trim_end(&this): str {
+    public trim_end :: func(&this): str {
         let bytes: &[]u8 = this.as_bytes();
 
         let mut end: usize = bytes.len;
@@ -309,11 +309,11 @@ impl str {
         return this[0..<end];
     }
 
-    public func trim(&this): str {
+    public trim :: func(&this): str {
         return this.trim_start().trim_end();
     }
 
-    public func starts_with(&this, prefix: str): bool {
+    public starts_with :: func(&this, prefix: str): bool {
         let a: &[]u8 = this.as_bytes();
         let b: &[]u8 = prefix.as_bytes();
 
@@ -330,7 +330,7 @@ impl str {
         return true;
     }
 
-    public func ends_with(&this, suffix: str): bool {
+    public ends_with :: func(&this, suffix: str): bool {
         let a: &[]u8 = this.as_bytes();
         let b: &[]u8 = suffix.as_bytes();
 
@@ -349,11 +349,11 @@ impl str {
         return true;
     }
 
-    public func contains(&this, needle: str): bool {
+    public contains :: func(&this, needle: str): bool {
         return this.find(needle) != null;
     }
 
-    public func find(&this, needle: str): ?usize {
+    public find :: func(&this, needle: str): ?usize {
         let a: &[]u8 = this.as_bytes();
         let b: &[]u8 = needle.as_bytes();
 
@@ -385,7 +385,7 @@ impl str {
         return null;
     }
 
-    public func eq_ignore_ascii_case(&this, other: str): bool {
+    public eq_ignore_ascii_case :: func(&this, other: str): bool {
         let a: &[]u8 = this.as_bytes();
         let b: &[]u8 = other.as_bytes();
 
@@ -402,7 +402,7 @@ impl str {
         return true;
     }
 
-    public func split(&this, delimiter: u8): Split {
+    public split :: func(&this, delimiter: u8): Split {
         return Split {
             remaining: this,
             delimiter,
@@ -410,7 +410,7 @@ impl str {
         };
     }
 
-    public func is_ascii(&this): bool {
+    public is_ascii :: func(&this): bool {
         let bytes: &[]u8 = this.as_bytes();
         for (let mut i: usize = 0; i < bytes.len; i += 1) {
             if (bytes[i] >= 0x80) { return false; }
@@ -418,7 +418,7 @@ impl str {
         return true;
     }
 
-    public func rfind(&this, needle: str): ?usize {
+    public rfind :: func(&this, needle: str): ?usize {
         let a: &[]u8 = this.as_bytes();
         let b: &[]u8 = needle.as_bytes();
 
@@ -440,21 +440,21 @@ impl str {
         return null;
     }
 
-    public func strip_prefix(&this, prefix: str): ?str {
+    public strip_prefix :: func(&this, prefix: str): ?str {
         if (!this.starts_with(prefix)) { return null; }
         return this.get_slice(prefix.len(), this.len());
     }
 
-    public func strip_suffix(&this, suffix: str): ?str {
+    public strip_suffix :: func(&this, suffix: str): ?str {
         if (!this.ends_with(suffix)) { return null; }
         return this.get_slice(0, this.len() - suffix.len());
     }
 
-    public func chars(&this): Chars {
+    public chars :: func(&this): Chars {
         return Chars { remaining: *this };
     }
 
-    public func char_count(&this): usize {
+    public char_count :: func(&this): usize {
         let mut it: Chars = this.chars();
         let mut count: usize = 0;
         while (it.next() != null) {
@@ -463,7 +463,7 @@ impl str {
         return count;
     }
 
-    public func to_ascii_lowercase(&this): String<Mallocator> {
+    public to_ascii_lowercase :: func(&this): String<Mallocator> {
         let bytes: &[]u8 = this.as_bytes();
         let mut out: String<Mallocator> = String.with_capacity(bytes.len);
         for (let mut i: usize = 0; i < bytes.len; i += 1) {
@@ -472,7 +472,7 @@ impl str {
         return out;
     }
 
-    public func to_ascii_uppercase(&this): String<Mallocator> {
+    public to_ascii_uppercase :: func(&this): String<Mallocator> {
         let bytes: &[]u8 = this.as_bytes();
         let mut out: String<Mallocator> = String.with_capacity(bytes.len);
         for (let mut i: usize = 0; i < bytes.len; i += 1) {
@@ -482,10 +482,10 @@ impl str {
     }
 }
 
-public struct Utf8ConversionError {}
+public Utf8ConversionError :: struct {};
 
 impl str by PartialEq {
-    func eq(&this, other: &str): bool {
+    eq :: func(&this, other: &str): bool {
         let a: &[]u8 = this.as_bytes();
         let b: &[]u8 = other.as_bytes();
 
@@ -502,7 +502,7 @@ impl str by PartialEq {
         return true;
     }
 
-    func ne(&this, other: &str): bool {
+    ne :: func(&this, other: &str): bool {
         return !this.eq(other);
     }
 }

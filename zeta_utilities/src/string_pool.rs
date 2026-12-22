@@ -1,6 +1,9 @@
 use crate::arena::GrowableAtomicBump;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry as DashEntry;
+use rkyv::rancor::{Fallible, Source};
+use rkyv::string::{ArchivedString, StringResolver};
+use rkyv::{Archive, Deserialize, Place, Serialize, SerializeUnsized};
 use smallvec::SmallVec;
 
 use std::alloc::AllocError;
@@ -8,11 +11,8 @@ use std::collections::HashMap;
 use std::fmt::{self, Formatter, Write};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ptr;
-use std::simd::Simd;
-use std::simd::cmp::SimdPartialEq;
 use std::str::from_utf8_unchecked;
 
-const LANES: usize = 32;
 const FX_INIT: u64 = 0xcbf29ce484222325;
 const FX_PRIME: u64 = 0x100000001b3;
 const MEGABYTE: usize = 1024 * 1024;
@@ -84,6 +84,47 @@ pub struct VmString {
     pub length: usize,
 }
 
+// The archived representation is an rkyv string.
+impl Archive for VmString {
+    type Archived = ArchivedString;
+    type Resolver = StringResolver;
+
+    fn resolve(&self, resolver: Self::Resolver, out: Place<Self::Archived>) {
+        let value = self.as_str();
+
+        ArchivedString::resolve_from_str(value, resolver, out);
+    }
+}
+
+// Serialize the pointed-to string contents.
+impl<S> Serialize<S> for VmString
+where
+    S: Fallible + ?Sized,
+    S::Error: Source,
+    str: SerializeUnsized<S>,
+{
+    fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        let value = self.as_str();
+
+        ArchivedString::serialize_from_str(value, serializer)
+    }
+}
+
+// Deserialize into a VmString with genuinely static storage.
+impl<D> Deserialize<VmString, D> for ArchivedString
+where
+    D: Fallible + ?Sized,
+{
+    fn deserialize(&self, _: &mut D) -> Result<VmString, D::Error> {
+        let value: &'static str = Box::leak(self.as_str().to_owned().into_boxed_str());
+
+        Ok(VmString {
+            offset: value.as_ptr(),
+            length: value.len(),
+        })
+    }
+}
+
 impl VmString {
     pub const fn from_static(s: &'static str) -> Self {
         Self {
@@ -111,6 +152,11 @@ impl VmString {
     #[inline(always)]
     pub fn as_str(&self) -> &'static str {
         unsafe { from_utf8_unchecked(std::slice::from_raw_parts(self.offset, self.length)) }
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &'static [u8] {
+        unsafe { std::slice::from_raw_parts(self.offset, self.length) }
     }
 }
 
@@ -202,6 +248,11 @@ impl StringPool {
         self.data_buffer.len()
     }
 
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.data_buffer.is_empty()
+    }
+
     #[inline]
     pub fn intern(&self, s: &str) -> VmString {
         self.intern_bytes(s.as_bytes())
@@ -230,7 +281,7 @@ impl StringPool {
             DashEntry::Occupied(mut entry) => {
                 let collision_list = entry.get();
 
-                if let Some(vm_string) = Self::find_simd(self, collision_list, bytes) {
+                if let Some(vm_string) = Self::find_equal(collision_list, bytes) {
                     return vm_string;
                 }
 
@@ -267,56 +318,25 @@ impl StringPool {
         }
     }
 
-    #[inline(always)]
-    pub fn resolve_bytes(&self, vm_string: &VmString) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(vm_string.offset, vm_string.length) }
-    }
-
-    #[inline(always)]
-    pub fn resolve_string(&self, vm_string: &VmString) -> &str {
-        unsafe { from_utf8_unchecked(self.resolve_bytes(vm_string)) }
-    }
-
-    #[inline(always)]
-    fn eq_simd(a: &[u8], b: &[u8]) -> bool {
+    #[inline(never)]
+    fn eq(a: &[u8], b: &[u8]) -> bool {
         if a.len() != b.len() {
             return false;
         }
 
-        if a.len() <= 16 {
-            return a == b;
-        }
-
-        let mut i = 0;
-
-        while i + LANES <= a.len() {
-            let va = Simd::<u8, LANES>::from_slice(&a[i..]);
-            let vb = Simd::<u8, LANES>::from_slice(&b[i..]);
-
-            if !va.simd_eq(vb).all() {
-                return false;
-            }
-
-            i += LANES;
-        }
-
-        a[i..] == b[i..]
+        a.as_chunks::<8>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<8>().0.iter())
+            .all(|(left, right)| left == right)
     }
 
-    fn find_simd(&self, collision_list: &StringBucket, bytes: &[u8]) -> Option<VmString> {
-        for &vm_string in collision_list.iter() {
-            if vm_string.length != bytes.len() {
-                continue;
-            }
-
-            let stored = self.resolve_bytes(&vm_string);
-
-            if Self::eq_simd(stored, bytes) {
-                return Some(vm_string);
-            }
-        }
-
-        None
+    #[inline]
+    fn find_equal(collision_list: &StringBucket, bytes: &[u8]) -> Option<VmString> {
+        collision_list
+            .iter()
+            .find(|vm_string| Self::eq(vm_string.as_bytes(), bytes))
+            .copied()
     }
 
     #[inline(always)]
@@ -340,10 +360,10 @@ impl ThreadLocalStringPool<'_> {
     pub fn intern_bytes(&mut self, bytes: &[u8]) -> VmString {
         let hash = StringPool::hash_bytes(bytes);
 
-        if let Some(collision_list) = self.local_strings.get(&hash) {
-            if let Some(vm_string) = StringPool::find_simd(self.global, collision_list, bytes) {
-                return vm_string;
-            }
+        if let Some(collision_list) = self.local_strings.get(&hash)
+            && let Some(vm_string) = StringPool::find_equal(collision_list, bytes)
+        {
+            return vm_string;
         }
 
         let vm_string = self.global.intern_global(bytes, hash);

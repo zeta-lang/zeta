@@ -1,8 +1,11 @@
 use crate::midend::copy_analysis::drop_glue::{DropGlueBuilder, DropGlueRegistry};
 use crate::midend::ir::mir_lowering::FunctionLowerer;
 use crate::midend::ir::mir_lowering::const_table::ConstTable;
+use crate::midend::ir::mir_lowering::interfaces::{IfaceInfo, IfaceMethod};
 use crate::midend::ir::mir_lowering::lowerer::CalleeSig;
-use codex_dependency_graph::DepGraph;
+
+use codex_dependency_graph::incremental::GraphDb;
+use ir::graph_ids::ModuleId;
 use ir::hir::{
     Hir, HirEnum, HirExpr, HirFunc, HirInterface, HirModule, HirParam, HirStmt, HirStruct, HirType,
     HirTypeKind, Operator, StrId, ThisPassingKind,
@@ -11,15 +14,15 @@ use ir::hir_utils::hir_contains_this;
 use ir::ir_conversion::lower_type_hir;
 use ir::ir_hasher::{FxHashMap, HashMap, HashSet};
 use ir::registry::global_registry::{
-    GlobalRegistry, StaticDef, StaticInit, StaticReloc, static_flag_name,
+    GlobalRegistry, StaticDef, StaticInit, StaticRelocation, static_flag_name,
 };
 use ir::span::SourceSpan;
-use ir::ssa_ir::{AllocatorKind, Function, Module, SsaType};
+use ir::ssa_ir::{AllocatorKind, Function, Module, SsaPointerKind, SsaType};
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::Arc;
-use zetaruntime::bump::GrowableBump;
+use std::sync::{Arc, RwLock};
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::intern_fmt;
 use zetaruntime::string_pool::StringPool;
 
@@ -32,13 +35,11 @@ where
 {
     pub module: Module<'a, 'bump>,
 
-    interface_methods: HashMap<StrId, Vec<(StrId, Vec<SsaType>, SsaType)>>,
-    interface_id_map: HashMap<StrId, usize>,
-    interface_method_slots: HashMap<StrId, HashMap<StrId, usize>>,
+    ifaces: HashMap<StrId, IfaceInfo>,
+    /// Default bodies instantiated per implementer, still to be lowered.
+    iface_defaults: Vec<(ModuleId, HirFunc<'a, 'bump>)>,
 
     struct_mangled_map: HashMap<StrId, HashMap<StrId, StrId>>,
-    struct_vtable_slots: HashMap<StrId, Vec<StrId>>,
-    struct_method_slots: HashMap<StrId, HashMap<StrId, usize>>,
     struct_field_offsets: HashMap<StrId, HashMap<StrId, usize>>,
 
     phantom_data: PhantomData<&'cx ()>,
@@ -49,17 +50,16 @@ where
 
     enum_variant_tags: HashMap<StrId, HashMap<StrId, usize>>,
     struct_interfaces: HashMap<StrId, Vec<StrId>>,
-    pub dep_graph: &'a RefCell<DepGraph>,
-    pub module_idx: usize,
+    pub dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
+    pub module_idx: ModuleId,
     g_phantom_data: PhantomData<&'g ()>,
     glue_registry: DropGlueRegistry,
     allocator_kind: HashMap<StrId, AllocatorKind>,
-    bump: GrowableBump<'bump>,
-    interface_default_methods: HashMap<StrId, HashMap<StrId, HirFunc<'a, 'bump>>>,
-    module_import_aliases: HashMap<usize, HashMap<StrId, usize>>,
-    module_named_imports: HashMap<usize, HashMap<StrId, usize>>,
-    instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+    bump: &'bump GrowableAtomicBump<'bump>,
+    module_import_aliases: HashMap<ModuleId, HashMap<StrId, ModuleId>>,
+    module_named_imports: HashMap<ModuleId, HashMap<StrId, ModuleId>>,
+    instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
     registry: GlobalRegistry<'r, 'bump>,
     dynamic_static_inits: Vec<(StrId, HirExpr<'a, 'bump>)>,
     func_sigs: HashMap<StrId, CalleeSig<'a, 'bump>>,
@@ -68,7 +68,7 @@ where
 
 impl<'a, 'cx, 'r, 'bump, 'g> MirModuleLowerer<'a, 'cx, 'r, 'bump, 'g>
 where
-    'bump: 'a,
+    'a: 'bump,
     'bump: 'cx,
     'cx: 'a,
     'r: 'a,
@@ -76,11 +76,12 @@ where
     pub fn new(
         context: Arc<StringPool>,
         extern_c_names: Rc<HashSet<StrId>>,
-        dep_graph: &'a RefCell<DepGraph>,
+        dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
         glue_registry: DropGlueRegistry,
-        instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+        instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
         registry: GlobalRegistry<'r, 'bump>,
+        bump: &'bump GrowableAtomicBump<'bump>,
     ) -> Self {
         let mut enum_variant_tags: HashMap<StrId, HashMap<StrId, usize>> = HashMap::default();
 
@@ -97,14 +98,10 @@ where
 
         Self {
             module: Module::new(),
-            interface_methods: HashMap::default(),
-            interface_id_map: HashMap::default(),
-            interface_method_slots: HashMap::default(),
+            ifaces: HashMap::default(),
+            iface_defaults: Vec::new(),
             struct_mangled_map: HashMap::default(),
-            struct_vtable_slots: HashMap::default(),
-            struct_method_slots: HashMap::default(),
             struct_field_offsets: HashMap::default(),
-            interface_default_methods: HashMap::default(),
             module_import_aliases: HashMap::default(),
             module_named_imports: HashMap::default(),
             constants: ConstTable::new(),
@@ -116,11 +113,11 @@ where
             extern_c_names,
 
             dep_graph,
-            module_idx: 0, // sentinel until overwritten
+            module_idx: ModuleId(0), // sentinel until overwritten
             g_phantom_data: PhantomData,
             allocator_kind: HashMap::default(),
             glue_registry,
-            bump: GrowableBump::new(4096, 8),
+            bump,
             instantiated_functions,
             instantiated_struct_methods,
             registry,
@@ -134,6 +131,10 @@ where
     }
 
     fn register_enum(&mut self, hir_enum: &ir::hir::HirEnum<'a, 'bump>) {
+        if self.enums.contains_key(&hir_enum.name) {
+            return;
+        }
+
         self.enums.insert(hir_enum.name, *hir_enum);
         self.module.enums.insert(hir_enum.name, hir_enum.clone());
         let mut tags = HashMap::default();
@@ -145,10 +146,10 @@ where
 
     pub fn lower_all_modules(
         mut self,
-        hir_modules: &[HirModule<'a, 'bump>],
-        compilation_order: &[usize],
+        hir_modules: &HashMap<ModuleId, HirModule<'a, 'bump>>,
+        compilation_order: &[ModuleId],
     ) -> Module<'a, 'bump> {
-        for hir_module in hir_modules {
+        for hir_module in hir_modules.values() {
             for item in hir_module.items {
                 if let Hir::Enum(hir_enum) = item {
                     self.register_enum(*hir_enum);
@@ -157,9 +158,11 @@ where
         }
 
         for &idx in compilation_order {
-            for item in hir_modules[idx].items {
+            for item in hir_modules[&idx].items {
                 match item {
-                    Hir::Interface(iface) => self.lower_interface(*iface),
+                    Hir::Interface(iface) => {
+                        self.module.interfaces.insert(iface.name, (*iface).clone());
+                    }
                     Hir::Impl(impl_block) => {
                         if let Some(iface) = impl_block.interface {
                             self.struct_interfaces
@@ -176,18 +179,26 @@ where
         self.compute_allocator_kinds();
 
         for &idx in compilation_order {
-            for item in hir_modules[idx].items {
+            for item in hir_modules[&idx].items {
                 if let Hir::Struct(s) = item {
                     self.register_struct(*s);
                 }
             }
         }
         for &idx in compilation_order {
-            for item in hir_modules[idx].items {
+            for item in hir_modules[&idx].items {
                 if let Hir::Struct(s) = item {
-                    if s.generics.is_none() {
+                    if s.generics.is_none() && !self.struct_field_offsets.contains_key(&s.name) {
                         self.compute_field_offsets(s);
                     }
+                }
+            }
+        }
+
+        for &idx in compilation_order {
+            for item in hir_modules[&idx].items {
+                if let Hir::Interface(iface) = item {
+                    self.lower_interface(*iface);
                 }
             }
         }
@@ -196,12 +207,10 @@ where
             let mut aliases = HashMap::default();
             let mut named = HashMap::default();
             let mut const_named = HashMap::default();
-            for import_path in hir_modules[idx].imports {
-                let Some(target_idx) = self
-                    .dep_graph
-                    .borrow()
-                    .resolve_module_path(import_path.path)
-                else {
+            for import_path in hir_modules[&idx].imports {
+                let dg = self.dep_graph.borrow();
+                let g = dg.get_graph();
+                let Some(target_idx) = g.resolve_module_path(import_path.path) else {
                     continue;
                 };
                 match import_path.member {
@@ -214,9 +223,8 @@ where
                         named.insert(member, target_idx);
                         const_named.insert(
                             member,
-                            self.dep_graph
-                                .borrow()
-                                .canonical_member_module(target_idx, member),
+                            g.canonical_member_module(target_idx, member)
+                                .unwrap_or(target_idx),
                         );
                     }
                 }
@@ -230,7 +238,7 @@ where
         let mut ambiguous: HashSet<(StrId, StrId)> = HashSet::default();
 
         for &idx in compilation_order {
-            for item in hir_modules[idx].items {
+            for item in hir_modules[&idx].items {
                 match item {
                     Hir::Func(func) => match func.impl_target {
                         Some(struct_name) => {
@@ -295,7 +303,7 @@ where
         }
 
         for &idx in compilation_order {
-            for item in hir_modules[idx].items {
+            for item in hir_modules[&idx].items {
                 if let Hir::Stmt(HirStmt::Let {
                     name,
                     ty,
@@ -310,23 +318,25 @@ where
             }
         }
 
-        for &idx in compilation_order {
-            for item in hir_modules[idx].items {
-                if let Hir::Struct(ty_struct) = item {
-                    self.build_struct_vtable(ty_struct);
-                }
-            }
-        }
+        self.instantiate_default_methods(hir_modules, compilation_order);
 
-        let owned_structs: Vec<StrId> = compilation_order
-            .iter()
-            .flat_map(|&idx| {
-                hir_modules[idx].items.iter().filter_map(|item| match item {
-                    Hir::Struct(s) => Some(s.name),
-                    _ => None,
+        let owned_structs: Vec<StrId> = {
+            let mut seen: HashSet<StrId> = HashSet::default();
+            compilation_order
+                .iter()
+                .flat_map(|&idx| {
+                    hir_modules[&idx]
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Hir::Struct(s) => Some(s.name),
+                            _ => None,
+                        })
                 })
-            })
-            .collect();
+                .filter(|name| seen.insert(*name))
+                .collect()
+        };
+
         for (name, func) in DropGlueBuilder::build_all(
             &self.glue_registry,
             &self.module.structs,
@@ -339,26 +349,18 @@ where
             self.instantiated_functions.clone(),
             self.instantiated_struct_methods.clone(),
             &self.bump,
+            &self.constants,
         ) {
             self.module.functions.insert(name, func);
         }
 
         for &idx in compilation_order {
             self.module_idx = idx;
-            for item in hir_modules[idx].items {
+            for item in hir_modules[&idx].items {
                 match item {
                     Hir::Func(func) => {
                         if func.generics.is_none() {
                             self.lower_function_body(func);
-                        }
-                    }
-                    Hir::Interface(iface) => {
-                        if let Some(methods) = iface.methods {
-                            for m in methods.iter() {
-                                if m.generics.is_none() && m.body.is_some() {
-                                    self.lower_function_body(m);
-                                }
-                            }
                         }
                     }
                     Hir::Impl(impl_block) => {
@@ -377,6 +379,11 @@ where
             }
         }
 
+        for (idx, func) in std::mem::take(&mut self.iface_defaults) {
+            self.module_idx = idx;
+            self.lower_function_body(&func);
+        }
+
         for (s, m) in &ambiguous {
             if let Some(map) = self.struct_mangled_map.get_mut(s) {
                 map.remove(m);
@@ -387,14 +394,22 @@ where
     }
 
     fn compute_allocator_kinds(&mut self) {
-        let allocator_iface = StrId::from_static("Allocator");
-        let raw_allocator_iface = StrId::from_static("RawAllocator");
+        let bare_allocator = StrId::from_static("Allocator");
+        let bare_raw_allocator = StrId::from_static("RawAllocator");
+        let known_allocator = self.registry.known_type_named(&self.context, "Allocator");
+        let known_raw_allocator = self
+            .registry
+            .known_type_named(&self.context, "RawAllocator");
 
         for (&struct_name, ifaces) in self.struct_interfaces.iter() {
-            if ifaces.contains(&allocator_iface) {
+            let is_owning = ifaces.contains(&bare_allocator)
+                || known_allocator.is_some_and(|k| ifaces.contains(&k));
+            let is_raw = ifaces.contains(&bare_raw_allocator)
+                || known_raw_allocator.is_some_and(|k| ifaces.contains(&k));
+            if is_owning {
                 self.allocator_kind
                     .insert(struct_name, AllocatorKind::Owning);
-            } else if ifaces.contains(&raw_allocator_iface) {
+            } else if is_raw {
                 self.allocator_kind
                     .insert(struct_name, AllocatorKind::RawOnly);
             }
@@ -418,6 +433,10 @@ where
             return;
         }
 
+        if self.module.structs.contains_key(&hir_struct.name) {
+            return;
+        }
+
         self.struct_mangled_map
             .entry(hir_struct.name)
             .or_insert_with(|| HashMap::default());
@@ -436,80 +455,161 @@ where
     }
 
     fn lower_interface(&mut self, hir_iface: &HirInterface<'a, 'bump>) {
-        let iface_id = self.interface_id_map.len();
-        self.interface_id_map.insert(hir_iface.name, iface_id);
-
-        self.module
-            .interfaces
-            .insert(hir_iface.name, hir_iface.clone());
-
         let mut methods = Vec::new();
-        let mut slot_map = HashMap::default();
-        let mut defaults = HashMap::default();
-        if let Some(hir_methods) = hir_iface.methods {
-            for m in hir_methods.iter() {
-                if m.generics.is_some() {
-                    continue;
-                }
-                let slot = methods.len();
-                let param_types: Vec<SsaType> = m
-                    .params
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|p| match p {
-                        HirParam::Normal {
-                            name: _,
-                            param_type,
-                            span: _,
-                            multi_place: _,
-                        } => self.lower_iface_ty(&param_type),
-                        HirParam::This {
-                            kind,
-                            span: _,
-                            multi_place: _,
-                        } => match kind {
-                            ThisPassingKind::Move | ThisPassingKind::MoveMut => SsaType::Dyn,
-                            _ => SsaType::Pointer(
-                                ir::ssa_ir::SsaPointerKind::UnsafeMut,
-                                Box::new(SsaType::Dyn),
-                            ),
-                        },
-                    })
-                    .collect::<Vec<_>>();
-                let ret = m
-                    .return_type
-                    .as_ref()
-                    .map(|t| self.lower_iface_ty(t))
-                    .unwrap_or(SsaType::Void);
-                methods.push((m.unmangled_name.clone(), param_types, ret));
-                slot_map.insert(m.unmangled_name.clone(), slot);
-                slot_map.insert(m.name.clone(), slot);
 
-                if m.body.is_some() {
-                    let func = Function::from_signature(
-                        m,
-                        &self.module.structs,
-                        &self.module.enums,
-                        &self.module.interfaces,
-                        &self.context,
-                    );
-                    self.module.functions.insert(func.name, func);
-                    self.register_sig(m);
-                    defaults.insert(m.unmangled_name, *m);
+        for m in hir_iface.methods.unwrap_or(&[]).iter() {
+            if m.generics.is_some() {
+                continue;
+            }
+
+            let mut params = Vec::new();
+            let mut has_this = false;
+            let mut not_dispatchable = None;
+            for p in m.params.unwrap_or_default().iter() {
+                match p {
+                    HirParam::Normal { param_type, .. } => {
+                        if hir_contains_this(param_type) {
+                            not_dispatchable = Some("a parameter mentions `This`");
+                        }
+                        params.push(self.lower_iface_ty(param_type));
+                    }
+                    HirParam::This { kind, .. } => {
+                        has_this = true;
+                        if matches!(kind, ThisPassingKind::Move | ThisPassingKind::MoveMut) {
+                            not_dispatchable =
+                                Some("it takes `this` by value, and interface values only borrow");
+                        }
+                    }
+                }
+            }
+            if m.return_type.as_ref().is_some_and(|t| hir_contains_this(t)) {
+                not_dispatchable = Some("it returns `This`");
+            }
+            if !has_this {
+                not_dispatchable = Some("it has no `this` parameter");
+            }
+
+            let ret = m
+                .return_type
+                .as_ref()
+                .map(|t| self.lower_iface_ty(t))
+                .unwrap_or(SsaType::Void);
+
+            self.register_sig(m);
+            methods.push(IfaceMethod {
+                name: m.name,
+                unmangled_name: m.unmangled_name,
+                params,
+                ret,
+                not_dispatchable,
+            });
+        }
+
+        self.ifaces.insert(hir_iface.name, IfaceInfo { methods });
+    }
+
+    /// Give every implementer its own copy of each default method it doesn't
+    /// override, with `this` typed as the implementer. The copy is then an
+    /// ordinary method: callable directly and usable as a vtable entry.
+    fn instantiate_default_methods(
+        &mut self,
+        hir_modules: &HashMap<ModuleId, HirModule<'a, 'bump>>,
+        compilation_order: &[ModuleId],
+    ) {
+        for &idx in compilation_order {
+            for item in hir_modules[&idx].items {
+                let Hir::Interface(iface) = item else {
+                    continue;
+                };
+                let implementers: Vec<StrId> = self
+                    .struct_interfaces
+                    .iter()
+                    .filter(|(_, list)| list.contains(&iface.name))
+                    .map(|(target, _)| *target)
+                    .collect();
+
+                for m in iface.methods.unwrap_or(&[]).iter() {
+                    if m.generics.is_some() || m.body.is_none() {
+                        continue;
+                    }
+                    for &target in &implementers {
+                        let overridden = self
+                            .struct_mangled_map
+                            .get(&target)
+                            .is_some_and(|map| map.contains_key(&m.unmangled_name));
+                        if overridden {
+                            continue;
+                        }
+                        // Only concrete structs for now. Upcasting anything else
+                        // that relies on a default reports the missing method.
+                        let Some(this_ty) = self.concrete_struct_type(target) else {
+                            continue;
+                        };
+
+                        let mut copy: HirFunc<'a, 'bump> = *m;
+                        copy.name = StrId(intern_fmt!(
+                            self.context,
+                            "{}_{}__default",
+                            target,
+                            m.unmangled_name
+                        ));
+
+                        let mut function = Function::from_signature(
+                            m,
+                            &self.module.structs,
+                            &self.module.enums,
+                            &self.module.interfaces,
+                            &self.context,
+                        );
+                        function.name = copy.name;
+                        for (hir_param, (_, ty)) in m
+                            .params
+                            .unwrap_or_default()
+                            .iter()
+                            .zip(function.params.iter_mut())
+                        {
+                            if let HirParam::This { kind, .. } = hir_param {
+                                *ty = match kind {
+                                    ThisPassingKind::Move | ThisPassingKind::MoveMut => {
+                                        this_ty.clone()
+                                    }
+                                    _ => SsaType::Pointer(
+                                        SsaPointerKind::UnsafeMut,
+                                        Box::new(this_ty.clone()),
+                                    ),
+                                };
+                            }
+                        }
+
+                        self.module.functions.insert(copy.name, function);
+                        self.register_sig(&copy);
+                        self.struct_mangled_map
+                            .entry(target)
+                            .or_insert_with(|| HashMap::default())
+                            .insert(m.unmangled_name, copy.name);
+                        self.iface_defaults.push((idx, copy));
+                    }
                 }
             }
         }
+    }
 
-        self.interface_methods
-            .insert(hir_iface.name.clone(), methods);
-        self.interface_method_slots.insert(hir_iface.name, slot_map);
-        self.interface_default_methods
-            .insert(hir_iface.name, defaults);
+    fn concrete_struct_type(&self, name: StrId) -> Option<SsaType> {
+        let def = self.module.structs.get(&name)?;
+        if def.generics.is_some() {
+            return None;
+        }
+        let fields = def
+            .fields
+            .iter()
+            .map(|f| lower_type_hir(&f.field_type, &self.enums, &self.module.structs))
+            .collect();
+        Some(SsaType::User(name, def.unmangled_name, fields))
     }
 
     fn register_static_def(
         &mut self,
-        module: usize,
+        module: ModuleId,
         name: StrId,
         ty: &HirType<'a, 'bump>,
         value: &HirExpr<'a, 'bump>,
@@ -524,7 +624,7 @@ where
             HirExpr::Uninit { .. } | HirExpr::Undefined { .. } => StaticInit::Zero,
             _ => {
                 let mut bytes = vec![0u8; size];
-                let mut relocs: Vec<StaticReloc> = Vec::new();
+                let mut relocs: Vec<StaticRelocation> = Vec::new();
                 if self.write_static_init(value, &ssa_ty, &mut bytes, 0, &mut relocs, module, 0) {
                     if relocs.is_empty() {
                         StaticInit::Bytes(bytes)
@@ -560,29 +660,33 @@ where
         };
 
         for d in [def, flag] {
-            self.registry.statics.borrow_mut().insert(d.name, d.clone());
+            self.registry
+                .statics
+                .write()
+                .unwrap()
+                .insert(d.name, d.clone());
             self.module.statics.insert(d.name, d);
         }
     }
 
-    fn const_int(&self, e: &HirExpr<'a, 'bump>, module: usize, depth: u32) -> Option<i64> {
+    fn const_int(&self, e: &HirExpr<'a, 'bump>, module: ModuleId, depth: u32) -> Option<i64> {
         if depth > 16 {
             return None;
         }
         match e {
             HirExpr::Number(n, _) => Some(*n as i64),
-            HirExpr::Cast { expr, .. } => self.const_int(expr, module, depth + 1),
+            HirExpr::Cast { expr, .. } | HirExpr::Coerce { expr, .. } => {
+                self.const_int(expr, module, depth + 1)
+            }
             HirExpr::Ident(n, _) => {
                 let (m, c) = self.constants.resolve_bare(module, *n)?;
                 self.const_int(c, m, depth + 1)
             }
             HirExpr::ModuleAccess(acc) => {
-                let (m, c) = self.constants.resolve_access(
-                    module,
-                    acc.path,
-                    acc.member,
-                    &self.dep_graph.borrow(),
-                )?;
+                let dg = self.dep_graph.borrow();
+                let (m, c) =
+                    self.constants
+                        .resolve_access(module, acc.path, acc.member, &dg.get_graph())?;
                 self.const_int(c, m, depth + 1)
             }
             HirExpr::Binary {
@@ -607,8 +711,8 @@ where
         ty: &SsaType,
         out: &mut [u8],
         base: usize,
-        relocs: &mut Vec<StaticReloc>,
-        module: usize,
+        relocs: &mut Vec<StaticRelocation>,
+        module: ModuleId,
         depth: u32,
     ) -> bool {
         if depth > 32 {
@@ -621,9 +725,9 @@ where
 
             // str = { ptr, len }; ptr is a relocation to the raw bytes
             (SsaType::String, HirExpr::String(s, _)) if out.len() == 16 => {
-                let len = self.context.resolve_bytes(s).len();
+                let len = s.as_bytes().len();
                 out[8..16].copy_from_slice(&(len as u64).to_le_bytes());
-                relocs.push(StaticReloc {
+                relocs.push(StaticRelocation {
                     offset: base,
                     string: *s,
                 });
@@ -631,11 +735,11 @@ where
             }
 
             (SsaType::F32, HirExpr::Decimal(d, _)) if out.len() == 4 => {
-                out.copy_from_slice(&(*d as f32).to_le_bytes());
+                out.copy_from_slice(&(d.get() as f32).to_le_bytes());
                 true
             }
             (SsaType::F64, HirExpr::Decimal(d, _)) if out.len() == 8 => {
-                out.copy_from_slice(&(*d as f64).to_le_bytes());
+                out.copy_from_slice(&(d.get()).to_le_bytes());
                 true
             }
             (SsaType::F32, _) if out.len() == 4 => match self.const_int(e, module, 0) {
@@ -744,18 +848,21 @@ where
                 }
                 true
             }
-            (_, HirExpr::Ident(n, _)) => self
-                .constants
-                .resolve_bare(module, *n)
-                .map_or(false, |(m, c)| {
-                    self.write_static_init(c, ty, out, base, relocs, m, depth + 1)
-                }),
-            (_, HirExpr::ModuleAccess(acc)) => self
-                .constants
-                .resolve_access(module, acc.path, acc.member, &self.dep_graph.borrow())
-                .map_or(false, |(m, c)| {
-                    self.write_static_init(c, ty, out, base, relocs, m, depth + 1)
-                }),
+            (_, HirExpr::Ident(n, _)) => {
+                self.constants
+                    .resolve_bare(module, *n)
+                    .is_some_and(|(m, c)| {
+                        self.write_static_init(c, ty, out, base, relocs, m, depth + 1)
+                    })
+            }
+            (_, HirExpr::ModuleAccess(acc)) => {
+                let dg = self.dep_graph.borrow();
+                self.constants
+                    .resolve_access(module, acc.path, acc.member, &dg.get_graph())
+                    .is_some_and(|(m, c)| {
+                        self.write_static_init(c, ty, out, base, relocs, m, depth + 1)
+                    })
+            }
             _ => false,
         }
     }
@@ -800,71 +907,6 @@ where
         self.struct_field_offsets.insert(hir_struct.name, offsets);
     }
 
-    fn build_struct_vtable(&mut self, hir_struct: &HirStruct<'a, 'bump>) {
-        self.build_vtable_for_target(hir_struct.name);
-    }
-
-    fn build_vtable_for_target(&mut self, target_name: StrId) {
-        let Some(interfaces) = self.struct_interfaces.get(&target_name).cloned() else {
-            return;
-        };
-
-        let target_methods = self
-            .struct_mangled_map
-            .get(&target_name)
-            .unwrap_or_else(|| {
-                panic!("Missing mangled method map for impl target {}", target_name)
-            });
-
-        for iface_name in &interfaces {
-            let Some(iface_methods) = self.interface_methods.get(iface_name) else {
-                continue;
-            };
-            let hir_iface = self.module.interfaces.get(iface_name).unwrap_or_else(|| {
-                panic!(
-                    "Target {} implements unknown interface {}",
-                    target_name, iface_name
-                )
-            });
-            let unmangled_names: Vec<StrId> = hir_iface
-                .methods
-                .unwrap_or(&[])
-                .iter()
-                .map(|m| m.unmangled_name)
-                .collect();
-
-            let mut vtable_slots = Vec::new();
-            let mut slot_map = HashMap::default();
-            for (slot, (method_name, _, _)) in iface_methods.iter().enumerate() {
-                let unmangled_name = unmangled_names.get(slot).copied().unwrap_or(*method_name);
-                let mangled = target_methods
-                    .get(&unmangled_name)
-                    .copied()
-                    .or_else(|| {
-                        self.interface_default_methods
-                            .get(iface_name)
-                            .and_then(|defaults| defaults.get(&unmangled_name))
-                            .map(|f| f.name)
-                    })
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "Target {} implements interface {} but does not provide method {}, \
-                             and the interface has no default body for it",
-                            target_name, iface_name, unmangled_name
-                        )
-                    });
-                vtable_slots.push(mangled);
-                slot_map.insert(unmangled_name, slot);
-            }
-
-            self.struct_vtable_slots.insert(
-                StrId(intern_fmt!(self.context, "{}_{}", target_name, iface_name)),
-                vtable_slots,
-            );
-            self.struct_method_slots.insert(target_name, slot_map);
-        }
-    }
-
     fn lower_function_body(&mut self, hir_fn: &HirFunc<'a, 'bump>) {
         let mut function: Function = self
             .module
@@ -884,11 +926,8 @@ where
             &self.module.functions,
             &self.module.functions,
             &self.struct_field_offsets,
-            &self.struct_method_slots,
             &self.struct_mangled_map,
-            &self.struct_vtable_slots,
-            &self.interface_id_map,
-            &self.interface_method_slots,
+            &self.ifaces,
             &self.module.structs,
             &self.enum_variant_tags,
             self.context.clone(),
@@ -897,7 +936,6 @@ where
             self.module_idx,
             &self.glue_registry,
             &self.allocator_kind,
-            &self.interface_methods,
             &self.bump,
             &self.enums,
             &self.module_import_aliases,
@@ -910,12 +948,13 @@ where
         )
         .unwrap();
         for (name, value) in &static_inits {
-            fl.lower_static_dynamic_init(*name, self.module_idx, value);
+            fl.lower_static_dynamic_init(*name, self.module_idx, value, SourceSpan::default());
         }
 
         fl.lower_body(hir_fn.body);
-        fl.finish();
+        let vtables = fl.finish();
 
+        self.module.vtables.extend(vtables);
         self.module.functions.insert(hir_fn.name, function);
     }
 

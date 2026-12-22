@@ -1,7 +1,7 @@
 use crate::parser::descent_parser::DescentParser;
 use ir::ast::{
-    ElseBranch, ErrorHandlerBranch, ErrorHandlerPattern, FieldInit, IfStmt, LambdaModifier,
-    LambdaParam, MatchStmt, RefKind, Type, UnsafeBlock,
+    ElseBranch, ErrorHandlerBranch, ErrorHandlerPattern, F64Bits, FieldInit, IfStmt,
+    LambdaModifier, LambdaParam, MatchStmt, RefKind, Type, UnsafeBlock,
 };
 use ir::hir::StrId;
 use ir::tokens::TokenKind;
@@ -123,7 +123,7 @@ where
                     TokenKind::Lt if self.is_generic_argument_list() => {
                         self.cursor.advance();
 
-                        let mut generic_args = Vec::new_in(self.bump.clone());
+                        let mut generic_args = Vec::new_in(self.bump);
 
                         if self.cursor.peek() != TokenKind::Gt {
                             loop {
@@ -169,7 +169,7 @@ where
                             // `Ident<T>(args...)`
                             self.cursor.advance();
 
-                            let mut args = Vec::new_in(self.bump.clone());
+                            let mut args = Vec::new_in(self.bump);
                             if self.cursor.peek() != TokenKind::RParen {
                                 loop {
                                     let arg = self.parse_expr_inner(0, true)?;
@@ -226,9 +226,9 @@ where
                                 Expr::Call {
                                     callee,
                                     generic_args,
-                                    arguments,
+                                    arguments: [],
                                     ..
-                                } if arguments.is_empty() => (callee, generic_args),
+                                } => (callee, generic_args),
 
                                 _ => break,
                             };
@@ -430,7 +430,8 @@ where
         cursor.advance();
         if cursor.peek() != TokenKind::Gt {
             loop {
-                match Self::parse_type_impl(self.bump, &mut cursor, &mut pending) {
+                match Self::parse_type_impl(self.bump, &self.string_pool, &mut cursor, &mut pending)
+                {
                     Ok(arg) => arg,
                     Err(_) => return false,
                 };
@@ -615,7 +616,7 @@ where
                     .parse::<f64>()
                     .unwrap_or(0.0);
                 Ok(Expr::Decimal {
-                    value,
+                    value: F64Bits::new(value),
                     span: tok.span,
                 })
             }
@@ -934,10 +935,10 @@ where
             "f32", "f64",
         ];
         for s in SUFFIXES {
-            if let Some(rest) = text.strip_suffix(s) {
-                if !rest.is_empty() {
-                    return rest;
-                }
+            if let Some(rest) = text.strip_suffix(s)
+                && !rest.is_empty()
+            {
+                return rest;
             }
         }
         text

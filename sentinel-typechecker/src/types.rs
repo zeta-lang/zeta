@@ -1,45 +1,11 @@
-use ir::{
-    ast::MutabilityState,
-    errors::type_error::{TypeCheckResult, TypeErrorKind},
-    hir::{HirExpr, HirType, HirTypeKind, RefKind},
-};
+use ir::hir::{HirExpr, HirType, HirTypeKind};
 
 use crate::{
     TypeChecker,
-    naming::type_to_string,
     type_checker::{LocalSymbolId, SymbolId},
 };
 
 impl<'a, 'bump> TypeChecker<'a, 'bump> {
-    pub fn nullable_equality_compatible(
-        &self,
-        left: &HirType<'a, 'bump>,
-        right: &HirType<'a, 'bump>,
-    ) -> bool {
-        let unwrap_nullable = |t: &HirType<'a, 'bump>| match &t.kind {
-            HirTypeKind::Nullable(inner) => Some(**inner),
-            _ => None,
-        };
-
-        let payload_compatible = |a: &HirType<'a, 'bump>, b: &HirType<'a, 'bump>| {
-            (self.is_comparable(a) && self.is_comparable(b) && self.types_structurally_equal(a, b))
-                || (self.is_reference_like(a)
-                    && self.is_reference_like(b)
-                    && self.types_structurally_equal(a, b))
-        };
-
-        match (unwrap_nullable(left), unwrap_nullable(right)) {
-            (Some(li), Some(ri)) => payload_compatible(&li, &ri),
-            (Some(li), None) => {
-                payload_compatible(&li, right) || matches!(right.kind, HirTypeKind::Null)
-            }
-            (None, Some(ri)) => {
-                payload_compatible(left, &ri) || matches!(left.kind, HirTypeKind::Null)
-            }
-            (None, None) => false,
-        }
-    }
-
     pub fn types_structurally_equal(&self, a: &HirType<'a, 'bump>, b: &HirType<'a, 'bump>) -> bool {
         use HirTypeKind::*;
         if matches!(a.kind, Generic(_)) || matches!(b.kind, Generic(_)) {
@@ -175,243 +141,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
     }
 
-    pub(crate) fn owned_ref_coerces(
-        &self,
-        expected: &HirType<'a, 'bump>,
-        found: &HirType<'a, 'bump>,
-    ) -> bool {
-        let HirTypeKind::Ref {
-            inner: f_inner,
-            ref_kind: fk,
-            ..
-        } = &found.kind
-        else {
-            return false;
-        };
-
-        match (&expected.kind, &f_inner.kind) {
-            // &^T  ->  &T
-            (
-                HirTypeKind::Ref {
-                    inner: e_inner,
-                    ref_kind: ek,
-                    ..
-                },
-                HirTypeKind::OwnedPointer { inner: pointee, .. },
-            ) if !matches!(pointee.kind, HirTypeKind::Slice(_)) => {
-                fk.coerces_to(*ek) && self.types_compatible(e_inner, pointee).is_ok()
-            }
-            // &?^T  ->  ?&T
-            (HirTypeKind::Nullable(e), HirTypeKind::Nullable(f_nullable_inner)) => {
-                match (&e.kind, &f_nullable_inner.kind) {
-                    (
-                        HirTypeKind::Ref {
-                            inner: e_inner,
-                            ref_kind: ek,
-                            ..
-                        },
-                        HirTypeKind::OwnedPointer { inner: pointee, .. },
-                    ) if !matches!(pointee.kind, HirTypeKind::Slice(_)) => {
-                        fk.coerces_to(*ek) && self.types_compatible(e_inner, pointee).is_ok()
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    pub fn types_compatible(
-        &self,
-        expected: &HirType<'a, 'bump>,
-        found: &HirType<'a, 'bump>,
-    ) -> TypeCheckResult<'a, ()> {
-        if matches!(found.kind, HirTypeKind::Never) {
-            return Ok(());
-        }
-
-        if let HirTypeKind::Ref { inner, .. } = &expected.kind {
-            if matches!(inner.kind, HirTypeKind::String)
-                && matches!(found.kind, HirTypeKind::String)
-            {
-                return Ok(());
-            }
-        }
-
-        if matches!(expected.kind, HirTypeKind::String) {
-            if let HirTypeKind::Ref { inner, .. } = &found.kind {
-                if matches!(inner.kind, HirTypeKind::String) {
-                    return Ok(());
-                }
-            }
-        }
-
-        if self.owned_ref_coerces(expected, found) {
-            return Ok(());
-        }
-
-        if let HirTypeKind::Ref {
-            inner: ei,
-            ref_kind: erk,
-            ..
-        } = &expected.kind
-        {
-            if let HirTypeKind::Slice(es) = &ei.kind {
-                match &found.kind {
-                    HirTypeKind::Slice(fs) if self.types_structurally_equal(es, fs) => {
-                        return Ok(());
-                    }
-                    HirTypeKind::Ref {
-                        inner: fi,
-                        ref_kind: frk,
-                        ..
-                    } => {
-                        if let HirTypeKind::Array(fe, _) | HirTypeKind::Slice(fe) = &fi.kind {
-                            if self.types_structurally_equal(es, fe) && frk.coerces_to(*erk) {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if let HirTypeKind::Slice(es) = &expected.kind {
-            if let HirTypeKind::Ref { inner: fi, .. } = &found.kind {
-                if let HirTypeKind::Array(fe, _) | HirTypeKind::Slice(fe) = &fi.kind {
-                    if self.types_structurally_equal(es, fe) {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-
-        if let (
-            HirTypeKind::OwnedPointer { inner: ei, .. },
-            HirTypeKind::OwnedPointer { inner: fi, .. },
-        ) = (&expected.kind, &found.kind)
-        {
-            if self.types_structurally_equal(ei, fi) {
-                return Ok(());
-            }
-        }
-
-        if let (
-            HirTypeKind::Ref {
-                inner: ri,
-                ref_kind,
-                ..
-            },
-            HirTypeKind::SafePointer {
-                inner: pi,
-                mutability_state,
-            }
-            | HirTypeKind::UnsafePointer {
-                inner: pi,
-                mutability_state,
-            },
-        ) = (&found.kind, &expected.kind)
-        {
-            let elem: &HirType<'a, 'bump> = match &ri.kind {
-                HirTypeKind::Array(e, _) | HirTypeKind::Slice(e) => e,
-                _ => ri,
-            };
-            // `&` may only become a const pointer; otherwise a shared borrow could be written through.
-            let mut_ok =
-                *ref_kind != RefKind::Shared || *mutability_state == MutabilityState::Const;
-            if mut_ok
-                && (self.types_structurally_equal(ri, pi)
-                    || self.types_structurally_equal(elem, pi))
-            {
-                return Ok(());
-            }
-        }
-
-        if let (
-            HirTypeKind::Ref {
-                inner: ei,
-                ref_kind: erk,
-                ..
-            },
-            HirTypeKind::Ref {
-                inner: fi,
-                ref_kind: frk,
-                ..
-            },
-        ) = (&expected.kind, &found.kind)
-        {
-            if self.types_structurally_equal(ei, fi) && frk.coerces_to(*erk) {
-                return Ok(());
-            }
-        }
-
-        if self.types_structurally_equal(expected, found) {
-            return Ok(());
-        }
-
-        if expected.kind == HirTypeKind::Unknown || found.kind == HirTypeKind::Unknown {
-            return Ok(());
-        }
-
-        if self.struct_satisfies_interface_type(expected, found)
-            || self.struct_satisfies_interface_type(found, expected)
-        {
-            return Ok(());
-        }
-
-        match expected.kind {
-            HirTypeKind::UnsafePointer { .. } | HirTypeKind::Nullable(_) => {
-                if found.kind == HirTypeKind::Null {
-                    return Ok(());
-                }
-            }
-            _ => {}
-        }
-
-        Err(TypeErrorKind::TypeMismatch {
-            expected: type_to_string(expected, &self.context.string_pool).to_string(),
-            found: type_to_string(found, &self.context.string_pool).to_string(),
-        }
-        .at(self.current_span))
-    }
-
-    pub fn struct_satisfies_interface_type(
-        &self,
-        expected: &HirType<'a, 'bump>,
-        found: &HirType<'a, 'bump>,
-    ) -> bool {
-        let expected_inner = Self::strip_ref(expected);
-        let found_inner = Self::strip_ref(found);
-
-        let interface_name = match &expected_inner.kind {
-            HirTypeKind::DynInterface { name, .. } => Some(name),
-            HirTypeKind::Dyn { bounds } => bounds.iter().find_map(|b| match &b.kind {
-                HirTypeKind::DynInterface { name, .. } => Some(name),
-                HirTypeKind::Struct { name, .. } => {
-                    if self.context.get_interface(name).is_some() {
-                        Some(name)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }),
-            _ => None,
-        };
-
-        let Some(interface_name) = interface_name else {
-            return false;
-        };
-
-        let struct_name = match &found_inner.kind {
-            HirTypeKind::Struct { name, .. } => name,
-            _ => return false,
-        };
-
-        self.context.struct_implements(struct_name, interface_name)
-    }
-
     pub fn strip_ref<'x>(ty: &'x HirType<'a, 'bump>) -> &'x HirType<'a, 'bump> {
         match &ty.kind {
             HirTypeKind::Ref { inner, .. } => inner,
@@ -515,12 +244,24 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 HirTypeKind::OwnedPointer { inner, .. } => *inner,
                 _ => HirType::synthetic(HirTypeKind::Unknown),
             },
+            HirExpr::Ref {
+                expr,
+                ref_kind,
+                span,
+            } => HirType {
+                kind: HirTypeKind::Ref {
+                    inner: self.context.bump.alloc_value(self.peek_type(expr)),
+                    ref_kind: *ref_kind,
+                    provenance: None,
+                },
+                span: *span,
+            },
             HirExpr::Index { object, .. } => match self.peek_type(object).kind {
                 HirTypeKind::Array(inner, _) => *inner,
                 HirTypeKind::Slice(inner) => *inner,
                 _ => HirType::synthetic(HirTypeKind::Unknown),
             },
-            HirExpr::Cast { target_type, .. } => *target_type,
+            HirExpr::Cast { target_type, .. } | HirExpr::Coerce { target_type, .. } => *target_type,
             _ => HirType::synthetic(HirTypeKind::Unknown),
         }
     }

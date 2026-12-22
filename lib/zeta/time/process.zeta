@@ -5,7 +5,7 @@ import zeta::time::libc_time.Timespec;
 import zeta::time::libc_time;
 import zeta::debug;
 
-public func sleep(duration: Duration): void {
+public sleep :: func(duration: Duration): void {
     if (duration.is_negative() || duration.is_zero()) {
         return;
     }
@@ -18,11 +18,11 @@ public func sleep(duration: Duration): void {
     let result: i32 = libc_time.clock_nanosleep(
         libc_time.CLOCK_MONOTONIC,
         libc_time.TIMER_RELATIVE,
-        &request,
-        &mut remaining
+        (&request) as [*]const Timespec,
+        (&mut remaining) as [*]mut Timespec
     );
 
     if (result != 0) {
         debug.debug_panic("clock_nanosleep failed");
     }
-}
+};

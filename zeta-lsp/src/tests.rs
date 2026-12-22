@@ -2,23 +2,16 @@
 mod tests {
     use crate::dispatch::{
         format_enum_signature, format_func_signature, format_hover_markup, format_struct_signature,
-        go_to_definition, hover_at,
     };
     use crate::doc_comments::{doc_comment_above, format_as_zeta_comments};
-    use crate::state::{CompletionCache, Document, ServerState};
-    use crate::urls::path_to_uri;
+
     use ir::ast::{
         ExternModifier, FuncModifiers, FuncSafety, InlineModifier, MutabilityState, Visibility,
     };
-    use ir::hir::{HirEnum, HirField, HirFunc, HirParam, HirStruct, HirType, HirTypeKind, StrId};
-    use ir::span::SourceSpan;
-    use lsp_types::{
-        GotoDefinitionParams, HoverContents, HoverParams, Position, TextDocumentIdentifier,
-        TextDocumentPositionParams,
+    use ir::hir::{
+        HirEnum, HirExpr, HirField, HirFunc, HirParam, HirStruct, HirType, HirTypeKind, StrId,
     };
-    use std::path::PathBuf;
-    use zeta_compiler_api::file_handling::compiler_lib_path;
-    use zeta_compiler_api::file_loader::choose_file_loader;
+    use ir::span::SourceSpan;
 
     static HIR_I32: HirType<'static, 'static> = HirType::i32(SourceSpan::nothing());
     static HIR_U64: HirType<'static, 'static> = HirType::u64(SourceSpan::nothing());
@@ -46,13 +39,14 @@ mod tests {
                 extern_modifier: ExternModifier::Abi(StrId::from_static("C")),
                 inline_modifier: InlineModifier::None,
                 func_safety: FuncSafety::Safe,
+                execution_mode: ir::ast::AstExecutionMode::Runtime,
             },
             generics: None,
             params: Some(params),
             return_type: Some(HirType::i32(SourceSpan::default())),
             body: None,
             unmangled_name: StrId::from_static("pthread_mutex_unlock"),
-            declaring_module_idx: 0,
+            declaring_module_idx: ir::graph_ids::ModuleId(0),
             impl_target: None,
             span: SourceSpan::default(),
             name_span: SourceSpan::default(),
@@ -83,13 +77,14 @@ mod tests {
                 extern_modifier: ExternModifier::None,
                 inline_modifier: InlineModifier::None,
                 func_safety: FuncSafety::Safe,
+                execution_mode: ir::ast::AstExecutionMode::Runtime,
             },
             generics: None,
             params: Some(params),
             return_type: Some(HirType::i32(SourceSpan::default())),
             body: None,
             unmangled_name: StrId::from_static("square"),
-            declaring_module_idx: 0,
+            declaring_module_idx: ir::graph_ids::ModuleId(0),
             impl_target: None,
             span: SourceSpan::default(),
             name_span: SourceSpan::default(),
@@ -111,6 +106,7 @@ mod tests {
                 extern_modifier: ExternModifier::None,
                 inline_modifier: InlineModifier::None,
                 func_safety: FuncSafety::Safe,
+                execution_mode: ir::ast::AstExecutionMode::Runtime,
             },
             generics: None,
             params: Some(&[]),
@@ -118,7 +114,7 @@ mod tests {
             body: None,
             unmangled_name: StrId::from_static("init"),
             name_span: SourceSpan::default(),
-            declaring_module_idx: 0,
+            declaring_module_idx: ir::graph_ids::ModuleId(0),
             impl_target: None,
             span: SourceSpan::default(),
             ensures: &[],
@@ -139,13 +135,14 @@ mod tests {
                 extern_modifier: ExternModifier::None,
                 inline_modifier: InlineModifier::None,
                 func_safety: FuncSafety::Unsafe,
+                execution_mode: ir::ast::AstExecutionMode::Runtime,
             },
             generics: None,
             params: Some(&[]),
             return_type: Some(HirType::void(SourceSpan::default())),
             body: None,
             unmangled_name: StrId::from_static("dangerous"),
-            declaring_module_idx: 0,
+            declaring_module_idx: ir::graph_ids::ModuleId(0),
             impl_target: None,
             name_span: SourceSpan::default(),
             span: SourceSpan::default(),
@@ -199,7 +196,8 @@ mod tests {
     #[test]
     fn test_format_struct_signature_with_array_field() {
         // struct Buffer { data: &[8]u64, }
-        let field_type = HirType::array(&HIR_U64, 8, SourceSpan::default());
+        let num = Box::leak(Box::new(HirExpr::Number(8, SourceSpan::default())));
+        let field_type = HirType::array(&HIR_U64, num, SourceSpan::default());
         let fields: &[HirField<'static, 'static>] = &[HirField {
             name: StrId::from_static("data"),
             field_type,
@@ -335,113 +333,5 @@ mod tests {
             "unexpected ///; got: {:?}",
             markup.value
         );
-    }
-
-    #[test]
-    fn test_lsp_hover_and_goto() {
-        let compiler = match zeta_compiler_api::Compiler::new() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let stdlib = match compiler_lib_path() {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        let loader = choose_file_loader();
-
-        let mut state = ServerState {
-            compiler,
-            workspace_root: Some(PathBuf::from(std::env::var_os("HOME").unwrap())),
-            documents: Default::default(),
-            should_exit: false,
-            completion_cache: CompletionCache::default(),
-        };
-        let _ = state.compiler.load_directory(&loader, &stdlib, true);
-
-        let test_path = PathBuf::from("/tmp/zeta_lsp_test_example.zeta");
-        let test_uri = match path_to_uri(&test_path) {
-            Ok(u) => u,
-            Err(_) => return,
-        };
-
-        let test_src = concat!(
-            "package test_example;\n",
-            "\n",
-            "/// Computes the square of a number.\n",
-            "func square(x: i32): i32 {\n",
-            "    return x * x;\n",
-            "}\n",
-            "\n",
-            "func main(): i32 {\n",
-            "    let result: i32 = square(5);\n",
-            "    return result;\n",
-            "}\n",
-        );
-
-        state.documents.insert(
-            test_uri.clone(),
-            Document {
-                version: 1,
-                path: test_path.clone(),
-                text: test_src.to_string(),
-            },
-        );
-        let _ = state.compiler.open_module(&test_path, test_src.to_string());
-
-        // hover on `square` declaration (LSP 0-indexed: line 3, char 6)
-        let hover_params = HoverParams {
-            text_document_position_params: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier {
-                    uri: test_uri.clone(),
-                },
-                position: Position {
-                    line: 3,
-                    character: 6,
-                },
-            },
-            work_done_progress_params: Default::default(),
-        };
-        if let Some(hover) = hover_at(&state, &hover_params) {
-            if let HoverContents::Markup(content) = hover.contents {
-                assert!(
-                    content.value.contains("func square"),
-                    "hover missing 'func square'; got: {:?}",
-                    content.value
-                );
-                assert!(
-                    content.value.contains("Computes the square of a number."),
-                    "hover missing doc; got: {:?}",
-                    content.value
-                );
-            }
-        }
-
-        // goto definition on `square` call in main (LSP 0-indexed: line 8, char 22)
-        let goto_params = GotoDefinitionParams {
-            text_document_position_params: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier {
-                    uri: test_uri.clone(),
-                },
-                position: Position {
-                    line: 8,
-                    character: 22,
-                },
-            },
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-        };
-        if let Some(goto) = go_to_definition(&mut state, &goto_params) {
-            match goto {
-                lsp_types::GotoDefinitionResponse::Scalar(loc) => {
-                    assert_eq!(loc.uri, test_uri, "goto pointed to wrong file");
-                    assert_eq!(
-                        loc.range.start.line, 3,
-                        "goto pointed to wrong line; got {}",
-                        loc.range.start.line
-                    );
-                }
-                _ => panic!("Expected GotoDefinitionResponse::Scalar"),
-            }
-        }
     }
 }

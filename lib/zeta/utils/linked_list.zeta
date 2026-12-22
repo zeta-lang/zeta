@@ -4,25 +4,25 @@ import zeta::alloc::allocator.Allocator;
 import zeta::utils::mallocator.Mallocator;
 import zeta::io;
 
-public struct Node<T> {
+public Node<T> :: struct {
     value: T,
     prev: ?&alias Node<T>,
     next: ?^Node<T>,
-}
+};
 
 impl<T> Node<T> {
-    public func value_ref(&this): &T {
+    public value_ref :: func(&this): &T {
         return &this.value;
     }
 
-    public func next_node(&this): ?&Node<T> {
+    public next_node :: func(&this): ?&Node<T> {
         match (this.next) {
             case null -> { return null; },
             case n -> { return &*n; },
         }
     }
 
-    public func prev_node(&this): ?&Node<T> {
+    public prev_node :: func(&this): ?&Node<T> {
         match (this.prev) {
             case null -> { return null; },
             case p -> { return &*p; },
@@ -30,15 +30,15 @@ impl<T> Node<T> {
     }
 }
 
-public struct LinkedList<T, A: Allocator = Mallocator> {
+public LinkedList<T, A: Allocator + Clone = Mallocator> :: struct {
     head: ?^Node<T>,
     tail: ?&alias Node<T>,
     len: usize,
     alloc: A,
-}
+};
 
-impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
-    public func new(): LinkedList<T, Mallocator> {
+impl<T, A: Allocator + Clone = Mallocator> LinkedList<T, A> {
+    public new :: func(): LinkedList<T, Mallocator> {
         let alloc: Mallocator = Mallocator {};
         return LinkedList<T, Mallocator> {
             head: null,
@@ -48,16 +48,16 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
         };
     }
 
-    public func len(&this): usize {
+    public len :: func(&this): usize {
         return this.len;
     }
 
-    public func is_empty(&this): bool {
+    public is_empty :: func(&this): bool {
         return this.len == 0;
     }
 
     /// Borrow the first element, or null if the list is empty.
-    public func head(&this): ?&T {
+    public head :: func(&this): ?&T {
         match (this.head) {
             case null -> {
                 return null;
@@ -69,7 +69,7 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
     }
 
     /// Borrow the last element, or null if the list is empty.
-    public func tail(&this): ?&T {
+    public tail :: func(&this): ?&T {
         match (this.tail) {
             case null -> {
                 return null;
@@ -80,7 +80,7 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
         }
     }
 
-    public func head_mut(&mut this): ?&mut T {
+    public head_mut :: func(&mut this): ?&mut T {
         match (this.head) {
             case null -> {
                 return null;
@@ -91,7 +91,7 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
         }
     }
 
-    public func tail_mut(&mut this): ?&mut T {
+    public tail_mut :: func(&mut this): ?&mut T {
         match (this.tail) {
             case null -> {
                 return null;
@@ -102,7 +102,7 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
         }
     }
 
-    public func push_back(&mut this, value: T) {
+    public push_back :: func(&mut this, value: T) {
         let node: ^Node<T> = this.alloc.new<Node<T>>(Node<T> {
             value: value,
             prev: null,
@@ -125,7 +125,7 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
         this.len += 1;
     }
 
-    public func push_front(&mut this, value: T) {
+    public push_front :: func(&mut this, value: T) {
         let node: ^Node<T> = this.alloc.new<Node<T>>(Node<T> {
             value: value,
             prev: null,
@@ -155,7 +155,7 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
         this.len += 1;
     }
 
-    public func remove_back(&mut this): ?T {
+    public remove_back :: func(&mut this): ?T {
         let tail: ?&alias Node<T> = this.tail;
 
         if (tail == null) {
@@ -195,7 +195,7 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
         }
     }
 
-    public func remove_front(&mut this): ?T {
+    public remove_front :: func(&mut this): ?T {
         let old_head: ?^Node<T> = $replace(this.head, null);
 
         match (old_head) {
@@ -222,7 +222,7 @@ impl<T, A: Allocator = Mallocator> LinkedList<T, A> {
         }
     }
 
-    public func clear(&mut this) {
+    public clear :: func(&mut this) {
         while (this.len != 0) {
             let removed: ?T = this.remove_back();
         }

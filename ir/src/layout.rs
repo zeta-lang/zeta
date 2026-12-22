@@ -122,7 +122,8 @@ pub fn layout_of_ssa(ty: &SsaType, target: TargetInfo) -> Result<Layout, LayoutE
         }),
         SsaType::Null => Ok(Layout { size: 0, align: 1 }),
         SsaType::Char => Ok(Layout { size: 4, align: 4 }),
-        SsaType::Interface(_str_id, _) => todo!(),
+        // { data, vtable }
+        SsaType::Interface(..) => Ok(Layout { size: 16, align: 8 }),
         SsaType::Nullable(inner) => {
             if inner.is_pointer() {
                 layout_of_ssa(inner, target)

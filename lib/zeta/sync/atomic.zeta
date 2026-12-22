@@ -1,46 +1,46 @@
 package zeta::sync::atomic;
 
-type AtomicBool = Atomic<bool>;
-type AtomicU8 = Atomic<u8>;
-type AtomicU16 = Atomic<u16>;
-type AtomicU32 = Atomic<u32>;
-type AtomicU64 = Atomic<u64>;
-type AtomicUsize = Atomic<usize>;
+AtomicBool :: Atomic<bool>;
+AtomicU8 :: Atomic<u8>;
+AtomicU16 :: Atomic<u16>;
+AtomicU32 :: Atomic<u32>;
+AtomicU64 :: Atomic<u64>;
+AtomicUsize :: Atomic<usize>;
 
-type AtomicI8 = Atomic<i8>;
-type AtomicI16 = Atomic<i16>;
-type AtomicI32 = Atomic<i32>;
-type AtomicI64 = Atomic<i64>;
-type AtomicIsize = Atomic<isize>;
+AtomicI8 :: Atomic<i8>;
+AtomicI16 :: Atomic<i16>;
+AtomicI32 :: Atomic<i32>;
+AtomicI64 :: Atomic<i64>;
+AtomicIsize :: Atomic<isize>;
 
 #[known]
-public enum Ordering {
+public Ordering :: enum {
     Relaxed,
     Acquire,
     Release,
     AcqRel,
     SeqCst,
-}
+};
 
-public struct Atomic<T> {
+public Atomic<T> :: struct {
     value: T,
-}
+};
 
 impl<T> Atomic<T> {
-    public func new(value: T): Atomic<T> {
+    public new :: func(value: T): Atomic<T> {
         return Atomic<T> {
             value: value,
         };
     }
 
-    public func load(&this, ordering: Ordering): T {
+    public load :: func(&this, ordering: Ordering): T {
         return $atomic_load<T>(
             &this.value,
             ordering,
         );
     }
 
-    public func store(
+    public store :: func(
         &mut this,
         value: T,
         ordering: Ordering,
@@ -52,7 +52,7 @@ impl<T> Atomic<T> {
         );
     }
 
-    public func swap(
+    public swap :: func(
         &mut this,
         value: T,
         ordering: Ordering,
@@ -64,7 +64,7 @@ impl<T> Atomic<T> {
         );
     }
 
-    public func compare_exchange(
+    public compare_exchange :: func(
         &mut this,
         expected: T,
         desired: T,
@@ -80,7 +80,7 @@ impl<T> Atomic<T> {
         ) == expected;
     }
 
-    public func fetch_add(
+    public fetch_add :: func(
         &mut this,
         value: T,
         ordering: Ordering,
@@ -92,7 +92,7 @@ impl<T> Atomic<T> {
         );
     }
 
-    public func fetch_sub(
+    public fetch_sub :: func(
         &mut this,
         value: T,
         ordering: Ordering,
@@ -104,7 +104,7 @@ impl<T> Atomic<T> {
         );
     }
 
-    public func fetch_and(
+    public fetch_and :: func(
         &mut this,
         value: T,
         ordering: Ordering,
@@ -116,7 +116,7 @@ impl<T> Atomic<T> {
         );
     }
 
-    public func fetch_or(
+    public fetch_or :: func(
         &mut this,
         value: T,
         ordering: Ordering,
@@ -128,7 +128,7 @@ impl<T> Atomic<T> {
         );
     }
 
-    public func fetch_xor(
+    public fetch_xor :: func(
         &mut this,
         value: T,
         ordering: Ordering,

@@ -8,8 +8,9 @@ pub struct PointId(pub u32);
 pub struct Cfg {
     pub entry: Option<PointId>,
     /// Points at which control leaves the function normally (an explicit
-    /// `return`, or falling off the end of the body). Unreachable tails
-    /// (dead code after a diverging statement) are neither exits nor wired
+    /// `return`, or falling off the end of the body).
+    ///
+    /// Unreachable tails (dead code after a diverging statement) are neither exits nor wired
     /// into the reachable graph.
     pub exits: Vec<PointId>,
     pub successors: FxHashMap<PointId, Vec<PointId>>,
@@ -39,9 +40,10 @@ pub struct CfgPoints {
     /// Point representing "control sits just before this statement executes."
     pub stmt_points: FxHashMap<usize, PointId>,
     /// Point representing "control just after this statement completes
-    /// normally." Absent for statements that never fall through (`return`,
-    /// an unconditional `break`/`continue`, or one whose last reachable
-    /// statement diverges).
+    /// normally."
+    ///
+    /// Absent for statements that never fall through (`return`, an unconditional `break` or `continue`,
+    /// or one whose last reachable statement diverges).
     pub stmt_after_points: FxHashMap<usize, PointId>,
     /// Point representing "control sits just before this expression executes."
     pub expr_points: FxHashMap<usize, PointId>,
@@ -51,7 +53,7 @@ struct LoopTargets {
     /// Where `continue` jumps: the condition re-check point for `while`,
     /// the header (pre-increment-and-recheck) point for `for`.
     continue_target: PointId,
-    /// Where `break` jumps: the first point after the loop.
+    /// Where `break` jumps, the first point after the loop.
     break_target: PointId,
 }
 

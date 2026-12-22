@@ -124,7 +124,7 @@ fn span_width(span: &SourceSpan) -> usize {
 
 pub fn tightest_occurrence<'o, 'a, 'bump>(
     occurrences: &'o [Occurrence<'a, 'bump>],
-    module_idx: usize,
+    module_idx: ir::graph_ids::ModuleId,
     line: usize,
     column: usize,
 ) -> Option<&'o Occurrence<'a, 'bump>> {
@@ -146,7 +146,7 @@ pub fn declaration_span<'a, 'bump>(
 
 pub fn nearest_prior_occurrence<'a, 'bump>(
     occurrences: &[Occurrence<'a, 'bump>],
-    module_idx: usize,
+    module_idx: ir::graph_ids::ModuleId,
     name: &str,
     line: usize,
     column: usize,

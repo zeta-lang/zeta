@@ -73,12 +73,12 @@ impl FreeVars {
 
 pub(crate) struct ModuleImports {
     /// `import foo::bar.Baz;`, Baz becomes usable bare in this module.
-    pub(crate) named: FxHashMap<StrId, usize>, // item name -> resolved declaring module_idx
+    pub(crate) named: FxHashMap<StrId, ir::graph_ids::ModuleId>, // item name -> resolved declaring module_id
     /// `import foo::bar;`, foo::bar::whatever() becomes usable qualified,
     /// but nothing from it becomes usable bare.
-    pub(crate) modules: HashSet<usize>,
-    pub(crate) module_aliases: FxHashMap<StrId, usize>,
-    pub(crate) wildcard: Vec<usize>,
+    pub(crate) modules: HashSet<ir::graph_ids::ModuleId>,
+    pub(crate) module_aliases: FxHashMap<StrId, ir::graph_ids::ModuleId>,
+    pub(crate) wildcard: Vec<ir::graph_ids::ModuleId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,8 +191,8 @@ pub struct CountedFill {
 }
 
 impl<'a, 'bump> TypeChecker<'a, 'bump> {
-    fn expr_is_straightline(e: &HirExpr<'a, 'bump>) -> bool {
-        match e {
+    fn expr_is_straightline(expr: &HirExpr<'a, 'bump>) -> bool {
+        match expr {
             HirExpr::Number(..)
             | HirExpr::Decimal(..)
             | HirExpr::String(..)
@@ -217,6 +217,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             }
             HirExpr::Deref { expr, .. }
             | HirExpr::Cast { expr, .. }
+            | HirExpr::Coerce { expr, .. }
             | HirExpr::Ref { expr, .. } => Self::expr_is_straightline(expr),
             HirExpr::StructInit { args, .. } => {
                 args.iter().all(|f| Self::expr_is_straightline(&f.value))
@@ -344,12 +345,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             if !matches!(index, HirExpr::Ident(n, _) if *n == i) {
                 continue;
             }
-            let HirTypeKind::Array(_, len) = self.peek_type(object).kind else {
+            let HirTypeKind::Array(_, len_expr) = self.peek_type(object).kind else {
                 continue;
             };
-            if end > len as i64 {
-                continue;
-            }
+            let Some(len) = self.array_len_value(len_expr) else {
+                continue; // non-constant length: can't prove the fill covers the array
+            };
+
             let Some((root, path)) = self.static_field_path(object) else {
                 continue;
             };
@@ -415,7 +417,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             return;
         };
         let len = match self.peek_type(object).kind {
-            HirTypeKind::Array(_, l) => Some(l),
+            HirTypeKind::Array(_, l) => self.array_len_value(l),
             _ => None,
         };
         self.mark_array_range(root, &path, *lo, *hi, len);
@@ -433,7 +435,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     match index {
                         HirExpr::Number(i, _) => {
                             let len = match self.peek_type(object).kind {
-                                HirTypeKind::Array(_, l) => Some(l),
+                                HirTypeKind::Array(_, l) => self.array_len_value(l),
                                 _ => None,
                             };
                             self.mark_array_range(root, &path, *i, *i + 1, len);
@@ -454,7 +456,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 if let Some((root, path)) = self.static_field_path(object) {
                     if let (HirExpr::Number(s, _), HirExpr::Number(e, _)) = (start, end) {
                         let len = match self.peek_type(object).kind {
-                            HirTypeKind::Array(_, l) => Some(l),
+                            HirTypeKind::Array(_, l) => self.array_len_value(l),
                             _ => None,
                         };
                         self.mark_array_range(root, &path, *s, *e, len);

@@ -6,14 +6,14 @@ import zeta::libc;
 import zeta::alloc::allocator.Allocator;
 import zeta::utils::mallocator.Mallocator;
 
-public struct BumpAllocator<A: Allocator> {
+public BumpAllocator<A: Allocator + Clone> :: struct {
     memory: ^this []u8,
     offset: usize,
     backing: A,
-}
+};
 
-impl<A: Allocator = Mallocator> BumpAllocator<A> {
-    func create(size: usize, alloc: A): BumpAllocator<A> {
+impl<A: Allocator + Clone = Mallocator> BumpAllocator<A> {
+    create :: func(size: usize, alloc: A): BumpAllocator<A> {
         return BumpAllocator<A> {
             memory: alloc.calloc<u8>(size),
             offset: 0,
@@ -21,19 +21,19 @@ impl<A: Allocator = Mallocator> BumpAllocator<A> {
         };
     }
 
-    public func capacity(&this): usize {
+    public capacity :: func(&this): usize {
         return this.memory.cap;
     }
 
-    public func used(&this): usize {
+    public used :: func(&this): usize {
         return this.memory.len;
     }
 
-    public func remaining(&this): usize {
+    public remaining :: func(&this): usize {
         return this.memory.cap - this.memory.len;
     }
 
-    public func reset(&mut this) {
+    public reset :: func(&mut this) {
         unsafe {
             this.memory.len = 0;
         }
@@ -42,7 +42,7 @@ impl<A: Allocator = Mallocator> BumpAllocator<A> {
 }
 
 impl<A: Allocator = Mallocator> BumpAllocator<A> by Allocator {
-    public func alloc<T>(&mut this): ^this T {
+    public alloc<T> :: func(&mut this): ^this T {
         let start: usize = align_up(this.memory.len, $alignof<T>());
         let end: usize = start + $sizeof<T>();
 
@@ -59,7 +59,7 @@ impl<A: Allocator = Mallocator> BumpAllocator<A> by Allocator {
         return $own(ptr as [*]mut T, this);
     }
 
-    public func calloc<T>(&mut this, count: usize): ^this []T {
+    public calloc<T> :: func(&mut this, count: usize): ^this []T {
         let align: usize = $alignof<T>();
         let size: usize = count * $sizeof<T>();
 
@@ -86,24 +86,24 @@ impl<A: Allocator = Mallocator> BumpAllocator<A> by Allocator {
         );
     }
 
-    public func new<T>(&mut this, value: T): ^this T {
+    public new<T> :: func(&mut this, value: T): ^this T {
         let ptr: ^this T = this.alloc<T>();
         *ptr = value;
         return ptr;
     }
 
-    public func free<T>(&this, value: ^this T) {
+    public free<T> :: func(&this, value: ^this T) {
         // no-op
     }
 
-    public func free_slice<T>(&this, value: ^this []T) {
+    public free_slice<T> :: func(&this, value: ^this []T) {
         // no-op
     }
 }
 
-public func align_up(
+public align_up :: func(
     value: usize,
     align: usize
 ): usize {
     return (value + align - 1) & ~(align - 1);
-}
+};

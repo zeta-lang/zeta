@@ -1,4 +1,8 @@
-use ir::{ast::Stmt, ir_hasher::HashMap};
+use codex_dependency_graph::{graph_resolver::ItemDeclKind, nodes::TypeDeclKind};
+use ir::{
+    graph_ids::{ItemKey, ItemRole, ModuleId},
+    ir_hasher::HashMap,
+};
 use lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokensLegend};
 use sentinel_typechecker::type_checker::{Occurrence, SymbolId, TypeChecker};
 
@@ -33,7 +37,7 @@ pub fn legend() -> SemanticTokensLegend {
 pub fn build_semantic_tokens(
     checker: &TypeChecker,
     state: &ServerState,
-    module_idx: usize,
+    module_idx: ModuleId,
     source: &str,
 ) -> Vec<SemanticToken> {
     struct Raw {
@@ -45,7 +49,9 @@ pub fn build_semantic_tokens(
     }
     let mut raw = Vec::new();
 
-    let mut kinds: HashMap<(usize, usize, &'static str), Option<(u32, u32)>> = HashMap::default();
+    let mut kinds: HashMap<ItemKey, Option<(u32, u32)>> = HashMap::default();
+    let dep = state.compiler.dep_graph_ref().borrow();
+    let g = dep.get_graph();
 
     for occ in checker.occurrences() {
         let Occurrence {
@@ -61,27 +67,29 @@ pub fn build_semantic_tokens(
         let (token_type, modifiers) = match symbol {
             SymbolId::Local(_) => (0, 0),
             SymbolId::Field { .. } => (1, 0),
-            SymbolId::Method { .. } => (3, 0),
+            SymbolId::Method(_) => (3, 0),
             SymbolId::Variant { .. } => (7, 0),
-            SymbolId::Item {
-                module_idx: decl_m,
-                item_idx,
-                tag,
-            } => {
-                let kind = *kinds.entry((*decl_m, *item_idx, *tag)).or_insert_with(|| {
-                    let m = state.compiler.module_with_arena(*decl_m)?;
-                    let (_, stmt) = m.parse_result.statements.get(*item_idx)?.peel();
-                    match (stmt, *tag) {
-                        (Stmt::FuncDecl(_), _) => Some((2, 0)),
-                        (Stmt::StructDecl(_), _) => Some((4, 0)),
-                        (Stmt::EnumDecl(_), _) => Some((5, 0)),
-                        (Stmt::InterfaceDecl(_), _) => Some((6, 0)),
-                        (Stmt::TypeAliasDecl(_), _) => Some((8, 0)),
-                        (Stmt::Const(_), _) => Some((0, MOD_READONLY)),
-                        (Stmt::Let(_), "static") => Some((0, MOD_STATIC)),
+            SymbolId::Item(item_key) => {
+                let kind = *kinds
+                    .entry(*item_key)
+                    .or_insert_with(|| match item_key.role {
+                        ItemRole::FuncSig | ItemRole::FuncBody => Some((2, 0)),
+                        ItemRole::Interface => Some((6, 0)),
+                        ItemRole::Const => Some((0, MOD_READONLY)),
+                        ItemRole::Static => Some((0, MOD_STATIC)),
+                        ItemRole::Type => {
+                            match g.get_item_facts(*item_key).and_then(|i| match i.decl_kind {
+                                ItemDeclKind::TypeAlias(kind) => Some(kind),
+                                ItemDeclKind::Direct => None,
+                            }) {
+                                Some(TypeDeclKind::Struct) => Some((4, 0)),
+                                Some(TypeDeclKind::Enum) => Some((5, 0)),
+                                Some(TypeDeclKind::Alias) => Some((8, 0)),
+                                None => Some((4, 0)),
+                            }
+                        }
                         _ => None,
-                    }
-                });
+                    });
                 let Some(k) = kind else { continue };
 
                 k

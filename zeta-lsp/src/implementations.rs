@@ -1,4 +1,10 @@
-use ir::{ast::Stmt, hir::StrId, span::SourceSpan};
+use codex_dependency_graph::nodes::SymbolKind as GraphSymbolKind;
+use ir::{
+    ast::Stmt,
+    graph_ids::{ItemKey, ItemRole, ModuleId},
+    hir::StrId,
+    span::SourceSpan,
+};
 use lsp_types::{GotoDefinitionParams, GotoDefinitionResponse, Location};
 use sentinel_typechecker::type_checker::SymbolId;
 
@@ -12,7 +18,6 @@ use crate::{
     urls::path_to_uri,
 };
 
-/// An `impl` block, flattened to what the LSP needs so nothing else has to name `ImplDecl`.
 struct ImplSite<'a, 'bump> {
     span: SourceSpan<'a>,
     target_name: Option<StrId>,
@@ -70,56 +75,40 @@ fn collect_impl_sites<'a, 'bump>(stmts: &[Stmt<'a, 'bump>], out: &mut Vec<ImplSi
 
 pub(crate) fn all_modules<'a, 'bump>(
     checker: &sentinel_typechecker::TypeChecker<'a, 'bump>,
-) -> Vec<usize> {
-    let ctx = checker.context();
-    let max = ctx
-        .module_functions
-        .keys()
-        .copied()
-        .chain(ctx.struct_owner_module.values().copied())
-        .chain(ctx.enum_owner_module.values().copied())
-        .chain(ctx.interface_owner_module.values().copied())
-        .chain(checker.occurrences().iter().map(|o| o.module_idx))
-        .max()
-        .unwrap_or(0);
-    (0..=max).collect()
+) -> Vec<ModuleId> {
+    checker
+        .context()
+        .dep_graph
+        .borrow()
+        .get_graph()
+        .get_all_module_ids()
 }
 
-/// Which interface declaration (module, item index) does an `impl .. by Name` refer to?
+/// Which interface declaration does an `impl .. by Name` refer to?
 fn resolve_interface_ref<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    from_module: usize,
+    from_module: ModuleId,
     name: StrId,
     path: &[StrId],
-) -> Option<(usize, usize)> {
-    let is_interface = |hit: &(usize, usize, &'static str)| hit.2 == "trait";
-
+) -> Option<ItemKey> {
     if !path.is_empty() {
-        let is_iface = |m: usize, idx: usize| {
-            state
-                .compiler
-                .module_with_arena(m)
-                .and_then(|a| {
-                    a.parse_result
-                        .statements
-                        .get(idx)
-                        .map(|s| matches!(s.peel().1, Stmt::InterfaceDecl(_)))
-                })
-                .unwrap_or(false)
-        };
         let dep = state.compiler.dep_graph_ref().borrow();
-        if let Some(target) = dep.resolve_module_path(path) {
-            if let Some((m, idx, _)) = dep
-                .resolve_item_in_module(target, name)
-                .filter(|h| is_iface(h.0, h.1))
+        let g = dep.get_graph();
+        if let Some(target) = g.resolve_module_path(path) {
+            if let Some(key) = g
+                .resolve_item_in_module(target, name, GraphSymbolKind::Interface)
+                .into_iter()
+                .next()
             {
-                return Some((m, idx));
+                return Some(key);
             }
         }
     }
-    if let Some((m, idx, _)) = resolve_visible_item(state, from_module, name).filter(is_interface) {
-        return Some((m, idx));
+    if let Some(key) =
+        resolve_visible_item(state, from_module, name).filter(|k| k.role == ItemRole::Interface)
+    {
+        return Some(key);
     }
 
     let mut owners = ctx
@@ -131,19 +120,21 @@ fn resolve_interface_ref<'a, 'bump>(
     if owners.next().is_some() {
         return None;
     }
-    let stmts = &state
+    let stmts = state.compiler.module_stmts(owner)?;
+    let span = stmts.iter().find_map(|s| match s.peel().1 {
+        Stmt::InterfaceDecl(d) if d.name == name => Some(d.span),
+        _ => None,
+    })?;
+    state
         .compiler
-        .module_with_arena(owner)?
-        .parse_result
-        .statements;
-    let idx = stmts
-        .iter()
-        .position(|s| matches!(s.peel().1, Stmt::InterfaceDecl(d) if d.name == name))?;
-    Some((owner, idx))
+        .dep_graph_ref()
+        .borrow()
+        .get_graph()
+        .get_item_key_for_span(owner, span, Some(ItemRole::Interface))
 }
 
-/// `None`: the symbol isn't an interface or an interface method.
-/// `Some(vec![])`: it is, and nothing implements it.
+/// Returns [`None`] if the symbol is not an interface (method) and [`Some`] if it is,
+/// if it's a Some(vec![]) then that means it is an interface or an interface method but no implementations exist.
 pub fn implementations_of<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     checker: &sentinel_typechecker::TypeChecker<'a, 'bump>,
@@ -151,41 +142,30 @@ pub fn implementations_of<'a, 'bump>(
 ) -> Option<Vec<Location>> {
     let ctx = checker.context();
 
-    let (iface_module, iface_idx, method_name) = match symbol {
-        SymbolId::Item {
-            module_idx: m,
-            item_idx,
-            ..
-        } => {
-            let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
-            let (_, stmt) = stmts.get(item_idx)?.peel();
-            if !matches!(stmt, Stmt::InterfaceDecl(_)) {
-                return None;
+    let (iface_key, method_name) = {
+        let dep = state.compiler.dep_graph_ref().borrow();
+        let g = dep.get_graph();
+        match symbol {
+            SymbolId::Item(item_key) if item_key.role == ItemRole::Interface => (item_key, None),
+            SymbolId::Method(method_key) => {
+                let parent = g.get_item_parent(method_key)?;
+                if parent.role != ItemRole::Interface {
+                    return None;
+                }
+                let facts = g.get_item_facts(method_key)?;
+                (parent, Some(facts.key.name))
             }
-            (m, item_idx, None)
+            _ => return None,
         }
-        SymbolId::Method {
-            module_idx: m,
-            item_idx,
-            method_idx,
-        } => {
-            let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
-            let (_, stmt) = stmts.get(item_idx)?.peel();
-            let Stmt::InterfaceDecl(i) = stmt else {
-                return None;
-            };
-            (m, item_idx, Some(i.methods?.get(method_idx)?.name))
-        }
-        _ => return None,
     };
 
     let mut locations = Vec::new();
     for m in all_modules(checker) {
-        let Some(module) = state.compiler.module_with_arena(m) else {
+        let Some(stmts) = state.compiler.module_stmts(m) else {
             continue;
         };
         let mut sites = Vec::new();
-        collect_impl_sites(&module.parse_result.statements, &mut sites);
+        collect_impl_sites(stmts, &mut sites);
         if sites.is_empty() {
             continue;
         }
@@ -201,12 +181,10 @@ pub fn implementations_of<'a, 'bump>(
             let Some((iname, ipath)) = site.iface else {
                 continue;
             };
-            if resolve_interface_ref(state, ctx, m, iname, ipath) != Some((iface_module, iface_idx))
-            {
+            if resolve_interface_ref(state, ctx, m, iname, ipath) != Some(iface_key) {
                 continue;
             }
             match method_name {
-                // the interface: point at the implementing type in `impl Type by Iface`
                 None => {
                     let range = match site.target_name {
                         Some(n) => find_ident_range_on_line(

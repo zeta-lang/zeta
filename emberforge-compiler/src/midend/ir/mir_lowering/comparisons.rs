@@ -1,6 +1,7 @@
 use ir::{
     hir::{HirExpr, Operator},
     ir_conversion::lower_operator_bin,
+    span::SourceSpan,
     ssa_ir::{BinOp, Instruction, Operand, SsaType, Value},
 };
 
@@ -149,8 +150,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         left: &HirExpr<'a, 'bump>,
         right: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
-        let lhs = self.lower_expr(left);
+        let lhs = self.lower_expr(left, span);
 
         let rhs_bb = self.current_block_data.new_block();
         let false_bb = self.current_block_data.new_block();
@@ -163,7 +165,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         });
 
         self.current_block_data.switch_to(rhs_bb);
-        let rhs = self.lower_expr_scoped(right);
+        let rhs = self.lower_expr_scoped(right, span);
         let rhs_end = self.current_block_data.current_block;
         self.emit(Instruction::Jump { target: merge_bb });
 
@@ -217,8 +219,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         left: &HirExpr<'a, 'bump>,
         right: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
-        let lhs = self.lower_expr(left);
+        let lhs = self.lower_expr(left, span);
 
         let true_bb = self.current_block_data.new_block();
         let rhs_bb = self.current_block_data.new_block();
@@ -240,7 +243,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         self.emit(Instruction::Jump { target: merge_bb });
 
         self.current_block_data.switch_to(rhs_bb);
-        let rhs = self.lower_expr_scoped(right);
+        let rhs = self.lower_expr_scoped(right, span);
         let rhs_end = self.current_block_data.current_block;
         self.emit(Instruction::Jump { target: merge_bb });
 
@@ -272,11 +275,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         operand: &HirExpr<'a, 'bump>,
         is_eq: bool,
+        span: SourceSpan<'a>,
     ) -> Value {
         // `x == null` tests "is the sentinel", `x != null` tests "is not".
         let cmp_op = if is_eq { BinOp::Eq } else { BinOp::Ne };
 
-        let (src, ty) = self.lower_null_check_operand(operand);
+        let (src, ty) = self.lower_null_check_operand(operand, span);
 
         if ty == SsaType::Null {
             return self.emit_bool_const(is_eq);
@@ -304,6 +308,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     fn lower_null_check_operand(
         &mut self,
         operand: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> (NullCheckSource, SsaType) {
         match operand {
             HirExpr::FieldAccess {
@@ -320,7 +325,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 (NullCheckSource::Addr(addr), ty)
             }
             _ => {
-                let v = self.lower_expr(operand);
+                let v = self.lower_expr(operand, span);
                 let ty = self.value_type_or_i64(v);
                 (NullCheckSource::Val(v), ty)
             }
@@ -394,16 +399,17 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         ty: &SsaType,
         rhs: &HirExpr<'a, 'bump>,
         is_eq: bool,
+        span: SourceSpan<'a>,
     ) -> Value {
         let SsaType::Nullable(inner) = ty else {
             unreachable!()
         };
 
-        let rv = self.lower_expr_expected(rhs, inner);
+        let rv = self.lower_expr_expected(rhs, inner, span);
 
         let is_some = self.emit_tag_is_some(nullable);
 
-        let payload = self.unwrap_known_nonnull(nullable, ty);
+        let payload = self.unwrap_known_nonnull(nullable, ty, span);
         let payload_eq =
             self.emit_bool_binary(BinOp::Eq, Operand::Value(payload), Operand::Value(rv));
 
@@ -451,8 +457,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         l_ty: &SsaType,
         op: &Operator,
         right: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
-        let r = self.lower_expr_expected(right, l_ty);
+        let r = self.lower_expr_expected(right, l_ty, span);
         self.emit_bool_binary(lower_operator_bin(op), Operand::Value(l), Operand::Value(r))
     }
 
@@ -475,23 +482,24 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         left: &HirExpr<'a, 'bump>,
         op: Operator,
         right: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
         let is_equality = matches!(op, Operator::Equals | Operator::NotEquals);
         let is_eq = matches!(op, Operator::Equals);
 
         if is_equality {
             if let Some(other) = Self::non_null_side(left, right) {
-                return self.lower_null_comparison(other, is_eq);
+                return self.lower_null_comparison(other, is_eq, span);
             }
         }
 
-        let l = self.lower_expr(left);
+        let l = self.lower_expr(left, span);
         let l_ty = self.value_type_or_i64(l);
 
         if is_equality && l_ty.is_tagged_nullable() {
-            return self.lower_tagged_nullable_eq(l, &l_ty, right, is_eq);
+            return self.lower_tagged_nullable_eq(l, &l_ty, right, is_eq, span);
         }
 
-        self.lower_plain_comparison(l, &l_ty, &op, right)
+        self.lower_plain_comparison(l, &l_ty, &op, right, span)
     }
 }

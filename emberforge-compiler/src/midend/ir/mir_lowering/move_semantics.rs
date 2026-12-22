@@ -152,6 +152,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             }
 
             HirExpr::Cast { expr: inner, .. }
+            | HirExpr::Coerce { expr: inner, .. }
             | HirExpr::Deref { expr: inner, .. }
             | HirExpr::Ref { expr: inner, .. } => self.infer_allocator_from_expr(inner),
 
@@ -186,16 +187,20 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 self.infer_provenance_root(object, segments)
             }
 
+            HirExpr::Ref { expr: inner, .. } | HirExpr::Coerce { expr: inner, .. } => {
+                self.infer_provenance_root(inner, segments)
+            }
+
             HirExpr::Deref { expr: inner, .. } => {
                 segments.push(hir::ProvenancePathSegment::Deref);
                 self.infer_provenance_root(inner, segments)
             }
 
             HirExpr::ModuleAccess(access) => {
-                let module_idx = self.dep_graph.borrow().resolve_module_path(access.path)?;
-                self.dep_graph
-                    .borrow()
-                    .resolve_global_const(module_idx, access.member)?;
+                let dg = self.dep_graph.borrow();
+                let g = dg.get_graph();
+                let module_idx = g.resolve_module_path(access.path)?;
+                g.resolve_global_const(module_idx, access.member)?;
                 Some(hir::ProvenanceRoot::Global {
                     module_idx,
                     name: access.member,
@@ -240,13 +245,18 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
     }
 
-    pub(super) fn retype_as_owned(&mut self, val: Value, owned_hir: &HirType<'a, 'bump>) -> Value {
+    pub(super) fn retype_as_owned(
+        &mut self,
+        val: Value,
+        owned_hir: &HirType<'a, 'bump>,
+        span: SourceSpan<'a>,
+    ) -> Value {
         let owned_ssa = lower_type_hir(owned_hir, self.enums, self.structs);
         let dest = self.new_value();
         self.emit(Instruction::Cast {
             dest,
             value: Operand::Value(val),
-            kind: cast_kind(&owned_ssa, &owned_ssa),
+            kind: cast_kind(&owned_ssa, &owned_ssa, span),
         });
         self.current_block_data.value_types.insert(dest, owned_ssa);
         dest
@@ -373,6 +383,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         self.instantiated_functions.clone(),
                         self.instantiated_struct_methods.clone(),
                         self.bump,
+                        self.constants,
                     );
 
                     match &drop_kind {
@@ -384,7 +395,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                             emitter.emit_array_drop(
                                 element,
                                 element_ty,
-                                *len,
+                                len,
                                 val_to_drop,
                                 &mut resolver,
                                 span,
@@ -545,7 +556,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             }
         };
 
-        self.var_map.insert(name.clone(), result);
+        self.var_map.insert(name, result);
         result
     }
 
@@ -573,7 +584,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             match action {
                 ScopeAction::Defer(stmt) => {
                     // Inline the deferred statement right here.
-                    self.lower_stmt(stmt);
+                    self.lower_stmt(stmt, span);
                 }
                 ScopeAction::DropLocal(local) => {
                     let Some(val) = self.local_value(local.name) else {
@@ -639,6 +650,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             self.instantiated_functions.clone(),
             self.instantiated_struct_methods.clone(),
             self.bump,
+            self.constants,
         );
         emitter.emit_owned_chain_field_drops(
             struct_name,
@@ -772,9 +784,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     expr_touches(name, left) || expr_touches(name, right)
                 }
                 HirExpr::Ref { .. } => false,
-                HirExpr::Deref { expr, .. } | HirExpr::Cast { expr, .. } => {
-                    expr_touches(name, expr)
-                }
+                HirExpr::Deref { expr, .. }
+                | HirExpr::Cast { expr, .. }
+                | HirExpr::Coerce { expr, .. } => expr_touches(name, expr),
                 HirExpr::Slice {
                     object, start, end, ..
                 } => {
@@ -805,13 +817,13 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     };
                     expr_touches(name, cond)
                         || stmts_touch(name, then_block)
-                        || else_block.map_or(false, |eb| stmt_touches(name, eb))
+                        || else_block.is_some_and(|eb| stmt_touches(name, eb))
                 }
                 HirExpr::Block { body, .. } => stmts_touch(name, body),
                 HirExpr::Match { expr, arms, .. } => {
                     expr_touches(name, expr)
                         || arms.iter().any(|arm| {
-                            arm.guard.map_or(false, |g| expr_touches(name, g))
+                            arm.guard.is_some_and(|g| expr_touches(name, g))
                                 || stmt_touches(name, arm.body)
                         })
                 }
@@ -833,7 +845,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 } => {
                     expr_touches(name, cond)
                         || stmts_touch(name, then_block)
-                        || else_block.map_or(false, |eb| stmt_touches(name, eb))
+                        || else_block.is_some_and(|eb| stmt_touches(name, eb))
                 }
                 HirStmt::While { cond, body } => {
                     expr_touches(name, cond) || stmt_touches(name, body)
@@ -844,8 +856,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     body,
                     ..
                 } => {
-                    condition.map_or(false, |c| expr_touches(name, c))
-                        || increment.map_or(false, |i| expr_touches(name, i))
+                    condition.is_some_and(|c| expr_touches(name, c))
+                        || increment.is_some_and(|i| expr_touches(name, i))
                         || stmt_touches(name, body)
                 }
                 HirStmt::Match { expr, arms, .. } => {
@@ -963,8 +975,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     self.instantiated_functions.clone(),
                     self.instantiated_struct_methods.clone(),
                     self.bump,
+                    self.constants,
                 );
-                emitter.emit_array_drop(element, element_ty, *len, val, &mut resolver, span);
+                emitter.emit_array_drop(element, element_ty, len, val, &mut resolver, span);
             }
             DropKind::Nullable { inner, inner_ty } => {
                 let mut resolver = FnAllocatorResolver {
@@ -984,6 +997,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     self.instantiated_functions.clone(),
                     self.instantiated_struct_methods.clone(),
                     self.bump,
+                    self.constants,
                 );
                 emitter.emit_nullable_drop(
                     inner,
@@ -1028,6 +1042,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                                         self.instantiated_functions.clone(),
                                         self.instantiated_struct_methods.clone(),
                                         self.bump,
+                                        self.constants,
                                     );
                                     emitter.emit_partial_struct_field_drops(
                                         name,
@@ -1088,6 +1103,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     self.instantiated_functions.clone(),
                     self.instantiated_struct_methods.clone(),
                     self.bump,
+                    self.constants,
                 );
                 emitter.emit_owned_pointer_drop(
                     local_name,
@@ -1415,7 +1431,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             else_bb: drop_bb,
         });
         self.current_block_data.switch_to(drop_bb);
-        let owned = self.retype_as_owned(val, &owned_ty);
+        let owned = self.retype_as_owned(val, &owned_ty, span);
         self.emit_drop_for_kind(kind, owned, name, span);
         self.emit(Instruction::Jump { target: after_bb });
         self.current_block_data.switch_to(after_bb);
@@ -1428,6 +1444,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         scrutinee: &HirExpr<'a, 'bump>,
         pattern: &HirPattern<'a, 'bump>,
         prior_null_arm: bool,
+        span: SourceSpan<'a>,
     ) {
         if !prior_null_arm {
             return;
@@ -1447,7 +1464,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         };
 
         self.drop_state.mark_whole_moved(*src);
-        let owned = self.retype_as_owned(bound, &owned_ty);
+        let owned = self.retype_as_owned(bound, &owned_ty, span);
         self.var_map.insert(binding, owned);
         self.scope_stack
             .last_mut()
@@ -1483,6 +1500,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             self.instantiated_functions.clone(),
             self.instantiated_struct_methods.clone(),
             self.bump,
+            self.constants,
         );
         emitter.emit_element_drop(drop_kind, addr, &mut resolver, span);
     }
@@ -1507,7 +1525,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             f.field_type.drop_kind_with(default_alloc)
         };
         if drop_kind.is_droppable() {
-            let is_uninit = owner.map_or(false, |o| {
+            let is_uninit = owner.is_some_and(|o| {
                 self.drop_state.is_path_moved(o, &[field])
                     || self.drop_state.has_moved_below(o, &[field])
             });
@@ -1542,6 +1560,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     self.instantiated_functions.clone(),
                     self.instantiated_struct_methods.clone(),
                     self.bump,
+                    self.constants,
                 );
                 match &drop_kind {
                     DropKind::Array {
@@ -1552,7 +1571,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         emitter.emit_array_drop(
                             element,
                             element_ty,
-                            *len,
+                            len,
                             field_addr,
                             &mut resolver,
                             span,
@@ -1810,9 +1829,13 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
     /// Lower an expression whose temporaries die at its end (conditions, `&&`/`||` RHS,
     /// `for` increments).
-    pub(super) fn lower_expr_scoped(&mut self, e: &HirExpr<'a, 'bump>) -> Value {
+    pub(super) fn lower_expr_scoped(
+        &mut self,
+        e: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
+    ) -> Value {
         let m = self.pending_temps.len();
-        let v = self.lower_expr(e);
+        let v = self.lower_expr(e, span);
         self.drain_temps_since(m, Default::default());
         v
     }

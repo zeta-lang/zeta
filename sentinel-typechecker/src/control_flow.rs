@@ -883,7 +883,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.occurrences.push(Occurrence {
             span,
             name,
-            hir_name: name,
+            mangled_name: name,
             ty,
             module_idx: self.context.current_module_idx,
             symbol,
@@ -1052,7 +1052,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.occurrences.push(Occurrence {
             span: variant_span,
             name: variant,
-            hir_name: variant,
+            mangled_name: variant,
             ty: *scrutinee_ty,
             module_idx: self.context.current_module_idx,
             symbol: SymbolId::Variant {
@@ -1194,14 +1194,18 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
             HirPatternKind::Array(patterns) => match &scrutinee_ty.kind {
                 HirTypeKind::Array(inner, len) => {
-                    if patterns.len() != *len {
-                        self.record(TypeErrorKind::Generic(format!(
-                            "array pattern has {} element(s), but the array type `{}` has length {}",
-                            patterns.len(),
-                            type_to_string(scrutinee_ty, &self.context.string_pool).to_string(),
-                            len
-                        )));
+                    if let Some(len) = self.require_array_len(len) {
+                        if patterns.len() != len {
+                            self.record(TypeErrorKind::Generic(format!(
+                                "array pattern has {} element(s), but the array type `{}` has length {}",
+                                patterns.len(),
+                                type_to_string(scrutinee_ty, &self.context.string_pool)
+                                    .to_string(),
+                                len
+                            )));
+                        }
                     }
+
                     for sub_pattern in patterns.iter() {
                         self.check_pattern_against_type(sub_pattern, inner);
                     }
@@ -1548,11 +1552,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     nullable(self, *ty)
                 }
                 Some(prev) if matches!(ty.kind, HirTypeKind::Null) => nullable(self, prev),
-                Some(prev) => {
-                    let c = self.types_compatible(&prev, ty);
-                    self.recover(c, ());
-                    prev
-                }
+                Some(prev) => prev,
             });
         }
         result.unwrap_or(HirType::synthetic(HirTypeKind::Never))
@@ -1577,17 +1577,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     pub fn join_branch_types(
         &mut self,
         branches: &[HirType<'a, 'bump>],
-        expected: Option<&HirType<'a, 'bump>>,
+        _expected: Option<&HirType<'a, 'bump>>,
     ) -> HirType<'a, 'bump> {
-        if expected.is_some() {
-            return self.join_value_types(branches);
-        }
-
-        let prev = self.suppress_errors;
-        self.suppress_errors = true;
-        let joined = self.join_value_types(branches);
-        self.suppress_errors = prev;
-        joined
+        self.join_value_types(branches)
     }
 
     pub fn peel_indirections(mut t: HirType<'a, 'bump>) -> HirType<'a, 'bump> {

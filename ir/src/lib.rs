@@ -1,3 +1,5 @@
+extern crate self as ir;
+
 pub mod alias_reasoner_pass;
 pub mod analysis_context;
 pub mod ast;
@@ -5,8 +7,10 @@ pub mod attributes;
 pub mod auto_imports;
 pub mod borrow_checker;
 pub mod borrow_checking_pass;
+pub mod const_fold;
 pub mod diagnostics_context;
 pub mod errors;
+pub mod graph_ids;
 pub mod hir;
 pub mod hir_utils;
 pub mod ir_conversion;

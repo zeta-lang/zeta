@@ -8,42 +8,42 @@ import zeta::debug;
 import zeta::sync::spinlock.SpinLock;
 import zeta::utils::mallocator.Mallocator;
 import zeta::alloc::allocator.Allocator;
-import zeta::utils::array_list.ArrayList;
+import zeta::utils::array_list.DynamicArray;
 
-const DEFAULT_FLUSH_THRESHOLD: usize = 4096;
+DEFAULT_FLUSH_THRESHOLD: usize :: 4096;
 
-public struct BufWriter<W: WriteChannel, A: Allocator = Mallocator> {
+public BufWriter<W: WriteChannel, A: Allocator + Clone = Mallocator> :: struct {
     inner: W,
-    buffer: ArrayList<u8, A>,
+    buffer: DynamicArray<u8, A>,
     lock: SpinLock,
     threshold: usize,
-}
+};
 
-impl<W: WriteChannel, A: Allocator = Mallocator> BufWriter<W, A> {
-    public func new(inner: W): BufWriter<W, Mallocator> {
+impl<W: WriteChannel, A: Allocator + Clone = Mallocator> BufWriter<W, A> {
+    public new :: func(inner: W): BufWriter<W, Mallocator> {
         let alloc: Mallocator = Mallocator {};
         return BufWriter.new_with_threshold_in(inner, alloc, DEFAULT_FLUSH_THRESHOLD);
     }
 
-    public func new_in(inner: W, alloc: A): BufWriter<W, A> {
+    public new_in :: func(inner: W, alloc: A): BufWriter<W, A> {
         return BufWriter.new_with_threshold_in(inner, alloc, DEFAULT_FLUSH_THRESHOLD);
     }
 
-    public func new_with_threshold(inner: W, threshold: usize): BufWriter<W, Mallocator> {
+    public new_with_threshold :: func(inner: W, threshold: usize): BufWriter<W, Mallocator> {
         let alloc: Mallocator = Mallocator {};
         return BufWriter.new_with_threshold_in(inner, alloc, threshold);
     }
 
-    public func new_with_threshold_in(inner: W, alloc: A, threshold: usize): BufWriter<W, A> {
+    public new_with_threshold_in :: func(inner: W, alloc: A, threshold: usize): BufWriter<W, A> {
         return BufWriter<W, A> {
             inner,
-            buffer: ArrayList.with_capacity_in<u8, A>(threshold, alloc),
+            buffer: DynamicArray.with_capacity_in<u8, A>(threshold, alloc),
             lock: SpinLock.new(),
             threshold,
         };
     }
 
-    public func flush(&mut this): Result<bool, IOError> {
+    public flush :: func(&mut this): Result<bool, IOError> {
         this.lock.lock();
         let result: Result<usize, IOError> = this.flush_locked();
         this.lock.unlock();
@@ -53,7 +53,7 @@ impl<W: WriteChannel, A: Allocator = Mallocator> BufWriter<W, A> {
         };
     }
 
-    public func flush_locked(&mut this): Result<usize, IOError> {
+    public flush_locked :: func(&mut this): Result<usize, IOError> {
         if (this.buffer.len() == 0) {
             return Result.Ok { value: 0 };
         }
@@ -64,15 +64,15 @@ impl<W: WriteChannel, A: Allocator = Mallocator> BufWriter<W, A> {
         return result;
     }
 
-    public func write(&mut this, string: str): Result<usize, IOError> {
+    public write :: func(&mut this, string: str): Result<usize, IOError> {
         return this.write_bytes(string.as_bytes());
     }
 
-    public func write_bytes(&mut this, bytes: &[]u8): Result<usize, IOError> {
+    public write_bytes :: func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         unsafe { return this.write_raw(bytes); };
     }
 
-    public func writeln(&mut this, s: str): Result<usize, IOError> {
+    public writeln :: func(&mut this, s: str): Result<usize, IOError> {
         return match (this.write_all(s.as_bytes())) {
             case Result.Err { error } -> Result.Err { error },
             case Result.Ok { value } -> this.write_all("\n".as_bytes()),
@@ -80,8 +80,8 @@ impl<W: WriteChannel, A: Allocator = Mallocator> BufWriter<W, A> {
     }
 }
 
-impl<W: WriteChannel, A: Allocator> BufWriter<W, A> by WriteChannel {
-    unsafe func write_raw(&mut this, bytes: &[]u8): Result<usize, IOError> {
+impl<W: WriteChannel, A: Allocator + Clone> BufWriter<W, A> by WriteChannel {
+    write_raw :: unsafe func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         this.lock.lock();
         for (let mut i: usize = 0; i < bytes.len; i += 1) {
             this.buffer.push(bytes[i]);
@@ -98,8 +98,8 @@ impl<W: WriteChannel, A: Allocator> BufWriter<W, A> by WriteChannel {
     }
 }
 
-impl<W: WriteChannel, A: Allocator> BufWriter<W, A> by Drop {
-    func drop(mut this) {
+impl<W: WriteChannel, A: Allocator + Clone> BufWriter<W, A> by Drop {
+    drop :: func(mut this) {
         match (this.flush()) {
             case Result.Ok { value } -> {},
             case Result.Err { error } -> {
@@ -109,27 +109,27 @@ impl<W: WriteChannel, A: Allocator> BufWriter<W, A> by Drop {
     }
 }
 
-public struct BufReader<R: ReadChannel, A: Allocator = Mallocator> {
+public BufReader<R: ReadChannel, A: Allocator + Clone = Mallocator> :: struct {
     inner: R,
-    buffer: ArrayList<u8, A>,
+    buffer: DynamicArray<u8, A>,
     pos: usize,
-}
+};
 
-impl<R: ReadChannel, A: Allocator = Mallocator> BufReader<R, A> {
-    public func new(inner: R): BufReader<R, Mallocator> {
+impl<R: ReadChannel, A: Allocator + Clone = Mallocator> BufReader<R, A> {
+    public new :: func(inner: R): BufReader<R, Mallocator> {
         let alloc: Mallocator = Mallocator {};
         return BufReader.new_in(inner, alloc);
     }
 
-    public func new_in(inner: R, alloc: A): BufReader<R, A> {
+    public new_in :: func(inner: R, alloc: A): BufReader<R, A> {
         return BufReader<R, A> {
             inner,
-            buffer: ArrayList.with_capacity_in<u8, A>(DEFAULT_FLUSH_THRESHOLD, alloc),
+            buffer: DynamicArray.with_capacity_in<u8, A>(DEFAULT_FLUSH_THRESHOLD, alloc),
             pos: 0,
         };
     }
 
-    public func fill_buffer(&mut this): Result<usize, IOError> {
+    public fill_buffer :: func(&mut this): Result<usize, IOError> {
         this.buffer.clear();
         this.pos = 0;
         let mut chunk: [4096]u8 = undefined;
@@ -143,7 +143,7 @@ impl<R: ReadChannel, A: Allocator = Mallocator> BufReader<R, A> {
         return Result.Ok { value: n };
     }
 
-    public func read_exact(&mut this, buffer: &[]u8): Result<usize, IOError> {
+    public read_exact :: func(&mut this, buffer: &mut []u8): Result<usize, IOError> {
         let mut filled: usize = 0;
         while (filled < buffer.len) {
             let n: usize = match (unsafe { this.read_raw(buffer[filled..<buffer.len]) }) {
@@ -158,7 +158,7 @@ impl<R: ReadChannel, A: Allocator = Mallocator> BufReader<R, A> {
         return Result.Ok { value: filled };
     }
 
-    public func skip(&mut this, count: usize): Result<usize, IOError> {
+    public skip :: func(&mut this, count: usize): Result<usize, IOError> {
         let mut remaining: usize = count;
         let mut chunk: [4096]u8 = undefined;
         while (remaining > 0) {
@@ -173,7 +173,7 @@ impl<R: ReadChannel, A: Allocator = Mallocator> BufReader<R, A> {
         return Result.Ok { value: count - remaining };
     }
 
-    public func read_to_end<A: Allocator>(&mut this, out: &mut ArrayList<u8, A>): Result<usize, IOError> {
+    public read_to_end<A: Allocator + Clone> :: func(&mut this, out: &mut DynamicArray<u8, A>): Result<usize, IOError> {
         let mut total: usize = 0;
         let mut chunk: [4096]u8 = undefined;
         while (true) {
@@ -190,7 +190,7 @@ impl<R: ReadChannel, A: Allocator = Mallocator> BufReader<R, A> {
         return Result.Ok { value: total };
     }
 
-    public func read_line<A: Allocator>(&mut this, out: &mut String<A>): Result<usize, IOError> {
+    public read_line<A: Allocator + Clone> :: func(&mut this, out: &mut String<A>): Result<usize, IOError> {
         let mut total: usize = 0;
         let mut byte: [1]u8 = undefined;
         while (true) {
@@ -207,8 +207,8 @@ impl<R: ReadChannel, A: Allocator = Mallocator> BufReader<R, A> {
     }
 }
 
-impl<R: ReadChannel, A: Allocator> BufReader<R, A> by ReadChannel {
-    unsafe func read_raw(&mut this, out: &mut []u8): Result<n <- usize, IOError>
+impl<R: ReadChannel, A: Allocator + Clone> BufReader<R, A> by ReadChannel {
+    read_raw :: unsafe func(&mut this, out: &mut []u8): Result<n <- usize, IOError>
     ensures out[0..<n] != uninit {
         if (this.pos >= this.buffer.len()) {
             let n: usize = match (this.fill_buffer()) {

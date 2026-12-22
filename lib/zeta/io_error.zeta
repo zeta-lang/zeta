@@ -2,7 +2,7 @@ package zeta::io_error;
 
 import zeta::libc;
 
-public enum IOError {
+public IOError :: enum {
     NotFound,
     PermissionDenied,
     AlreadyExists,
@@ -12,17 +12,17 @@ public enum IOError {
     UnexpectedEof,
     WriteZero,
     Other { err_no: i32 },
-}
+};
 
-public const ENOENT: i32 = 2;
-public const EINTR:  i32 = 4;
-public const EAGAIN: i32 = 11;
-public const EACCES: i32 = 13;
-public const EEXIST: i32 = 17;
-public const EINVAL: i32 = 22;
+public ENOENT: i32 :: 2;
+public EINTR:  i32 :: 4;
+public EAGAIN: i32 :: 11;
+public EACCES: i32 :: 13;
+public EEXIST: i32 :: 17;
+public EINVAL: i32 :: 22;
 
 impl IOError {
-    public func from_errno(): IOError {
+    public from_errno :: func(): IOError {
         let code: i32 = unsafe { *libc.__errno_location() };
         return match (code) {
             case 2 -> IOError.NotFound,

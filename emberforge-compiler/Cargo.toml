@@ -9,3 +9,14 @@ ir = { path = "../ir" }
 smallvec = "2.0.0-alpha.12"
 arrayvec = "0.7.6"
 codex-dependency-graph = { path = "../codex-dependency-graph" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }

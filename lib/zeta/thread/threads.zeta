@@ -9,40 +9,40 @@ import zeta::io;
 
 import zeta::lang::traits.Send;
 
-internal struct ThreadCtxHeader {
+internal ThreadCtxHeader :: struct {
     internal invoke: &func(arg: [*]mut void): void,
-}
+};
 
-struct ThreadCtx<F, R, A: Allocator> {
+ThreadCtx<F, R, A: Allocator> :: struct {
     header: ThreadCtxHeader,
     manual func_: F,
     slot: [*]mut ResultSlot<R, A>,
     alloc: A,
-}
+};
 
-struct ResultSlot<R, A: Allocator> {
+ResultSlot<R, A: Allocator> :: struct {
     manual result: ?R,
     alloc: A,
-}
+};
 
-struct JoinHandleInner<R, A: Allocator> {
+JoinHandleInner<R, A: Allocator> :: struct {
     tid: Pthread,
     slot: ^ResultSlot<R, A>,
-}
+};
 
-public struct JoinHandle<R, A: Allocator> {
+public JoinHandle<R, A: Allocator> :: struct {
     manual inner: JoinHandleInner<R, A>,
-}
+};
 
-extern "C" func thread_entry(arg: [*]mut void): [*]mut void {
+thread_entry :: extern "C" func(arg: [*]mut void): [*]mut void {
     let hdr: [*]mut ThreadCtxHeader = arg as [*]mut ThreadCtxHeader;
 
     unsafe { (*hdr).invoke(arg); }
 
     return null;
-}
+};
 
-func invoke_impl<F: func(): R, R, A: Allocator>(arg: [*]mut void): void {
+invoke_impl<F: func(): R, R, A: Allocator> :: func(arg: [*]mut void): void {
     let raw: [*]mut ThreadCtx<F, R, A> = arg as [*]mut ThreadCtx<F, R, A>;
     let alloc: A = unsafe { (*raw).alloc };
     let slot: [*]mut ResultSlot<R, A> = unsafe { (*raw).slot };
@@ -54,25 +54,25 @@ func invoke_impl<F: func(): R, R, A: Allocator>(arg: [*]mut void): void {
     }
 
     let owned: ^ThreadCtx<F, R, A> = unsafe { $own(raw, alloc) };
-}
+};
 
-func reclaim_ctx<F: func(): R, R>(raw: [*]mut void, alloc: Mallocator): void {
+reclaim_ctx<F: func(): R, R> :: func(raw: [*]mut void, alloc: Mallocator): void {
     let back: ^ThreadCtx<F, R, Mallocator> =
         unsafe { $own(raw as [*]mut ThreadCtx<F, R, Mallocator>, alloc) };
-}
+};
 
-public func start_raw(ctx: [*]mut void): Pthread {
+public start_raw :: func(ctx: [*]mut void): Pthread {
     let mut tid: Pthread = 0;
     let ret: i32 = unsafe {
-        libc.pthread_create(&mut tid, null, thread_entry as [*]const void, ctx)
+        libc.pthread_create((&mut tid) as [*]mut usize, null, thread_entry as [*]const void, ctx)
     };
     if (ret != 0) {
         debug.debug_panic("pthread_create failed");
     }
     return tid;
-}
+};
 
-public func spawn<F: Send + &static + func(): R, R: Send>(f: F): JoinHandle<R, Mallocator> {
+public spawn<F: Send + &static + func(): R, R: Send> :: func(f: F): JoinHandle<R, Mallocator> {
     let alloc: Mallocator = Mallocator {};
 
     let slot: ^ResultSlot<R, Mallocator> =
@@ -91,7 +91,7 @@ public func spawn<F: Send + &static + func(): R, R: Send>(f: F): JoinHandle<R, M
     let raw_ctx: [*]mut void = unsafe { $leak(ctx) } as [*]mut void;
 
     let ret: i32 = unsafe {
-        libc.pthread_create(&mut tid, null, thread_entry as [*]const void, raw_ctx)
+        libc.pthread_create((&mut tid) as [*]mut usize, null, thread_entry as [*]const void, raw_ctx)
     };
 
     if (ret != 0) {
@@ -113,12 +113,12 @@ public func spawn<F: Send + &static + func(): R, R: Send>(f: F): JoinHandle<R, M
             slot,
         },
     };
-}
+};
 
 impl<R, A: Allocator> JoinHandle<R, A> {
-    func join(mut this): Result<R, i32> {
+    join :: func(mut this): Result<R, i32> {
         let mut retval: [*]mut void = uninit;
-        let ret: i32 = unsafe { libc.pthread_join(this.inner.tid, &mut retval) };
+        let ret: i32 = unsafe { libc.pthread_join(this.inner.tid, (&mut retval) as [*]mut [*]mut void) };
 
         if (ret != 0) {
             return Result.Err { error: ret };
@@ -144,7 +144,7 @@ impl<R, A: Allocator> JoinHandle<R, A> {
 // }
 
 impl<R, A: Allocator> JoinHandleInner<R, A> by Drop {
-    func drop(mut this) {
+    drop :: func(mut this) {
         unsafe { libc.pthread_detach(this.tid) }
     }
 }

@@ -12,9 +12,9 @@ import zeta::to_string.ToString;
 import zeta::string.String;
 import zeta::utils::mallocator.Mallocator;
 
-public const NANOS_PER_SECOND: i64 = 1_000_000_000;
+public NANOS_PER_SECOND: i64 :: 1_000_000_000;
 
-public struct DateTime {
+public DateTime :: struct {
     year: i32,
     month: u8,
     day: u8,
@@ -26,15 +26,14 @@ public struct DateTime {
     nanosecond: u32,
 
     offset_minutes: i32,
-}
+};
 
-
-public func is_leap_year(year: i32): bool {
+public is_leap_year :: func(year: i32): bool {
     return (year % 4 == 0 && year % 100 != 0) ||
            (year % 400 == 0);
-}
+};
 
-public func days_in_month(year: i32, month: u8): u8 {
+public days_in_month :: func(year: i32, month: u8): u8 {
     match (month) {
         case 1 -> return 31;
         case 2 -> {
@@ -55,10 +54,9 @@ public func days_in_month(year: i32, month: u8): u8 {
         case 12 -> return 31;
         case _ -> return 0;
     }
-}
+};
 
-public func fixed_digits(bytes: &[]u8, start: usize, count: usize):
-    Result<u32, ParseError> {
+public fixed_digits :: func(bytes: &[]u8, start: usize, count: usize): Result<u32, ParseError> {
 
     if (start + count > bytes.len) {
         return Result.Err {
@@ -87,10 +85,10 @@ public func fixed_digits(bytes: &[]u8, start: usize, count: usize):
     }
 
     return Result.Ok { value };
-}
+};
 
 impl DateTime by Parse {
-    func parse(s: str): Result<DateTime, ParseError> {
+    parse :: func(s: str): Result<DateTime, ParseError> {
         let input: str = s.trim();
         let bytes: &[]u8 = input.as_bytes();
 
@@ -323,13 +321,14 @@ impl DateTime by Parse {
 }
 
 impl DateTime {
-    public func now(): DateTime {
+    public now :: func(): DateTime {
         let mut ts: Timespec = Timespec.new(0, 0);
 
+        let ts_ref: &mut Timespec = &mut ts;
         let result: i32 = unsafe {
             libc_time.clock_gettime(
                 CLOCK_REALTIME,
-                &mut ts
+                ts_ref as [*]mut Timespec
             )
         };
 
@@ -344,19 +343,19 @@ impl DateTime {
         );
     }
 
-    public func from_minutes(minutes: i64): DateTime {
+    public from_minutes :: func(minutes: i64): DateTime {
         return DateTime.normalize(minutes * 60, 0);
     }
 
-    public func from_hours(hours: i64): DateTime {
+    public from_hours :: func(hours: i64): DateTime {
         return DateTime.normalize(hours * 3600, 0);
     }
 
-    public func from_days(days: i64): DateTime {
+    public from_days :: func(days: i64): DateTime {
         return DateTime.normalize(days * 86400, 0);
     }
 
-    public func normalize(seconds: i64, nanosecond: i64): DateTime {
+    public normalize :: func(seconds: i64, nanosecond: i64): DateTime {
         let mut sec: i64 = seconds + nanosecond / 1000000000;
         let mut nano: i64 = nanosecond % 1000000000;
 
@@ -372,7 +371,7 @@ impl DateTime {
         );
     }
 
-    public func from_seconds(seconds: i64, nanosecond: u32, offset_minutes: i32): DateTime {
+    public from_seconds :: func(seconds: i64, nanosecond: u32, offset_minutes: i32): DateTime {
         let local_seconds: i64 = seconds + (offset_minutes as i64) * 60;
 
         let mut days: i64 = local_seconds / 86400;
@@ -394,7 +393,7 @@ impl DateTime {
     }
 
     /// Unix timestamp (UTC seconds).
-    public func to_seconds(&this): i64 {
+    public to_seconds :: func(&this): i64 {
         let days: i64 = days_from_civil(this.year, this.month, this.day);
         let seconds_of_day: i64 =
             (this.hour as i64) * 3600 +
@@ -403,7 +402,7 @@ impl DateTime {
         return days * 86400 + seconds_of_day - (this.offset_minutes as i64) * 60;
     }
 
-    public func add(&this, delta: Duration): DateTime {
+    public add :: func(&this, delta: Duration): DateTime {
         let mut secs: i64 = this.to_seconds() + delta.total_seconds();
         let mut nanos: i64 = (this.nanosecond as i64) + delta.nanoseconds();
 
@@ -418,12 +417,12 @@ impl DateTime {
         return DateTime.from_seconds(secs, nanos as u32, this.offset_minutes);
     }
 
-    public func subtract(&this, delta: Duration): DateTime {
+    public subtract :: func(&this, delta: Duration): DateTime {
         return this.add(Duration.normalize(-delta.total_seconds(), -(delta.nanoseconds() as i64)));
     }
 
     /// `this - other`
-    public func difference(&this, other: DateTime): Duration {
+    public difference :: func(&this, other: DateTime): Duration {
         return Duration.normalize(
             this.to_seconds() - other.to_seconds(),
             (this.nanosecond as i64) - (other.nanosecond as i64)
@@ -431,7 +430,7 @@ impl DateTime {
     }
 }
 
-public func days_from_civil(
+public days_from_civil :: func(
     year: i32,
     month: u8,
     day: u8
@@ -473,9 +472,9 @@ public func days_from_civil(
         doy;
 
     return era * 146097 + doe - 719468;
-}
+};
 
-public func civil_from_days(days: i64):
+public civil_from_days :: func(days: i64):
     DateTime {
 
     let z: i64 = days + 719468;
@@ -536,10 +535,10 @@ public func civil_from_days(days: i64):
         nanosecond: 0,
         offset_minutes: 0,
     };
-}
+};
 
 impl DateTime by ToString {
-    func to_string(&this): String<Mallocator> {
+    to_string :: func(&this): String<Mallocator> {
         let mut s: String<Mallocator> = String.new();
 
         let y: String<Mallocator> = padded_u64(this.year as u64, 4);

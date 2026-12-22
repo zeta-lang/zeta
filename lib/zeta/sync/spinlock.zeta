@@ -3,18 +3,18 @@ package zeta::sync::spinlock;
 import zeta::sync::atomic.Atomic;
 import zeta::sync::atomic.Ordering;
 
-public struct SpinLock {
+public SpinLock :: struct {
     state: Atomic<u32>,
-}
+};
 
 impl SpinLock {
-    public func new(): SpinLock {
+    public new :: func(): SpinLock {
         return SpinLock {
             state: Atomic.new(0),
         };
     }
 
-    public func lock(&mut this) {
+    public lock :: func(&mut this) {
         while (true) {
             if (this.state.compare_exchange(
                 0,
@@ -31,7 +31,7 @@ impl SpinLock {
         }
     }
 
-    public func try_lock(&mut this): bool {
+    public try_lock :: func(&mut this): bool {
         return this.state.compare_exchange(
             0,
             1,
@@ -40,7 +40,7 @@ impl SpinLock {
         );
     }
 
-    public func unlock(&mut this) {
+    public unlock :: func(&mut this) {
         this.state.store(
             0,
             Ordering.Release,

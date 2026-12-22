@@ -1,4 +1,4 @@
-use crate::auto_traits::AutoTrait;
+use crate::auto_interfaces::AutoInterface;
 
 use super::*;
 use ir::{
@@ -342,7 +342,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             }
             HirExpr::Ref { expr: inner, .. }
             | HirExpr::Deref { expr: inner, .. }
-            | HirExpr::Cast { expr: inner, .. } => self.fv_expr(inner, bound, out),
+            | HirExpr::Cast { expr: inner, .. }
+            | HirExpr::Coerce { expr: inner, .. } => self.fv_expr(inner, bound, out),
 
             HirExpr::OrElse {
                 value: inner,
@@ -631,11 +632,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 .copied()
                 .filter(|t| !matches!(t.kind, HirTypeKind::Generic(_)));
             let ty = match (p.param_type, from_sig) {
-                (Some(annotated), Some(expected)) => {
-                    self.recover(self.types_compatible(&expected, &annotated), ());
-                    annotated
-                }
-                (Some(annotated), None) => annotated,
+                (Some(annotated), _) => annotated,
                 (None, Some(expected)) => expected,
                 (None, None) => {
                     if as_closure {
@@ -755,7 +752,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 (Some(sr), Some(t))
                     if !matches!(t.kind, HirTypeKind::Never) && sr.kind != HirTypeKind::Void =>
                 {
-                    self.recover(self.types_compatible(&sr, &t), ());
                     sr
                 }
                 (Some(sr), _) => sr,
@@ -763,9 +759,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 (None, _) => HirType::void(*span),
             }
         } else {
-            if let Some(t) = body_ty {
-                self.recover(self.types_compatible(&declared_ret, &t), ());
-            }
             declared_ret
         };
 
@@ -781,9 +774,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             self.unify_generic(sr, &ret_ty, &mut subs);
             for (k, v) in subs {
                 self.closure_generic_subs.entry(k).or_insert(v);
-            }
-            if !matches!(sr.kind, HirTypeKind::Generic(_)) {
-                self.recover(self.types_compatible(sr, &ret_ty), ());
             }
         }
 
@@ -973,7 +963,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         for (arg, pt) in args.iter().zip(params.iter()) {
             let at = self.check_expr_expected(arg, pt);
             self.check_and_record_value_use(arg, &at);
-            self.recover(self.types_compatible(pt, &at), ());
         }
         *return_type
     }
@@ -1020,14 +1009,17 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     }
 }
 
-/// Which traits the *captured variable's type* must have so that the closure has `tr`.
-pub fn required_for_capture(mode: ClosureCaptureMode, tr: AutoTrait) -> &'static [AutoTrait] {
+/// Which interfaces the *captured variable's type* must have so that the closure has `tr`.
+pub fn required_for_capture(
+    mode: ClosureCaptureMode,
+    tr: AutoInterface,
+) -> &'static [AutoInterface] {
     match (mode, tr) {
-        (ClosureCaptureMode::Alias, _) => &[AutoTrait::Send, AutoTrait::Sync],
-        (ClosureCaptureMode::Move, AutoTrait::Send)
-        | (ClosureCaptureMode::Unique, AutoTrait::Send) => &[AutoTrait::Send],
+        (ClosureCaptureMode::Alias, _) => &[AutoInterface::Send, AutoInterface::Sync],
+        (ClosureCaptureMode::Move, AutoInterface::Send)
+        | (ClosureCaptureMode::Unique, AutoInterface::Send) => &[AutoInterface::Send],
         // Move/Sync, Shared/*, Unique/Sync
-        _ => &[AutoTrait::Sync],
+        _ => &[AutoInterface::Sync],
     }
 }
 

@@ -694,7 +694,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         // non-null: only here is it safe to unwrap and look inside
         self.current_block_data.switch_to(check_bb);
-        let unwrapped = self.unwrap_known_nonnull(scrutinee, ty);
+        let unwrapped = self.unwrap_known_nonnull(scrutinee, ty, span);
         let inner_cond = match self.lower_pattern_test(pattern, unwrapped, Some(&**inner), span) {
             Some(c) => c,
             None => self.emit_pattern_const(SsaType::Bool, Operand::ConstBool(true)),
@@ -784,27 +784,32 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         pattern: &HirPattern<'a, 'bump>,
         scrutinee: Value,
         scrutinee_ty: Option<&SsaType>,
+        span: SourceSpan<'a>,
     ) {
         let (scrutinee, scrutinee_ty) =
-            self.unwrap_scrutinee_for_binding(pattern, scrutinee, scrutinee_ty);
+            self.unwrap_scrutinee_for_binding(pattern, scrutinee, scrutinee_ty, span);
         match pattern.kind {
             HirPatternKind::Ident(name, _) => {
-                let bound = self.bind_ident_value(scrutinee, scrutinee_ty);
+                let bound = self.bind_ident_value(scrutinee, scrutinee_ty, span);
                 self.var_map.insert(name, bound);
             }
-            HirPatternKind::Array(_) => self.bind_array_pattern(pattern, scrutinee, scrutinee_ty),
+            HirPatternKind::Array(_) => {
+                self.bind_array_pattern(pattern, scrutinee, scrutinee_ty, span)
+            }
             HirPatternKind::Struct { .. } => {
-                self.bind_struct_pattern(pattern, scrutinee, scrutinee_ty)
+                self.bind_struct_pattern(pattern, scrutinee, scrutinee_ty, span)
             }
             HirPatternKind::Or(alts) => {
                 for alt in alts.iter() {
-                    self.bind_pattern(alt, scrutinee, scrutinee_ty);
+                    self.bind_pattern(alt, scrutinee, scrutinee_ty, span);
                 }
             }
             HirPatternKind::EnumVariant { bindings, .. } if !bindings.is_empty() => {
                 self.bind_enum_variant_bindings(pattern, scrutinee, scrutinee_ty)
             }
-            HirPatternKind::Tuple(_) => self.bind_tuple_pattern(pattern, scrutinee, scrutinee_ty),
+            HirPatternKind::Tuple(_) => {
+                self.bind_tuple_pattern(pattern, scrutinee, scrutinee_ty, span)
+            }
             _ => {}
         }
     }
@@ -819,11 +824,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         pattern: &HirPattern<'a, 'bump>,
         scrutinee: Value,
         scrutinee_ty: Option<&'t SsaType>,
+        span: SourceSpan<'a>,
     ) -> (Value, Option<&'t SsaType>) {
         if let Some(ty) = scrutinee_ty {
             if let SsaType::Nullable(inner) = ty {
                 if Self::pattern_needs_nonnull(pattern) {
-                    let unwrapped = self.unwrap_known_nonnull(scrutinee, ty);
+                    let unwrapped = self.unwrap_known_nonnull(scrutinee, ty, span);
                     return (unwrapped, Some(&**inner));
                 }
             }
@@ -835,10 +841,15 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ///
     /// If the scrutinee is nullable, the identifier is bound to the *unwrapped* payload, not the
     /// nullable itself; otherwise to the scrutinee as is.
-    fn bind_ident_value(&mut self, scrutinee: Value, scrutinee_ty: Option<&SsaType>) -> Value {
+    fn bind_ident_value(
+        &mut self,
+        scrutinee: Value,
+        scrutinee_ty: Option<&SsaType>,
+        span: SourceSpan<'a>,
+    ) -> Value {
         match scrutinee_ty {
             Some(ty) if matches!(ty, SsaType::Nullable(_)) => {
-                self.unwrap_known_nonnull(scrutinee, ty)
+                self.unwrap_known_nonnull(scrutinee, ty, span)
             }
             _ => scrutinee,
         }
@@ -851,6 +862,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         pattern: &HirPattern<'a, 'bump>,
         scrutinee: Value,
         scrutinee_ty: Option<&SsaType>,
+        span: SourceSpan<'a>,
     ) {
         let HirPatternKind::Array(elems) = pattern.kind else {
             unreachable!("bind_array_pattern called with a non-array pattern")
@@ -859,7 +871,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         for (i, elem_pat) in elems.iter().enumerate() {
             let elem_val = self.emit_pattern_array_element(scrutinee, i, &elem_ty, elem_size);
-            self.bind_pattern(elem_pat, elem_val, Some(&elem_ty));
+            self.bind_pattern(elem_pat, elem_val, Some(&elem_ty), span);
         }
     }
 
@@ -870,6 +882,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         pattern: &HirPattern<'a, 'bump>,
         scrutinee: Value,
         scrutinee_ty: Option<&SsaType>,
+        span: SourceSpan<'a>,
     ) {
         let HirPatternKind::Struct { name, fields, .. } = pattern.kind else {
             unreachable!("bind_struct_pattern called with a non-struct pattern")
@@ -880,10 +893,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 let (offset, field_ty) =
                     self.pattern_struct_field_slot(&name, field_name, "[bind_pattern]");
                 let field_val = self.emit_pattern_slot_value(scrutinee, offset, &field_ty);
-                self.bind_pattern(field_pat, field_val, Some(&field_ty));
+                self.bind_pattern(field_pat, field_val, Some(&field_ty), span);
             }
         } else {
-            self.bind_enum_struct_pattern(pattern, scrutinee, scrutinee_ty);
+            self.bind_enum_struct_pattern(pattern, scrutinee, scrutinee_ty, span);
         }
     }
 
@@ -895,6 +908,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         pattern: &HirPattern<'a, 'bump>,
         scrutinee: Value,
         scrutinee_ty: Option<&SsaType>,
+        span: SourceSpan<'a>,
     ) {
         let HirPatternKind::Struct { name, fields, .. } = pattern.kind else {
             unreachable!("bind_enum_struct_pattern called with a non-struct pattern")
@@ -929,7 +943,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         for (offset, field_ty, field_pat) in plan {
             let field_val = self.emit_pattern_slot_value(scrutinee, offset, &field_ty);
-            self.bind_pattern(field_pat, field_val, Some(&field_ty));
+            self.bind_pattern(field_pat, field_val, Some(&field_ty), span);
         }
     }
 
@@ -997,6 +1011,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         pattern: &HirPattern<'a, 'bump>,
         scrutinee: Value,
         scrutinee_ty: Option<&SsaType>,
+        span: SourceSpan<'a>,
     ) {
         let HirPatternKind::Tuple(elems) = pattern.kind else {
             unreachable!("bind_tuple_pattern called with a non-tuple pattern")
@@ -1008,7 +1023,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             let fty = field_types.get(i).cloned().unwrap_or(SsaType::I64);
             let offset = self.pattern_next_packed_offset(&fty, &mut cursor);
             let elem_val = self.emit_pattern_slot_value(scrutinee, offset, &fty);
-            self.bind_pattern(elem_pat, elem_val, Some(&fty));
+            self.bind_pattern(elem_pat, elem_val, Some(&fty), span);
         }
     }
 
@@ -1042,7 +1057,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         span: SourceSpan<'a>,
         expected: Option<&SsaType>,
     ) -> Value {
-        let scrutinee_val = self.lower_expr(scrutinee);
+        let scrutinee_val = self.lower_expr(scrutinee, span);
         let scrutinee_ty = self
             .current_block_data
             .value_types
@@ -1144,10 +1159,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     else_bb: fail_bb.unwrap_or(body_bb),
                 });
                 self.current_block_data.switch_to(guard_bb);
-                Some(self.lower_expr(guard_expr))
+                Some(self.lower_expr(guard_expr, span))
             }
             (Some(pc), None) => Some(pc),
-            (None, Some(guard_expr)) => Some(self.lower_expr(guard_expr)),
+            (None, Some(guard_expr)) => Some(self.lower_expr(guard_expr, span)),
             (None, None) => None,
         };
 
@@ -1217,13 +1232,13 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ) {
         self.current_block_data.switch_to(body_bb);
         self.scope_stack.push(DropScope::default());
-        self.bind_pattern(&arm.pattern, scrutinee.val, scrutinee.ty.as_ref());
-        self.adopt_owned_binding(scrutinee.expr, &arm.pattern, prior_null_arm);
+        self.bind_pattern(&arm.pattern, scrutinee.val, scrutinee.ty.as_ref(), span);
+        self.adopt_owned_binding(scrutinee.expr, &arm.pattern, prior_null_arm, span);
         let HirStmt::Block { body, span: _ } = arm.body else {
             panic!("match arm body must be a block")
         };
         self.cond_depth += 1;
-        let arm_val = self.lower_block_value_inner(body, expected);
+        let arm_val = self.lower_block_value_inner(body, expected, span);
         self.cond_depth -= 1;
         let arm_scope = self.scope_stack.pop().unwrap();
         if !self.block_terminated() {

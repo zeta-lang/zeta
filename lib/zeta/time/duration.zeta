@@ -1,14 +1,14 @@
 package zeta::time::duration;
 
-public const NANOS_PER_SECOND: i64 = 1_000_000_000;
+public NANOS_PER_SECOND: i64 :: 1_000_000_000;
 
-public struct Duration {
+public Duration :: struct {
     seconds: i64,
     nanosecond: i32,
-}
+};
 
 impl Duration {
-    public func normalize(seconds: i64, nanosecond: i64): Duration {
+    public normalize :: func(seconds: i64, nanosecond: i64): Duration {
         let mut sec: i64 = seconds + nanosecond / 1000000000;
         let mut nano: i64 = nanosecond % 1000000000;
 
@@ -23,7 +23,7 @@ impl Duration {
         };
     }
 
-    public func zero(): Duration {
+    public zero :: func(): Duration {
         return Duration {
             seconds: 0,
             nanosecond: 0,
@@ -31,7 +31,7 @@ impl Duration {
     }
 
 
-    public func from_seconds(seconds: i64): Duration {
+    public from_seconds :: func(seconds: i64): Duration {
         return Duration {
             seconds,
             nanosecond: 0,
@@ -39,7 +39,7 @@ impl Duration {
     }
 
 
-    public func from_milliseconds(milliseconds: i64): Duration {
+    public from_milliseconds :: func(milliseconds: i64): Duration {
         return Duration.normalize(
             milliseconds / 1000,
             (milliseconds % 1000) * 1_000_000
@@ -47,46 +47,46 @@ impl Duration {
     }
 
 
-    public func from_microseconds(microseconds: i64): Duration {
+    public from_microseconds :: func(microseconds: i64): Duration {
         return Duration.normalize(
             microseconds / 1_000_000,
             (microseconds % 1_000_000) * 1000
         );
     }
 
-    public func from_nanoseconds(nanoseconds: i64): Duration {
+    public from_nanoseconds :: func(nanoseconds: i64): Duration {
         return Duration.normalize(
             nanoseconds / NANOS_PER_SECOND,
             nanoseconds % NANOS_PER_SECOND
         );
     }
 
-    public func nanoseconds(&this): i32 {
+    public nanoseconds :: func(&this): i32 {
         return this.nanosecond;
     }
 
-    public func total_seconds(&this): i64 {
+    public total_seconds :: func(&this): i64 {
         return this.seconds;
     }
 
 
-    public func total_milliseconds(&this): i64 {
+    public total_milliseconds :: func(&this): i64 {
         return this.seconds * 1000 +
                (this.nanosecond as i64) / 1_000_000;
     }
 
 
-    public func total_microseconds(&this): i64 {
+    public total_microseconds :: func(&this): i64 {
         return this.seconds * 1_000_000 +
                (this.nanosecond as i64) / 1000;
     }
 
-    public func total_nanoseconds(&this): i64 {
+    public total_nanoseconds :: func(&this): i64 {
         return this.seconds * NANOS_PER_SECOND +
                (this.nanosecond as i64);
     }
 
-    public func add(&this, other: Duration): Duration {
+    public add :: func(&this, other: Duration): Duration {
         return Duration.normalize(
             this.seconds + other.seconds,
             (this.nanosecond as i64) +
@@ -95,7 +95,7 @@ impl Duration {
     }
 
 
-    public func subtract(&this, other: Duration): Duration {
+    public subtract :: func(&this, other: Duration): Duration {
         return Duration.normalize(
             this.seconds - other.seconds,
             (this.nanosecond as i64) -
@@ -103,30 +103,30 @@ impl Duration {
         );
     }
 
-    public func negate(&this): Duration {
+    public negate :: func(&this): Duration {
         return Duration.normalize(
             -this.seconds,
             -(this.nanosecond as i64)
         );
     }
 
-    public func is_zero(&this): bool {
+    public is_zero :: func(&this): bool {
         return this.seconds == 0 && this.nanosecond == 0;
     }
 
-    public func is_negative(&this): bool {
+    public is_negative :: func(&this): bool {
         return this.seconds < 0;
     }
 
-    public func from_minutes(minutes: i64): Duration {
+    public from_minutes :: func(minutes: i64): Duration {
         return Duration.normalize(minutes * 60, 0);
     }
 
-    public func from_hours(hours: i64): Duration {
+    public from_hours :: func(hours: i64): Duration {
         return Duration.normalize(hours * 3600, 0);
     }
 
-    public func from_days(days: i64): Duration {
+    public from_days :: func(days: i64): Duration {
         return Duration.normalize(days * 86400, 0);
     }
 }

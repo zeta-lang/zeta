@@ -4,9 +4,9 @@ use smallvec::SmallVec;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MoveState {
-    /// 1 bit per local: variable is moved completely.
+    /// 1 bit per local and 1 means that the corresponding variable is moved completely.
     pub whole_moved: LocalBitSet,
-    /// 1 bit per local: at least one field of this local is moved.
+    /// 1 bit per local and 1 means that the at least one field of the corresponding local is moved.
     pub any_field_moved: LocalBitSet,
     /// Sparse field moves
     pub field_moves: SmallVec<(LocalId, StrId), 4>,
@@ -24,7 +24,7 @@ impl MoveState {
 
     #[inline(always)]
     pub fn blocks_whole_use(&self, id: LocalId) -> bool {
-        // A whole use is blocked if the whole value is moved OR any of its fields are moved!
+        // A whole use/move is blocked if the whole value is moved OR any of its fields are moved!
         self.whole_moved.test(id) || self.any_field_moved.test(id)
     }
 

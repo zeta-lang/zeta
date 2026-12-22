@@ -1,4 +1,5 @@
 use crate::borrow_checker::{Bound, Interval};
+use crate::graph_ids::ModuleId;
 use crate::hir::{
     AssignmentOperator, Hir, HirEnum, HirExpr, HirModule, HirParam, HirType, HirTypeKind, Operator,
     RefKind, StrId,
@@ -12,9 +13,6 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 
 /// Cached analysis of one method.
-///
-/// We analyze every method at most once. Recursive analysis is guarded by
-/// `InProgress`; recursive cycles simply become `Opaque`.
 pub enum MethodAnalysisState {
     InProgress,
 
@@ -49,6 +47,7 @@ pub struct MethodSummary {
     pub fresh_per_call: bool,
 }
 
+#[derive(Default)]
 pub struct IndexDisjointCtx<'a, 'bump> {
     analyses: RefCell<FxHashMap<StrId, MethodAnalysisState>>,
 
@@ -209,9 +208,9 @@ impl<'a, 'bump> IndexDisjointCtx<'a, 'bump> {
     }
 
     fn is_fresh_per_call_pattern(method: &HirFunc<'a, 'bump>) -> bool {
-        let has_normal_params = method.params.map_or(false, |params| {
-            params.iter().any(|p| matches!(p, HirParam::Normal { .. }))
-        });
+        let has_normal_params = method
+            .params
+            .is_some_and(|params| params.iter().any(|p| matches!(p, HirParam::Normal { .. })));
 
         if has_normal_params {
             return false;
@@ -522,7 +521,7 @@ impl<'a, 'bump> IndexDisjointCtx<'a, 'bump> {
 pub struct CopyAnalysisCtx<'a, 'bump> {
     registry: GlobalRegistry<'a, 'bump>,
     enums: FxHashMap<StrId, HirEnum<'a, 'bump>>,
-    enums_by_module: FxHashMap<usize, Vec<StrId>>,
+    enums_by_module: FxHashMap<ModuleId, Vec<StrId>>,
 
     #[allow(unused)] // May be used in the future
     copy_iface: StrId,
@@ -533,11 +532,11 @@ pub struct CopyAnalysisCtx<'a, 'bump> {
 
 impl<'a, 'bump> CopyAnalysisCtx<'a, 'bump> {
     pub fn new(
-        hir_modules: &[(usize, HirModule<'a, 'bump>)],
+        hir_modules: &[(ModuleId, HirModule<'a, 'bump>)],
         registry: GlobalRegistry<'a, 'bump>,
     ) -> Self {
         let mut enums: FxHashMap<StrId, HirEnum<'a, 'bump>> = FxHashMap::default();
-        let mut enums_by_module: FxHashMap<usize, Vec<StrId>> = FxHashMap::default();
+        let mut enums_by_module: FxHashMap<ModuleId, Vec<StrId>> = FxHashMap::default();
         for (module_idx, module) in hir_modules {
             let mut names = Vec::new();
             for item in module.items {
@@ -559,7 +558,7 @@ impl<'a, 'bump> CopyAnalysisCtx<'a, 'bump> {
         }
     }
 
-    pub fn recompute(&mut self, updated_modules: &[(usize, &HirModule<'a, 'bump>)]) {
+    pub fn recompute(&mut self, updated_modules: &[(ModuleId, &HirModule<'a, 'bump>)]) {
         for &(module_idx, module) in updated_modules {
             self.upsert_module_enums(module_idx, module);
         }
@@ -567,7 +566,7 @@ impl<'a, 'bump> CopyAnalysisCtx<'a, 'bump> {
     }
 
     /// Call when a module is closed/removed entirely (not just edited).
-    pub fn remove_module(&mut self, module_idx: usize) {
+    pub fn remove_module(&mut self, module_idx: ModuleId) {
         if let Some(old) = self.enums_by_module.remove(&module_idx) {
             for name in old {
                 self.enums.remove(&name);
@@ -576,7 +575,7 @@ impl<'a, 'bump> CopyAnalysisCtx<'a, 'bump> {
         }
     }
 
-    fn upsert_module_enums(&mut self, module_idx: usize, module: &HirModule<'a, 'bump>) {
+    fn upsert_module_enums(&mut self, module_idx: ModuleId, module: &HirModule<'a, 'bump>) {
         if let Some(old) = self.enums_by_module.remove(&module_idx) {
             for name in old {
                 self.enums.remove(&name);
@@ -629,24 +628,29 @@ impl<'a, 'bump> CopyAnalysisCtx<'a, 'bump> {
     }
 
     fn struct_names(&self) -> Vec<StrId> {
-        self.registry.structs.borrow().keys().copied().collect()
+        self.registry
+            .structs
+            .read()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect()
     }
 
     fn implements(&self, struct_name: StrId, iface: StrId) -> bool {
+        let known_iface = self.registry.known_type(iface);
         self.registry
             .struct_interfaces
-            .borrow()
+            .read()
+            .unwrap()
             .get(&struct_name)
-            .map(|ifaces| ifaces.contains(&iface))
+            .map(|ifaces| {
+                ifaces.contains(&iface) || known_iface.is_some_and(|k| ifaces.contains(&k))
+            })
             .unwrap_or(false)
     }
 
     fn compute_struct_copy(&self, name: StrId) -> bool {
-        let structs = self.registry.structs.borrow();
-        let Some(hir_struct) = structs.get(&name) else {
-            return false;
-        };
-
         // `impl X by Drop` forces non-Copy unconditionally. Whether
         // this conflicts with an explicit `impl X by Copy` on the same type
         // is a typechecker validation concern, not this analysis's problem,
@@ -655,6 +659,11 @@ impl<'a, 'bump> CopyAnalysisCtx<'a, 'bump> {
         if self.implements(name, self.drop_iface) {
             return false;
         }
+
+        let structs = self.registry.structs.read().unwrap();
+        let Some(hir_struct) = structs.get(&name) else {
+            return false;
+        };
 
         hir_struct
             .fields
@@ -719,15 +728,18 @@ impl<'a, 'bump> CopyAnalysisCtx<'a, 'bump> {
             HirTypeKind::OwnedPointer { .. } => false,
             HirTypeKind::Usize => true,
             HirTypeKind::Isize => true,
+            HirTypeKind::AnonStruct { fields } => {
+                fields.iter().all(|f| self.type_is_copy(&f.field_type))
+            }
+            HirTypeKind::AnonEnum { variants } => variants
+                .iter()
+                .flat_map(|v| v.fields)
+                .all(|f| self.type_is_copy(&f.field_type)),
+            HirTypeKind::Type => false, // unknown
         }
     }
 
     pub fn implements_drop(&self, struct_name: StrId) -> bool {
-        self.registry
-            .struct_interfaces
-            .borrow()
-            .get(&struct_name)
-            .map(|ifaces| ifaces.contains(&self.drop_iface))
-            .unwrap_or(false)
+        self.implements(struct_name, self.drop_iface)
     }
 }

@@ -6,108 +6,6 @@ use crate::hir::{
 use crate::ir_conversion::lower_type_hir;
 use crate::ir_hasher::HashMap;
 
-impl SsaType {
-    pub fn is_stored_inline(&self) -> bool {
-        match self {
-            SsaType::User(..)
-            | SsaType::Enum { .. }
-            | SsaType::Tuple(_)
-            | SsaType::Array(..)
-            | SsaType::Slice(_) => true,
-            SsaType::Owned(i) => matches!(i.as_ref(), SsaType::Slice(_)),
-            t => t.is_tagged_nullable(),
-        }
-    }
-
-    pub fn ptr_to(inner: SsaType) -> Self {
-        SsaType::Pointer(SsaPointerKind::UnsafeMut, Box::new(inner))
-    }
-
-    pub fn is_pointer(&self) -> bool {
-        matches!(self, SsaType::Pointer(..) | SsaType::Owned(_))
-    }
-
-    /// Anything that lives in a pointer-sized register.
-    pub fn is_pointer_like(&self) -> bool {
-        self.is_pointer() || matches!(self, SsaType::FuncPointer { .. })
-    }
-
-    pub fn as_pointer(&self) -> Option<&SsaType> {
-        match self {
-            SsaType::Pointer(_, inner) | SsaType::Owned(inner) => Some(inner),
-            _ => None,
-        }
-    }
-
-    /// True if this nullable can be represented with zero-cost null-pointer
-    /// encoding (no tag byte needed), only applies when the inner type is
-    /// itself a pointer.
-    pub fn nullable_is_pointer_optimized(&self) -> bool {
-        matches!(self, SsaType::Nullable(inner) if inner.is_pointer())
-    }
-
-    /// If this is `Nullable(Pointer(_))`, returns the underlying pointer
-    /// type directly, the nullable collapses to the pointer with 0 = null.
-    pub fn nullable_pointer_repr(&self) -> Option<&SsaType> {
-        match self {
-            SsaType::Nullable(inner) if inner.is_pointer() => Some(inner),
-            _ => None,
-        }
-    }
-
-    /// True if this is a tagged-union nullable (inner type is NOT a pointer,
-    /// so it needs an explicit discriminant byte).
-    pub fn is_tagged_nullable(&self) -> bool {
-        matches!(self, SsaType::Nullable(inner) if !inner.is_pointer())
-    }
-
-    pub fn is_integer(&self) -> bool {
-        matches!(
-            self,
-            SsaType::I8
-                | SsaType::I16
-                | SsaType::I32
-                | SsaType::I64
-                | SsaType::U8
-                | SsaType::U16
-                | SsaType::U32
-                | SsaType::U64
-                | SsaType::Isize
-                | SsaType::Usize
-                | SsaType::Char
-        )
-    }
-
-    pub fn is_signed_integer(&self) -> bool {
-        matches!(
-            self,
-            SsaType::I8 | SsaType::I16 | SsaType::I32 | SsaType::I64 | SsaType::Isize
-        )
-    }
-
-    pub fn is_float(&self) -> bool {
-        matches!(self, SsaType::F32 | SsaType::F64)
-    }
-
-    pub fn bit_width(&self) -> Option<u16> {
-        Some(match self {
-            SsaType::Bool => 1,
-
-            SsaType::I8 | SsaType::U8 => 8,
-            SsaType::I16 | SsaType::U16 => 16,
-            SsaType::I32 | SsaType::U32 | SsaType::F32 => 32,
-            SsaType::I64 | SsaType::U64 | SsaType::F64 => 64,
-            SsaType::I128 | SsaType::U128 => 128,
-
-            SsaType::Isize | SsaType::Usize => 64, // target for now
-
-            SsaType::Char => 32,
-
-            _ => return None,
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Value(pub usize);
 
@@ -209,7 +107,7 @@ pub enum SsaType {
     Owned(Box<SsaType>),
 
     // Dynamically sized types
-    Dyn,                        // Trait object (fat pointer)
+    Dyn,                        // Interface object (fat pointer)
     Slice(Box<SsaType>),        // Slice (fat pointer)
     Array(Box<SsaType>, usize), // Array
     Char,
@@ -219,6 +117,108 @@ pub enum SsaType {
         params: Vec<SsaType>,
         return_type: Box<SsaType>,
     },
+}
+
+impl SsaType {
+    pub fn is_stored_inline(&self) -> bool {
+        match self {
+            SsaType::User(..)
+            | SsaType::Enum { .. }
+            | SsaType::Tuple(_)
+            | SsaType::Array(..)
+            | SsaType::Slice(_) => true,
+            SsaType::Owned(i) => matches!(i.as_ref(), SsaType::Slice(_)),
+            t => t.is_tagged_nullable(),
+        }
+    }
+
+    pub fn ptr_to(inner: SsaType) -> Self {
+        SsaType::Pointer(SsaPointerKind::UnsafeMut, Box::new(inner))
+    }
+
+    pub fn is_pointer(&self) -> bool {
+        matches!(self, SsaType::Pointer(..) | SsaType::Owned(_))
+    }
+
+    /// Anything that lives in a pointer-sized register.
+    pub fn is_pointer_like(&self) -> bool {
+        self.is_pointer() || matches!(self, SsaType::FuncPointer { .. })
+    }
+
+    pub fn as_pointer(&self) -> Option<&SsaType> {
+        match self {
+            SsaType::Pointer(_, inner) | SsaType::Owned(inner) => Some(inner),
+            _ => None,
+        }
+    }
+
+    /// True if this nullable can be represented with zero-cost null-pointer
+    /// encoding (no tag byte needed), only applies when the inner type is
+    /// itself a pointer.
+    pub fn nullable_is_pointer_optimized(&self) -> bool {
+        matches!(self, SsaType::Nullable(inner) if inner.is_pointer())
+    }
+
+    /// If this is `Nullable(Pointer(_))`, returns the underlying pointer
+    /// type directly, the nullable collapses to the pointer with 0 = null.
+    pub fn nullable_pointer_repr(&self) -> Option<&SsaType> {
+        match self {
+            SsaType::Nullable(inner) if inner.is_pointer() => Some(inner),
+            _ => None,
+        }
+    }
+
+    /// True if this is a tagged-union nullable (inner type is NOT a pointer,
+    /// so it needs an explicit discriminant byte).
+    pub fn is_tagged_nullable(&self) -> bool {
+        matches!(self, SsaType::Nullable(inner) if !inner.is_pointer())
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            SsaType::I8
+                | SsaType::I16
+                | SsaType::I32
+                | SsaType::I64
+                | SsaType::U8
+                | SsaType::U16
+                | SsaType::U32
+                | SsaType::U64
+                | SsaType::Isize
+                | SsaType::Usize
+                | SsaType::Char
+        )
+    }
+
+    pub fn is_signed_integer(&self) -> bool {
+        matches!(
+            self,
+            SsaType::I8 | SsaType::I16 | SsaType::I32 | SsaType::I64 | SsaType::Isize
+        )
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, SsaType::F32 | SsaType::F64)
+    }
+
+    pub fn bit_width(&self) -> Option<u16> {
+        Some(match self {
+            SsaType::Bool => 1,
+
+            SsaType::I8 | SsaType::U8 => 8,
+            SsaType::I16 | SsaType::U16 => 16,
+            SsaType::I32 | SsaType::U32 | SsaType::F32 => 32,
+            SsaType::I64 | SsaType::U64 | SsaType::F64 => 64,
+            SsaType::I128 | SsaType::U128 => 128,
+
+            SsaType::Isize | SsaType::Usize => 64, // target for now
+
+            SsaType::Char => 32,
+
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -641,7 +641,7 @@ pub struct InterfaceLayout {
     pub methods: SmallVec<StrId, 12>, // names in declaration order
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Module<'a, 'bump>
 where
     'bump: 'a,
@@ -656,22 +656,12 @@ where
     pub interface_layouts: HashMap<StrId, InterfaceLayout>,
     pub struct_interface_vtables: HashMap<(StrId, StrId), VTableInfo>,
     pub statics: HashMap<StrId, StaticDef>,
+    pub vtables: HashMap<StrId, Vec<StrId>>,
 }
 
 impl<'a, 'bump> Module<'a, 'bump> {
     pub fn new() -> Self {
-        Self {
-            functions: HashMap::default(),
-            structs: HashMap::default(),
-            interfaces: HashMap::default(),
-            enums: HashMap::default(),
-            types: HashMap::default(),
-
-            struct_layouts: HashMap::default(),
-            interface_layouts: HashMap::default(),
-            struct_interface_vtables: HashMap::default(),
-            statics: HashMap::default(),
-        }
+        Self::default()
     }
 }
 
@@ -725,7 +715,7 @@ pub struct VTableInfo {
     pub methods: Vec<StrId>,
 }
 
-pub fn cast_kind(src: &SsaType, dst: &SsaType) -> CastKind {
+pub fn cast_kind(src: &SsaType, dst: &SsaType, span: SourceSpan<'_>) -> CastKind {
     use CastKind::*;
 
     if src == dst {
@@ -795,7 +785,7 @@ pub fn cast_kind(src: &SsaType, dst: &SsaType) -> CastKind {
         return Bitcast;
     }
 
-    panic!("unsupported cast {:?} -> {:?}", src, dst);
+    panic!("unsupported cast {:?} -> {:?} at {span}", src, dst);
 }
 
 #[derive(Copy, Clone, Debug)]

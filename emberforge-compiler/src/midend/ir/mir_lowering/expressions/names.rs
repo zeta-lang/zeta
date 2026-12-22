@@ -7,7 +7,7 @@ use zetaruntime::intern_fmt;
 use crate::{midend::ir::mir_lowering::FunctionLowerer, optimized_string_buffering};
 
 impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
-    pub(super) fn resolve_receiver_target_key(&self, ty: &SsaType) -> Option<StrId> {
+    pub(crate) fn resolve_receiver_target_key(&self, ty: &SsaType) -> Option<StrId> {
         match ty {
             SsaType::User(name, _, _) => Some(*name),
             SsaType::Enum {
@@ -91,6 +91,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         let target_module_idx = self
             .dep_graph
             .borrow()
+            .get_graph()
             .resolve_module_path(path)
             .or_else(|| {
                 if path.len() == 1 {
@@ -105,6 +106,14 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         match extra {
             Some(method_name) => {
+                if let Some(target_idx) = target_module_idx {
+                    let dg = self.dep_graph.borrow();
+                    let g = dg.get_graph();
+                    let real_idx = g
+                        .canonical_member_module(target_idx, member)
+                        .unwrap_or(target_idx);
+                    return g.mangle_struct_method_id(real_idx, member, method_name, &self.context);
+                }
                 let mut segments: Vec<StrId> = Vec::with_capacity(path.len() + 1);
                 segments.push(member);
                 segments.extend_from_slice(path);
@@ -124,20 +133,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         self.context.clone(),
                     );
                 };
-                let real_idx = self
-                    .dep_graph
-                    .borrow()
-                    .canonical_member_module(target_idx, member);
-                let Some(pkg) = self.dep_graph.borrow().get_module_package(real_idx) else {
-                    return member;
-                };
-                let segments: Vec<StrId> = pkg.split("::").collect();
-                optimized_string_buffering::build_module_scoped_name(
-                    &segments,
-                    member,
-                    None,
-                    self.context.clone(),
-                )
+                let dg = self.dep_graph.borrow();
+                let g = dg.get_graph();
+                let real_idx = g
+                    .canonical_member_module(target_idx, member)
+                    .unwrap_or(target_idx);
+                g.mangle_free_function_id(real_idx, member, false, &self.context)
             }
         }
     }
@@ -153,10 +154,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             .and_then(|named| named.get(&bare_name))
             .copied()
         {
-            let mangled =
-                self.dep_graph
-                    .borrow()
-                    .mangle_type_name(type_module_idx, bare_name, &self.context);
+            let mangled = self.dep_graph.borrow().get_graph().mangle_type_name_id(
+                type_module_idx,
+                bare_name,
+                &self.context,
+            );
             if let Some(mmap) = self.struct_mangled_map.get(&mangled) {
                 if mmap.contains_key(&field) {
                     return Some(mangled);
@@ -164,18 +166,14 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             }
         }
 
-        let pkg = self.dep_graph.borrow().get_module_package(self.module_idx);
-        let bare_str = self.context.resolve_string(&bare_name);
-        let candidate = pkg.map(|p| {
-            let pkg_str = self.context.resolve_string(&p).replace("::", "_");
-            StrId(intern_fmt!(self.context, "{}_{}", pkg_str, bare_str))
-        });
-
-        if let Some(cand) = candidate {
-            if let Some(mmap) = self.struct_mangled_map.get(&cand) {
-                if mmap.contains_key(&field) {
-                    return Some(cand);
-                }
+        let candidate = self.dep_graph.borrow().get_graph().mangle_type_name_id(
+            self.module_idx,
+            bare_name,
+            &self.context,
+        );
+        if let Some(mmap) = self.struct_mangled_map.get(&candidate) {
+            if mmap.contains_key(&field) {
+                return Some(candidate);
             }
         }
 
@@ -198,30 +196,18 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
         let mangled = {
             let dg = self.dep_graph.borrow();
-            match dg.resolve_module_path(hir_module_access.path) {
+            let g = dg.get_graph();
+            match g.resolve_module_path(hir_module_access.path) {
                 Some(module_idx) => {
-                    let real_idx = dg.canonical_member_module(module_idx, hir_module_access.member);
-                    match dg.get_module_package(real_idx) {
-                        Some(pkg) => {
-                            let pkg_str = pkg.to_string();
-                            let segments: Vec<StrId> = pkg_str
-                                .split("::")
-                                .map(|s| StrId(self.context.intern(s)))
-                                .collect();
-                            optimized_string_buffering::build_module_scoped_name(
-                                &segments,
-                                hir_module_access.member,
-                                None,
-                                self.context.clone(),
-                            )
-                        }
-                        None => optimized_string_buffering::build_module_scoped_name(
-                            hir_module_access.path,
-                            hir_module_access.member,
-                            None,
-                            self.context.clone(),
-                        ),
-                    }
+                    let real_idx = g
+                        .canonical_member_module(module_idx, hir_module_access.member)
+                        .unwrap_or(module_idx);
+                    g.mangle_free_function_id(
+                        real_idx,
+                        hir_module_access.member,
+                        false,
+                        &self.context,
+                    )
                 }
                 None => optimized_string_buffering::build_module_scoped_name(
                     hir_module_access.path,
@@ -252,6 +238,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         let module_target = self
             .dep_graph
             .borrow()
+            .get_graph()
             .resolve_module_path(path)
             .or_else(|| {
                 if path.len() == 1 {
@@ -267,16 +254,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             if self.extern_c_names.contains(&member) {
                 return Some(member);
             }
-            let real_idx = self
-                .dep_graph
-                .borrow()
-                .canonical_member_module(target_idx, member);
-            return Some(self.dep_graph.borrow().mangle_free_function(
-                real_idx,
-                member,
-                false,
-                &self.context,
-            ));
+            let dg = self.dep_graph.borrow();
+            let g = dg.get_graph();
+            let real_idx = g
+                .canonical_member_module(target_idx, member)
+                .unwrap_or(target_idx);
+            return Some(g.mangle_free_function_id(real_idx, member, false, &self.context));
         }
 
         if path.len() == 1 {
@@ -287,10 +270,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 .copied()
                 .unwrap_or(self.module_idx);
 
-            let mangled_type =
-                self.dep_graph
-                    .borrow()
-                    .mangle_type_name(type_module_idx, path[0], &self.context);
+            let mangled_type = self.dep_graph.borrow().get_graph().mangle_type_name_id(
+                type_module_idx,
+                path[0],
+                &self.context,
+            );
 
             if let Some(mangled_method) = self
                 .struct_mangled_map

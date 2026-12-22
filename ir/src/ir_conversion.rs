@@ -1,11 +1,11 @@
 use crate::{
-    hir::{AssignmentOperator, HirEnum, HirStruct, HirType, HirTypeKind, Operator, StrId},
+    hir::{AssignmentOperator, HirEnum, HirExpr, HirStruct, HirType, HirTypeKind, Operator, StrId},
     ir_hasher::HashMap,
     ssa_ir::{BinOp, SsaType},
 };
 
 pub fn assign_op_to_bin_op(op: AssignmentOperator) -> BinOp {
-    let bin_op = match op {
+    match op {
         AssignmentOperator::AddAssign => BinOp::Add,
         AssignmentOperator::SubtractAssign => BinOp::Sub,
         AssignmentOperator::MultiplyAssign => BinOp::Mul,
@@ -17,8 +17,7 @@ pub fn assign_op_to_bin_op(op: AssignmentOperator) -> BinOp {
         AssignmentOperator::ShiftLeftAssign => BinOp::ShiftLeft,
         AssignmentOperator::ShiftRightAssign => BinOp::ShiftRight,
         _ => unreachable!(),
-    };
-    bin_op
+    }
 }
 
 pub fn lower_type_hir(
@@ -74,7 +73,6 @@ fn lower_type_hir_inner(
                     in_progress.pop();
                     SsaType::User(name, def.unmangled_name, fields)
                 }
-                // Not registered yet: fall back to what the type carries.
                 None => {
                     let mut fields = Vec::with_capacity(field_types.len());
                     for t in field_types.iter() {
@@ -97,10 +95,9 @@ fn lower_type_hir_inner(
             ..
         } => {
             if in_progress.contains(&name) {
-                // Behind a pointer; the layout never looks at the payload.
                 return SsaType::Enum {
-                    name: name,
-                    unmangled_name: unmangled_name,
+                    name,
+                    unmangled_name,
                     variants: Vec::new(),
                 };
             }
@@ -141,10 +138,6 @@ fn lower_type_hir_inner(
             inner,
             mutability_state,
         } => {
-            // `*dyn T` / `[*]dyn T`: don't drill into the interface's own
-            // field layout, that's only meaningful for the implementor.
-            // A pointer-to-dyn is vtable-dispatched, same shape regardless
-            // of which concrete type is behind it.
             let ptr_kind = if mutability_state == crate::ast::MutabilityState::Const {
                 if ty.is_safe_pointer() {
                     crate::ssa_ir::SsaPointerKind::SafeConst
@@ -208,11 +201,6 @@ fn lower_type_hir_inner(
                 in_progress,
             )),
         },
-        HirTypeKind::Generic(name) => panic!(
-            "[lower_type_hir] unsubstituted generic parameter `{}` reached MIR lowering; \
-             monomorphization should have resolved every HirType::Generic before this point",
-            name
-        ),
         HirTypeKind::This => SsaType::Dyn,
         HirTypeKind::Null => SsaType::Void,
         HirTypeKind::Char => SsaType::Char,
@@ -226,9 +214,6 @@ fn lower_type_hir_inner(
                 crate::hir::RefKind::Unique => crate::ssa_ir::SsaPointerKind::RefMut,
                 crate::hir::RefKind::Alias => crate::ssa_ir::SsaPointerKind::RefAlias,
             };
-            // Same rationale as SafePointer/UnsafePointer above: `&dyn T`
-            // is a vtable-dispatched reference, not a pointer to a struct
-            // shaped like the interface's own fields.
             match inner.kind {
                 HirTypeKind::DynInterface { name, .. } => {
                     let unmangled = structs.get(&name).map(|s| s.unmangled_name).unwrap_or(name);
@@ -276,16 +261,20 @@ fn lower_type_hir_inner(
                 None => SsaType::Dyn,
             }
         }
-        HirTypeKind::Unknown => unreachable!(),
         HirTypeKind::Tuple(args) => SsaType::Tuple(
             args.iter()
                 .map(|arg| lower_type_hir_inner(arg, enums, structs, in_progress))
                 .collect(),
         ),
-        HirTypeKind::Array(hir_type, length) => SsaType::Array(
-            Box::new(lower_type_hir_inner(hir_type, enums, structs, in_progress)),
-            length,
-        ),
+        HirTypeKind::Array(hir_type, length) => {
+            let HirExpr::Number(len, _) = length else {
+                unreachable!()
+            };
+            SsaType::Array(
+                Box::new(lower_type_hir_inner(hir_type, enums, structs, in_progress)),
+                *len as usize,
+            )
+        }
         HirTypeKind::Slice(hir_type) => SsaType::Slice(Box::new(lower_type_hir_inner(
             hir_type,
             enums,
@@ -299,6 +288,11 @@ fn lower_type_hir_inner(
             let elem_ssa = lower_type_hir_inner(elem, enums, structs, in_progress);
             SsaType::Tuple(vec![elem_ssa.clone(), elem_ssa])
         }
+        HirTypeKind::AnonStruct { .. } => unreachable!("HirTypeKind::AnonStruct: {ty:?}"),
+        HirTypeKind::AnonEnum { .. } => panic!("HirTypeKind::AnonStruct: {ty:?}"),
+        HirTypeKind::Generic(_) => unreachable!("HirTypeKind::Generic: {ty:?}"),
+        HirTypeKind::Unknown => unreachable!("HirTypeKind::Unknown: {ty:?}"),
+        HirTypeKind::Type => unreachable!("HirTypeKind::Type: {ty:?}"),
     }
 }
 

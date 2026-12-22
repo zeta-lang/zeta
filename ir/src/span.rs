@@ -58,7 +58,7 @@ impl<'a> SourceSpan<'a> {
     }
 }
 
-impl<'a> fmt::Display for SourceSpan<'_> {
+impl fmt::Display for SourceSpan<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,

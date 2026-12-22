@@ -24,10 +24,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     start,
                     end,
                     inclusive,
-                    span: _,
+                    span,
                 } = index
                 {
-                    let obj_val = self.lower_slice_expr(object, start, end, *inclusive);
+                    let obj_val = self.lower_slice_expr(object, start, end, *inclusive, *span);
                     let slice_ty = self
                         .current_block_data
                         .value_types
@@ -36,7 +36,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         .expect("lower_index_base_len: base value has no known type");
                     (obj_val, slice_ty)
                 } else {
-                    self.lower_index_addr(object, index)
+                    self.lower_index_addr(object, index, *span)
                 }
             }
 
@@ -57,7 +57,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             } => {
                 let ptr = match self.narrowed_field_value(inner) {
                     Some(v) => v,
-                    None => self.lower_expr(inner),
+                    None => self.lower_expr(inner, *span),
                 };
                 let pointee_ty = match self.current_block_data.value_types.get(&ptr).cloned() {
                     Some(SsaType::Pointer(_, inner_ty)) | Some(SsaType::Owned(inner_ty)) => {
@@ -81,17 +81,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         if !self.promoted_to_stack.contains(name) {
                             if let Some(ty) = self.current_block_data.value_types.get(&cur).cloned()
                             {
-                                let already_addressable = matches!(
-                                    ty,
-                                    SsaType::Pointer(_, _)
-                                        | SsaType::User(_, _, _)
-                                        | SsaType::Enum { .. }
-                                        | SsaType::Slice(_)
-                                        | SsaType::Owned(_)
-                                        | SsaType::Tuple(_)
-                                        | SsaType::Array(_, _)
-                                );
-                                if !already_addressable {
+                                if ty.is_stored_inline() {
+                                    return (cur, ty);
+                                }
+                                if !matches!(ty, SsaType::Pointer(_, _)) {
                                     let slot = self.current_block_data.fresh_value();
                                     self.emit(Instruction::StackAlloc {
                                         dest: slot,
@@ -118,7 +111,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     }
                 }
 
-                let val = self.lower_expr(other);
+                let val = self.lower_expr(other, *span);
                 self.adopt_call_temp(other, val);
                 match self.current_block_data.value_types.get(&val).cloned() {
                     Some(SsaType::Pointer(_, inner_ty)) => (val, *inner_ty),
@@ -129,8 +122,45 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         | SsaType::Slice(_)
                         | SsaType::Owned(_)
                         | SsaType::Tuple(_)
-                        | SsaType::Array(_, _)),
-                    ) => (val, ty),
+                        | SsaType::Array(_, _)
+                        | SsaType::String
+                        | SsaType::Char
+                        | SsaType::Bool
+                        | SsaType::I8
+                        | SsaType::I16
+                        | SsaType::I32
+                        | SsaType::I64
+                        | SsaType::I128
+                        | SsaType::Isize
+                        | SsaType::U8
+                        | SsaType::U16
+                        | SsaType::U32
+                        | SsaType::U64
+                        | SsaType::U128
+                        | SsaType::Usize
+                        | SsaType::F32
+                        | SsaType::F64
+                        | SsaType::Nullable(_)),
+                    ) => {
+                        let slot = self.current_block_data.fresh_value();
+                        self.emit(Instruction::StackAlloc {
+                            dest: slot,
+                            ty: ty.clone(),
+                            count: 1,
+                        });
+                        self.current_block_data.value_types.insert(
+                            slot,
+                            SsaType::Pointer(
+                                ir::ssa_ir::SsaPointerKind::UnsafeMut,
+                                Box::new(ty.clone()),
+                            ),
+                        );
+                        self.emit(Instruction::Store {
+                            ptr: Operand::Value(slot),
+                            value: Operand::Value(val),
+                        });
+                        (slot, ty)
+                    }
 
                     Some(ty) => panic!(
                         "[lower_place_addr] cannot take address of a non-pointer-backed value of type {:?}, \
@@ -197,7 +227,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         field: StrId,
         span: &SourceSpan<'a>,
     ) -> (Value, SsaType) {
-        let tp = self.begin_temp_place(object, field, false);
+        let tp = self.begin_temp_place(object, field, false, *span);
         let r = self.lower_field_addr_inner(object, field, span);
         if let Some(tp) = tp {
             self.end_temp_place(tp, false);
@@ -211,8 +241,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         field: StrId,
         span: &SourceSpan<'a>,
     ) -> (Value, SsaType) {
-        let obj_val = self.lower_expr_as_receiver(object);
-        let obj_val = self.auto_unwrap_receiver(obj_val);
+        let obj_val = self.lower_expr_as_receiver(object, *span);
+        let obj_val = self.auto_unwrap_receiver(obj_val, *span);
 
         let obj_ty = self.current_block_data.value_types.get(&obj_val).cloned();
         if let Some(ty) = &obj_ty {

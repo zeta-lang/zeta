@@ -6,10 +6,7 @@ use ir::{
     ssa_ir::{Instruction, Operand, SsaType, Value},
 };
 
-use crate::{
-    midend::ir::mir_lowering::{FunctionLowerer, lowerer::FieldInitVal},
-    optimized_string_buffering,
-};
+use crate::midend::ir::mir_lowering::{FunctionLowerer, lowerer::FieldInitVal};
 
 impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     pub(crate) fn try_lower_bare_enum_variant(
@@ -18,13 +15,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         variant: &StrId,
     ) -> Option<Value> {
         let hir_enum = self.enums.get(enum_name).or_else(|| {
-            let base_str = self.context.resolve_string(enum_name);
             let candidates: Vec<&HirEnum> = self
                 .enums
                 .values()
-                .filter(|e| {
-                    e.name.as_str() == base_str && e.variants.iter().any(|v| v.name == *variant)
-                })
+                .filter(|e| e.name == enum_name && e.variants.iter().any(|v| v.name == *variant))
                 .collect();
             if candidates.len() == 1 {
                 Some(candidates[0])
@@ -81,7 +75,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         let mut inits = Vec::with_capacity(args.len());
         for (arg, fty) in args.iter().zip(field_tys.iter()) {
-            inits.push(self.lower_init_operand(arg, fty));
+            inits.push(self.lower_init_operand(arg, fty, *span));
         }
 
         let tag_v = self.current_block_data.fresh_value();
@@ -120,27 +114,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         });
 
         for ((init, fty), off) in inits.into_iter().zip(field_tys.iter()).zip(offsets.iter()) {
-            self.store_init(obj, 8 + off, fty, init);
+            self.store_init(obj, 8 + off, fty, init, *span);
         }
 
         obj
-    }
-
-    pub(crate) fn store_vtable_if_any(&mut self, obj: Value, struct_name: StrId) {
-        let Some(vslots) = self.struct_vtable_slots.get(&struct_name) else {
-            return;
-        };
-        if vslots.is_empty() {
-            return;
-        }
-
-        let vtable_name =
-            optimized_string_buffering::make_vtable_name(struct_name, self.context.clone());
-        self.emit(Instruction::StoreField {
-            base: Operand::Value(obj),
-            offset: 0usize,
-            value: Operand::GlobalRef(vtable_name),
-        });
     }
 
     pub(crate) fn lower_struct_init(
@@ -187,7 +164,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             if Self::is_move_by_value(&field_ty) {
                 self.record_arg_move(&arg.value);
             }
-            let init = self.lower_init_operand(&arg.value, &field_ty);
+            let init = self.lower_init_operand(&arg.value, &field_ty, span);
             inits.push((arg.name, field_ty, is_ref_field, init));
         }
 
@@ -213,13 +190,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 FieldInitVal::Val(v) if is_ref_field => {
                     // v is already an address (aggregates are represented by their address).
                     // Store it as a pointer word
-                    self.store_ref_field_value(obj, offset, v)
+                    self.store_ref_field_value(obj, offset, v, span)
                 }
-                other => self.store_init(obj, offset, &fty, other),
+                other => self.store_init(obj, offset, &fty, other, span),
             }
         }
 
-        self.store_vtable_if_any(obj, struct_name);
         obj
     }
 

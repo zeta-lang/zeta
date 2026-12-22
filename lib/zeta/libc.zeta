@@ -1,81 +1,81 @@
 package zeta::libc;
 
-public type Pthread = usize;
+public Pthread :: usize;
 
-public struct PthreadAttr {
+public PthreadAttr :: struct {
     public opaque: [128]u8,
-}
+};
 
 // 8-byte aligned and 64 bytes, big enough for pthread_mutex_t on glibc (40)
 // and Darwin (64). Using u64 words gives the alignment that [N]u8 would not.
-public struct PthreadMutex {
+public PthreadMutex :: struct {
     public opaque: [8]u64,
-}
+};
 
-public struct PthreadMutexAttr {
+public PthreadMutexAttr :: struct {
     public opaque: [8]u64,
-}
+};
 
-public unsafe extern "C" func pthread_mutex_init(
+public pthread_mutex_init :: unsafe extern "C" func(
     mutex: [*]mut PthreadMutex,
     attr: [*]const PthreadMutexAttr,
 ): i32;
 
-public unsafe extern "C" func pthread_mutex_destroy(mutex: [*]mut PthreadMutex): i32;
+public pthread_mutex_destroy :: unsafe extern "C" func(mutex: [*]mut PthreadMutex): i32;
 
-public unsafe extern "C" func pthread_mutex_lock(mutex: [*]mut PthreadMutex): i32;
+public pthread_mutex_lock :: unsafe extern "C" func(mutex: [*]mut PthreadMutex): i32;
 
-public unsafe extern "C" func pthread_mutex_trylock(mutex: [*]mut PthreadMutex): i32;
+public pthread_mutex_trylock :: unsafe extern "C" func(mutex: [*]mut PthreadMutex): i32;
 
-public unsafe extern "C" func pthread_mutex_unlock(mutex: [*]mut PthreadMutex): i32;
+public pthread_mutex_unlock :: unsafe extern "C" func(mutex: [*]mut PthreadMutex): i32;
 
-public unsafe extern "C" func pthread_create(
+public pthread_create :: unsafe extern "C" func(
     thread: [*]mut Pthread,
     attr: [*]const PthreadAttr,
     start_routine: [*]const void,
     arg: [*]mut void,
 ): i32;
 
-public unsafe extern "C" func pthread_join(
+public pthread_join :: unsafe extern "C" func(
     thread: Pthread,
     retval: [*]mut [*]mut void
 ): i32;
 
-public unsafe extern "C" func pthread_detach(thread: Pthread): i32;
+public pthread_detach :: unsafe extern "C" func(thread: Pthread): i32;
 
-public unsafe extern "C" func pthread_self(): Pthread;
+public pthread_self :: unsafe extern "C" func(): Pthread;
 
-public unsafe extern "C" func pthread_equal(lhs: Pthread, rhs: Pthread): i32;
+public pthread_equal :: unsafe extern "C" func(lhs: Pthread, rhs: Pthread): i32;
 
-public unsafe extern "C" func sched_yield(): i32;
+public sched_yield :: unsafe extern "C" func(): i32;
 
-public unsafe extern "C" func malloc(size: usize): [*]mut void;
-public unsafe extern "C" func free(ptr: [*]mut void);
-public unsafe extern "C" func calloc(count: usize, size: usize): [*]mut void;
-public unsafe extern "C" func realloc(ptr: [*]mut void, size: usize): [*]mut void;
-public unsafe extern "C" func memset(
+public malloc :: unsafe extern "C" func(size: usize): [*]mut void;
+public free :: unsafe extern "C" func(ptr: [*]mut void);
+public calloc :: unsafe extern "C" func(count: usize, size: usize): [*]mut void;
+public realloc :: unsafe extern "C" func(ptr: [*]mut void, size: usize): [*]mut void;
+public memset :: unsafe extern "C" func(
     ptr: [*]mut void,
     value: i32,
     size: usize
 ): [*]mut void;
 
-public unsafe extern "C" func open(path: [*]const u8, flags: i32, mode: i32): i32;
-public unsafe extern "C" func close(fd: i32): i32;
-public unsafe extern "C" func read(fd: i32, buf: [*]mut void, count: usize): isize;
-public unsafe extern "C" func write(fd: i32, buf: [*]const void, count: usize): isize;
-public unsafe extern "C" func abort(): never;
+public open :: unsafe extern "C" func(path: [*]const u8, flags: i32, mode: i32): i32;
+public close :: unsafe extern "C" func(fd: i32): i32;
+public read :: unsafe extern "C" func(fd: i32, buf: [*]mut void, count: usize): isize;
+public write :: unsafe extern "C" func(fd: i32, buf: [*]const void, count: usize): isize;
+public abort :: unsafe extern "C" func(): never;
 
 // glibc/musl expose errno through this on Linux; per-platform __error() on
 // Darwin/BSD would need a separate extern name behind a platform cfg later.
-public unsafe extern "C" func __errno_location(): [*]mut i32;
+public __errno_location :: unsafe extern "C" func(): [*]mut i32;
 
-public unsafe extern "C" func getrandom(
+public getrandom :: unsafe extern "C" func(
     buf: [*]mut void,
     buflen: usize,
     flags: u32
 ): isize;
 
-public unsafe extern "C" func strlen(s: [*]const u8): usize;
+public strlen :: unsafe extern "C" func(s: [*]const u8): usize;
 
 // Returns null if the variable is not set.
-public unsafe extern "C" func getenv(name: [*]const u8): ?[*]const u8;
+public getenv :: unsafe extern "C" func(name: [*]const u8): ?[*]const u8;

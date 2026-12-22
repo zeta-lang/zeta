@@ -3,11 +3,11 @@ package zeta::to_string;
 import zeta::string.String;
 import zeta::utils::mallocator.Mallocator;
 
-public interface ToString {
-    func to_string(&this): String<Mallocator>;
-}
+public ToString :: interface {
+    to_string :: func(&this): String<Mallocator>;
+};
 
-public func u64_to_string(value: u64): String<Mallocator> {
+public u64_to_string :: func(value: u64): String<Mallocator> {
     let mut s: String<Mallocator> = String.new();
 
     if (value == 0) {
@@ -29,9 +29,9 @@ public func u64_to_string(value: u64): String<Mallocator> {
         divisor /= 10;
     }
     return s;
-}
+};
 
-public func i64_to_string(value: i64): String<Mallocator> {
+public i64_to_string :: func(value: i64): String<Mallocator> {
     if (value >= 0) {
         return u64_to_string(value as u64);
     }
@@ -42,10 +42,10 @@ public func i64_to_string(value: i64): String<Mallocator> {
     let digits: String<Mallocator> = u64_to_string(magnitude);
     s.push_str(digits.as_str());
     return s;
-}
+};
 
 /// Zero-padded decimal, at least `width` digits.
-public func padded_u64(value: u64, width: usize): String<Mallocator> {
+public padded_u64 :: func(value: u64, width: usize): String<Mallocator> {
     let digits: String<Mallocator> = u64_to_string(value);
     let mut s: String<Mallocator> = String.new();
     let mut i: usize = digits.len();
@@ -55,27 +55,27 @@ public func padded_u64(value: u64, width: usize): String<Mallocator> {
     }
     s.push_str(digits.as_str());
     return s;
-}
+};
 
-impl u8 by ToString    { func to_string(&this): String<Mallocator> { return u64_to_string(*this as u64); } }
-impl u16 by ToString   { func to_string(&this): String<Mallocator> { return u64_to_string(*this as u64); } }
-impl u32 by ToString   { func to_string(&this): String<Mallocator> { return u64_to_string(*this as u64); } }
-impl u64 by ToString   { func to_string(&this): String<Mallocator> { return u64_to_string(*this); } }
-impl usize by ToString { func to_string(&this): String<Mallocator> { return u64_to_string(*this as u64); } }
-impl i8 by ToString    { func to_string(&this): String<Mallocator> { return i64_to_string(*this as i64); } }
-impl i16 by ToString   { func to_string(&this): String<Mallocator> { return i64_to_string(*this as i64); } }
-impl i32 by ToString   { func to_string(&this): String<Mallocator> { return i64_to_string(*this as i64); } }
-impl i64 by ToString   { func to_string(&this): String<Mallocator> { return i64_to_string(*this); } }
-impl isize by ToString { func to_string(&this): String<Mallocator> { return i64_to_string(*this as i64); } }
+impl u8 by ToString    { to_string :: func(&this): String<Mallocator> { return u64_to_string(*this as u64); } }
+impl u16 by ToString   { to_string :: func(&this): String<Mallocator> { return u64_to_string(*this as u64); } }
+impl u32 by ToString   { to_string :: func(&this): String<Mallocator> { return u64_to_string(*this as u64); } }
+impl u64 by ToString   { to_string :: func(&this): String<Mallocator> { return u64_to_string(*this); } }
+impl usize by ToString { to_string :: func(&this): String<Mallocator> { return u64_to_string(*this as u64); } }
+impl i8 by ToString    { to_string :: func(&this): String<Mallocator> { return i64_to_string(*this as i64); } }
+impl i16 by ToString   { to_string :: func(&this): String<Mallocator> { return i64_to_string(*this as i64); } }
+impl i32 by ToString   { to_string :: func(&this): String<Mallocator> { return i64_to_string(*this as i64); } }
+impl i64 by ToString   { to_string :: func(&this): String<Mallocator> { return i64_to_string(*this); } }
+impl isize by ToString { to_string :: func(&this): String<Mallocator> { return i64_to_string(*this as i64); } }
 
 impl bool by ToString {
-    func to_string(&this): String<Mallocator> {
+    to_string :: func(&this): String<Mallocator> {
         if (*this) { return String.from("true"); }
         return String.from("false");
     }
 }
 
-public func f64_to_string(value: f64): String<Mallocator> {
+public f64_to_string :: func(value: f64): String<Mallocator> {
     if (value != value) { return String.from("NaN"); }
     if (value > 1.7976931348623157e308) { return String.from("inf"); }
     if (value < -1.7976931348623157e308) { return String.from("-inf"); }
@@ -98,7 +98,7 @@ public func f64_to_string(value: f64): String<Mallocator> {
     let frac_s: String<Mallocator> = padded_u64(frac_part, 6);
     s.push_str(frac_s.as_str());
     return s;
-}
+};
 
-impl f64 by ToString { func to_string(&this): String<Mallocator> { return f64_to_string(*this); } }
-impl f32 by ToString { func to_string(&this): String<Mallocator> { return f64_to_string(*this as f64); } }
+impl f64 by ToString { to_string :: func(&this): String<Mallocator> { return f64_to_string(*this); } }
+impl f32 by ToString { to_string :: func(&this): String<Mallocator> { return f64_to_string(*this as f64); } }

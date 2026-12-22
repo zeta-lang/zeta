@@ -1,9 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
-
-use ir::hir::JoinStr;
+use std::sync::{Arc, RwLock};
 
 use crate::borrow_lifetime::{BorrowObligation, CalleeConcurrency};
 use crate::borrowck::hir_visit::{HirVisitor, walk_expr};
@@ -16,15 +14,18 @@ use crate::move_state::MoveState;
 use crate::naming::type_to_string;
 use crate::type_context::TypeContext;
 use crate::{closures, statics};
-use codex_dependency_graph::DepGraph;
+
+use codex_dependency_graph::incremental::GraphDb;
+use codex_dependency_graph::scope::FunctionScope;
 use ir::analysis_context::CopyAnalysisCtx;
 use ir::ast::FuncSafety;
-use ir::attributes::{self, Arity, AttrTable};
+use ir::attributes::{self, Arity, AttrTable, AttrTarget, KnownKind};
 use ir::auto_imports::AutoImportRegistry;
 use ir::borrow_checker::{BorrowChecker, LoanId, PlaceId, ProvenanceId, ReadTemplate, RefTemplate};
 use ir::errors::type_error::{
     TypeCheckResult, TypeError, TypeErrorKind, TypeWarning, TypeWarningKind,
 };
+use ir::graph_ids::{ItemKey, ModuleId};
 use ir::hir::{
     Hir, HirExpr, HirFunc, HirGeneric, HirModule, HirParam, HirStmt, HirType, HirTypeKind, RefKind,
     StrId, ThisPassingKind, Visibility,
@@ -32,7 +33,7 @@ use ir::hir::{
 use ir::ir_hasher::{FxHashMap, HashSet};
 use ir::nll_cfg::{Cfg, CfgBuilder, PointId};
 use ir::span::SourceSpan;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
 
 pub const SLICE_PRIMITIVES: &[&str] = &["write_uninit", "write_uninit_all", "get_unchecked"];
@@ -49,8 +50,8 @@ impl AssignedVars {
         }
     }
 
-    fn root_ident(e: &HirExpr<'_, '_>) -> Option<StrId> {
-        match e {
+    fn root_ident(expr: &HirExpr<'_, '_>) -> Option<StrId> {
+        match expr {
             HirExpr::Ident(n, _) => Some(*n),
             HirExpr::FieldAccess { object, .. }
             | HirExpr::Get { object, .. }
@@ -63,10 +64,11 @@ impl AssignedVars {
 impl<'a, 'bump> HirVisitor<'a, 'bump> for AssignedVars {
     fn visit_expr(&mut self, expr: &HirExpr<'a, 'bump>) {
         match expr {
-            HirExpr::Assignment { target, .. } => {
-                if let HirExpr::Ident(n, _) = target {
-                    self.add(*n);
-                }
+            HirExpr::Assignment {
+                target: HirExpr::Ident(n, _),
+                ..
+            } => {
+                self.add(*n);
             }
             HirExpr::Ref {
                 expr: inner,
@@ -78,6 +80,24 @@ impl<'a, 'bump> HirVisitor<'a, 'bump> for AssignedVars {
                 }
             }
             _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
+#[derive(Default)]
+struct LambdaFinder {
+    found: bool,
+}
+
+impl<'a, 'bump> HirVisitor<'a, 'bump> for LambdaFinder {
+    fn visit_expr(&mut self, expr: &HirExpr<'a, 'bump>) {
+        if self.found {
+            return;
+        }
+        if matches!(expr, HirExpr::Lambda { .. }) {
+            self.found = true;
+            return;
         }
         walk_expr(self, expr);
     }
@@ -104,36 +124,28 @@ impl Liveness {
         let b = b as usize;
         self.live
             .get(p.0 as usize * self.words + b / 64)
-            .map_or(false, |w| w & (1u64 << (b % 64)) != 0)
+            .is_some_and(|w| w & (1u64 << (b % 64)) != 0)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalSymbolId(pub u32);
 
-/// One `unsafe impl<...> Target<...> by Send/Sync`, as written.
-///
-/// `unsafe impl<T: Send> Vec<T> by Send {}` is
-/// `generics = [(T, ["Send"])]`, `target_args = [Generic(T)]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplCondition<'a, 'bump> {
-    /// The impl's own generic parameters and the names of their bounds.
     pub generics: Vec<(StrId, Vec<StrId>)>,
-    /// The type arguments of the impl target, in order.
-    pub target_args: Vec<HirType<'a, 'bump>>,
+    pub target_generic_args: Vec<HirType<'a, 'bump>>,
 }
 
 /// One recorded use or declaration of a symbol, for the language server.
 #[derive(Clone, Copy, Debug)]
 pub struct Occurrence<'a, 'bump> {
     pub span: SourceSpan<'a>,
-    /// Text as written in the source. Rename and semantic tokens compare against this.
+    /// Text as written in the source.
     pub name: StrId,
-    /// Canonical HIR (mangled) name: the key into the context's struct / enum /
-    /// interface / function tables. Equal to `name` for locals and fields.
-    pub hir_name: StrId,
+    pub mangled_name: StrId,
     pub ty: HirType<'a, 'bump>,
-    pub module_idx: usize,
+    pub module_idx: ModuleId,
     pub symbol: SymbolId,
     pub is_decl: bool,
 }
@@ -155,30 +167,22 @@ pub enum SymbolId {
         enum_name: StrId,
         variant_name: StrId,
     },
-    /// top-level declaration, same coordinate DepGraph already uses.
-    Item {
-        module_idx: usize,
-        item_idx: usize,
-        tag: &'static str,
-    },
-    Method {
-        module_idx: usize,
-        item_idx: usize,
-        method_idx: usize,
-    },
+    /// top-level declaration, identified by the dependency graph's `ItemKey`.
+    Item(ItemKey),
+    Method(ItemKey),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum InvalidationCause {
-    Reallocated(StrId), // callee that may reallocate
-    Dropped(StrId),     // type whose Drop ran (e.g. MutexGuard)
+    /// Callee that may reallocate
+    Reallocated(StrId),
+    /// Type whose Drop ran (e.g. MutexGuard)
+    Dropped(StrId),
 }
 
 pub type NonNullMap = FxHashMap<StrId, HashSet<Vec<StrId>>>;
-/// Copy-on-write: cloning is O(1); mutate through `Rc::make_mut`.
 pub type NonNullState = Rc<NonNullMap>;
 
-/// Copy-on-write like `NonNullState`.
 pub type InvalidationMap = FxHashMap<ProvenanceId, InvalidationCause>;
 
 #[derive(Clone, Copy)]
@@ -187,7 +191,16 @@ pub struct ConstDecl<'a, 'bump> {
     pub value: HirExpr<'a, 'bump>,
     pub visibility: Visibility,
     pub name: StrId,
-    pub declaring_module_idx: usize,
+    pub declaring_module_idx: ModuleId,
+}
+
+/// What one function reported in [`TypeChecker::check_module_functions`].
+pub struct CheckedFunction<'a> {
+    /// `None` if the graph has no key for it.
+    pub key: Option<ItemKey>,
+    /// Where the function was when it was checked.
+    pub span: SourceSpan<'a>,
+    pub errors: Vec<TypeError<'a>>,
 }
 
 pub struct TypeChecker<'a, 'bump> {
@@ -205,10 +218,10 @@ pub struct TypeChecker<'a, 'bump> {
     pub(crate) write_templates: FxHashMap<StrId, Vec<bool>>,
     pub(crate) next_symbol_id: u32,
     pub(crate) occurrences: Vec<Occurrence<'a, 'bump>>,
-    pub(crate) imports_by_module: FxHashMap<usize, ModuleImports>,
-    pub(crate) functions_by_module: FxHashMap<usize, HashSet<StrId>>,
-    pub(crate) structs_by_module: FxHashMap<usize, HashSet<StrId>>,
-    pub(crate) enums_by_module: FxHashMap<usize, HashSet<StrId>>,
+    pub(crate) imports_by_module: FxHashMap<ModuleId, ModuleImports>,
+    pub(crate) functions_by_module: FxHashMap<ModuleId, HashSet<StrId>>,
+    pub(crate) structs_by_module: FxHashMap<ModuleId, HashSet<StrId>>,
+    pub(crate) enums_by_module: FxHashMap<ModuleId, HashSet<StrId>>,
     pub(crate) generic_instance_args: FxHashMap<usize, Vec<HirType<'a, 'bump>>>,
     pub(crate) loan_owners: FxHashMap<LoanId, StrId>,
     pub(crate) local_provenance_place: FxHashMap<StrId, PlaceId>,
@@ -251,10 +264,11 @@ pub struct TypeChecker<'a, 'bump> {
     pub(crate) current_fn_bounds: FxHashMap<StrId, Vec<String>>,
     pub(crate) obligation_branches: Vec<usize>,
     pub(crate) generic_bounds: FxHashMap<StrId, Vec<String>>,
-    pub(crate) module_consts: FxHashMap<usize, FxHashMap<StrId, ConstDecl<'a, 'bump>>>,
+    pub(crate) module_consts: FxHashMap<ModuleId, FxHashMap<StrId, ConstDecl<'a, 'bump>>>,
     pub(crate) const_locals: FxHashMap<StrId, i64>,
     pub(crate) const_symbols: FxHashMap<SymbolId, i64>,
-    pub(crate) module_statics: FxHashMap<usize, FxHashMap<StrId, statics::StaticDecl<'a, 'bump>>>,
+    pub(crate) module_statics:
+        FxHashMap<ModuleId, FxHashMap<StrId, statics::StaticDecl<'a, 'bump>>>,
     pub(crate) static_symbols: FxHashMap<SymbolId, StrId>,
     pub(crate) static_summaries: FxHashMap<StrId, statics::StaticSummary>,
     pub(crate) cur_statics: Vec<StrId>,
@@ -299,15 +313,16 @@ pub struct TypeChecker<'a, 'bump> {
 
 impl<'a, 'bump> TypeChecker<'a, 'bump> {
     pub fn new(
-        dep_graph: &'a RefCell<DepGraph>,
-        bump: &'bump GrowableBump<'bump>,
+        dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
         copy_analysis: Rc<RefCell<CopyAnalysisCtx<'a, 'bump>>>,
         string_pool: Arc<StringPool>,
         auto_imports: Rc<RefCell<AutoImportRegistry>>,
+        known: Arc<RwLock<FxHashMap<(KnownKind, StrId), AttrTarget>>>,
     ) -> Self {
         Self {
             this_id: StrId::from_static("this"),
-            context: TypeContext::new(dep_graph, bump, string_pool),
+            context: TypeContext::new(dep_graph, bump, string_pool, known),
             errors: Vec::new(),
             warnings: Vec::new(),
             current_span: SourceSpan::default(),
@@ -409,16 +424,12 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.uninit_backfill.get(&Self::expr_key(expr)).copied()
     }
 
-    fn resolve_item(
-        &self,
-        module_idx: usize,
-        name: StrId,
-        hir_name: StrId,
-    ) -> Option<(usize, usize, &'static str)> {
-        let dg = self.context.dep_graph.borrow();
-        dg.resolve_item_in_module(module_idx, hir_name).or_else(|| {
+    fn resolve_item(&self, module_idx: ModuleId, name: StrId, hir_name: StrId) -> Option<ItemKey> {
+        let db = self.context.dep_graph.borrow();
+        let dg = db.get_graph();
+        dg.resolve_any_item_in_module(module_idx, name).or_else(|| {
             if hir_name != name {
-                dg.resolve_item_in_module(module_idx, name)
+                dg.resolve_any_item_in_module(module_idx, hir_name)
             } else {
                 None
             }
@@ -431,23 +442,18 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         name: StrId,
         hir_name: StrId,
         ty: HirType<'a, 'bump>,
-        declaring_module_idx: usize,
+        declaring_module_idx: ModuleId,
     ) {
-        let Some((m, item_idx, tag)) = self.resolve_item(declaring_module_idx, name, hir_name)
-        else {
+        let Some(key) = self.resolve_item(declaring_module_idx, name, hir_name) else {
             return;
         };
         self.occurrences.push(Occurrence {
             span,
             name,
-            hir_name,
+            mangled_name: hir_name,
             ty,
             module_idx: self.context.current_module_idx,
-            symbol: SymbolId::Item {
-                module_idx: m,
-                item_idx,
-                tag,
-            },
+            symbol: SymbolId::Item(key),
             is_decl: false,
         });
     }
@@ -458,25 +464,21 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         name: StrId,
         hir_name: StrId,
         ty: HirType<'a, 'bump>,
-        module_idx: usize,
+        module_idx: ModuleId,
     ) {
         if span.line == 0 {
             return;
         }
-        let Some((m, item_idx, tag)) = self.resolve_item(module_idx, name, hir_name) else {
+        let Some(key) = self.resolve_item(module_idx, name, hir_name) else {
             return;
         };
         self.occurrences.push(Occurrence {
             span,
             name,
-            hir_name,
+            mangled_name: hir_name,
             ty,
             module_idx: self.context.current_module_idx,
-            symbol: SymbolId::Item {
-                module_idx: m,
-                item_idx,
-                tag,
-            },
+            symbol: SymbolId::Item(key),
             is_decl: true,
         });
     }
@@ -487,27 +489,18 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
         let ty = func.return_type.unwrap_or(HirType::void(func.name_span));
         let symbol: Option<SymbolId> = match func.impl_target {
-            Some(target) => {
-                self.resolve_method_sym(target, func.unmangled_name)
-                    .map(|(m, i, mi)| SymbolId::Method {
-                        module_idx: m,
-                        item_idx: i,
-                        method_idx: mi,
-                    })
-            }
+            Some(target) => self
+                .resolve_method_sym(target, func.unmangled_name)
+                .map(SymbolId::Method),
             None => self
                 .resolve_item(func.declaring_module_idx, func.unmangled_name, func.name)
-                .map(|(m, i, tag)| SymbolId::Item {
-                    module_idx: m,
-                    item_idx: i,
-                    tag,
-                }),
+                .map(SymbolId::Item),
         };
         let Some(symbol) = symbol else { return };
         self.occurrences.push(Occurrence {
             span: func.name_span,
             name: func.unmangled_name,
-            hir_name: func.name,
+            mangled_name: func.name,
             ty,
             module_idx: self.context.current_module_idx,
             symbol,
@@ -533,24 +526,34 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         span: SourceSpan<'a>,
         name: StrId,
         ty: HirType<'a, 'bump>,
-        declaring_module_idx: usize,
+        declaring_module_idx: ModuleId,
     ) {
         self.record_item_occurrence_named(span, name, name, ty, declaring_module_idx);
     }
 
-    fn resolve_method_sym(&self, target: StrId, name: StrId) -> Option<(usize, usize, usize)> {
-        let dg = self.context.dep_graph.borrow();
-        dg.resolve_method(target, name).or_else(|| {
-            let alt = self
-                .context
-                .get_interface(target)
-                .map(|i| i.unmangled_name)
-                .or_else(|| self.context.get_struct(target).map(|s| s.unmangled_name))
-                .or_else(|| self.context.get_enum(target).map(|e| e.unmangled_name))?;
-            (alt != target)
-                .then(|| dg.resolve_method(alt, name))
-                .flatten()
-        })
+    fn resolve_method_sym(&self, target: StrId, name: StrId) -> Option<ItemKey> {
+        let db = self.context.dep_graph.borrow();
+        let dg = db.get_graph();
+        if let Some((owner_mod, unmangled)) = self
+            .context
+            .struct_owner(target)
+            .zip(self.context.get_struct(target).map(|s| s.unmangled_name))
+            .or_else(|| {
+                self.context
+                    .enum_owner(target)
+                    .zip(self.context.get_enum(target).map(|e| e.unmangled_name))
+            })
+            .or_else(|| {
+                self.context
+                    .interface_owner(target)
+                    .zip(self.context.get_interface(target).map(|i| i.unmangled_name))
+            })
+            && let Some(owner_key) = dg.resolve_any_item_in_module(owner_mod, unmangled)
+            && let Some(method_key) = dg.resolve_method(owner_key, name)
+        {
+            return Some(method_key);
+        }
+        None
     }
 
     pub fn record_method_occurrence(
@@ -560,21 +563,16 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         ty: HirType<'a, 'bump>,
         target_type: StrId,
     ) {
-        let Some((module_idx, item_idx, method_idx)) = self.resolve_method_sym(target_type, name)
-        else {
+        let Some(key) = self.resolve_method_sym(target_type, name) else {
             return;
         };
         self.occurrences.push(Occurrence {
             span,
             name,
-            hir_name: name,
+            mangled_name: name,
             ty,
             module_idx: self.context.current_module_idx,
-            symbol: SymbolId::Method {
-                module_idx,
-                item_idx,
-                method_idx,
-            },
+            symbol: SymbolId::Method(key),
             is_decl: false,
         });
     }
@@ -690,8 +688,29 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
     }
 
+    /// Type-system errors already reported by `codex_dependency_graph::analysis::analyze`.
+    /// `sentinel-typechecker` suppresses emitting duplicates of these while preserving
+    /// flow-sensitive, borrow, move, initialization, visibility, unsafe, and contract checks.
+    fn is_covered_by_graph_analysis(kind: &TypeErrorKind) -> bool {
+        matches!(
+            kind,
+            TypeErrorKind::TypeMismatch { .. }
+                | TypeErrorKind::UndefinedVariable(_)
+                | TypeErrorKind::UndefinedType(_)
+                | TypeErrorKind::UndefinedFunction(_)
+                | TypeErrorKind::UndefinedFunctionWithSuggestion { .. }
+                | TypeErrorKind::InvalidBinaryOp { .. }
+                | TypeErrorKind::InvalidUnaryOp { .. }
+                | TypeErrorKind::FieldNotFound { .. }
+                | TypeErrorKind::MethodNotFound { .. }
+                | TypeErrorKind::InvalidFunctionCall { .. }
+                | TypeErrorKind::InvalidReturnType { .. }
+                | TypeErrorKind::TypeCannotBeInferred
+        )
+    }
+
     pub fn record(&mut self, kind: TypeErrorKind) {
-        if self.suppress_errors {
+        if self.suppress_errors || Self::is_covered_by_graph_analysis(&kind) {
             return;
         }
         self.errors.push(kind.at(self.current_span));
@@ -701,7 +720,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         match result {
             Ok(v) => v,
             Err(e) => {
-                if !self.suppress_errors {
+                if !self.suppress_errors && !Self::is_covered_by_graph_analysis(&e.kind) {
                     self.errors.push(e);
                 }
                 fallback
@@ -716,7 +735,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.suppress_errors = prev;
     }
 
-    pub fn register_module(&mut self, module: &HirModule<'a, 'bump>, module_idx: usize) {
+    pub fn register_module(&mut self, module: &HirModule<'a, 'bump>, module_idx: ModuleId) {
         let prev_module_idx = self.context.current_module_idx;
         self.context.current_module_idx = module_idx;
 
@@ -732,9 +751,12 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
         for item in module.items {
             match item {
+                Hir::Interface(i) => {
+                    self.context.add_interface(module_idx, i.name, **i);
+                }
                 Hir::Struct(s) => {
                     let name = s.name.to_string();
-                    self.context.add_struct(module_idx, name.clone(), **s);
+                    self.context.add_struct(module_idx, name, **s);
                     self.structs_by_module
                         .entry(module_idx)
                         .or_default()
@@ -763,6 +785,19 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 }) => {
                     self.register_static(module_idx, *name, *ty, value, *visibility, *span);
                 }
+                Hir::Enum(e) => {
+                    self.context.add_enum(module_idx, e.name, **e);
+                    self.enums_by_module
+                        .entry(module_idx)
+                        .or_default()
+                        .insert(e.name);
+                }
+                _ => {}
+            }
+        }
+
+        for item in module.items {
+            match item {
                 Hir::Impl(i) => {
                     let target = i.target;
 
@@ -830,16 +865,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                             .add_struct_interface(&target, interface.to_string());
                     }
                 }
-                Hir::Interface(i) => {
-                    self.context.add_interface(module_idx, i.name, **i);
-                }
-                Hir::Enum(e) => {
-                    self.context.add_enum(module_idx, e.name, **e);
-                    self.enums_by_module
-                        .entry(module_idx)
-                        .or_default()
-                        .insert(e.name);
-                }
                 Hir::Func(f) => {
                     self.register_callee_concurrency(f);
                     if self
@@ -895,13 +920,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 .context
                 .dep_graph
                 .borrow()
+                .get_graph()
                 .resolve_module_path(import_path.path)
             else {
-                let path_str = import_path.path.join("::");
-                self.record(TypeErrorKind::Generic(format!(
-                    "cannot resolve imported module `{}`",
-                    path_str
-                )));
                 continue;
             };
             match import_path.member {
@@ -910,7 +931,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         .context
                         .dep_graph
                         .borrow()
-                        .canonical_member_module(target_module, name);
+                        .get_graph()
+                        .canonical_member_module(target_module, name)
+                        .unwrap_or(target_module);
                     imports.named.insert(name, real_module);
                 }
                 None => {
@@ -922,7 +945,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             }
         }
 
-        let mut alias_targets: FxHashMap<StrId, usize> = FxHashMap::default();
+        let mut alias_targets: FxHashMap<StrId, ModuleId> = FxHashMap::default();
 
         let static_auto_paths: Vec<Vec<StrId>> = self
             .auto_imports
@@ -930,13 +953,19 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             .paths()
             .map(|p| p.iter().map(|s| StrId::from_static(s)).collect())
             .collect();
-        let impl_auto_paths = self.context.dep_graph.borrow().auto_import_packages();
+        let impl_auto_paths = self
+            .context
+            .dep_graph
+            .borrow()
+            .get_graph()
+            .get_auto_import_packages();
 
         for segments in static_auto_paths.into_iter().chain(impl_auto_paths) {
             let Some(target_module) = self
                 .context
                 .dep_graph
                 .borrow()
+                .get_graph()
                 .resolve_module_path(segments.as_slice())
             else {
                 continue;
@@ -948,17 +977,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             if let Some(&last) = segments.last() {
                 match alias_targets.get(&last) {
                     Some(&existing) if existing != target_module => {
-                        let existing_pkg = self
-                            .context
-                            .dep_graph
-                            .borrow()
-                            .get_module_package(existing)
+                        let db = self.context.dep_graph.borrow();
+                        let dg = db.get_graph();
+                        let existing_pkg = dg
+                            .get_module_package(existing, &self.context.string_pool)
                             .unwrap_or_default();
-                        let new_pkg = self
-                            .context
-                            .dep_graph
-                            .borrow()
-                            .get_module_package(target_module)
+                        let new_pkg = dg
+                            .get_module_package(target_module, &self.context.string_pool)
                             .unwrap_or_default();
                         if self.suppress_errors {
                             continue;
@@ -983,7 +1008,62 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.context.current_module_idx = prev_module_idx;
     }
 
-    pub fn check_module_body(&mut self, module: &HirModule<'a, 'bump>, module_idx: usize) {
+    /// The graph key of a function, as used by [`FunctionScope`].
+    pub fn function_key(&self, func: &HirFunc<'a, 'bump>) -> Option<ItemKey> {
+        match func.impl_target {
+            Some(target) => self.resolve_method_sym(target, func.unmangled_name),
+            None => self.resolve_item(func.declaring_module_idx, func.unmangled_name, func.name),
+        }
+    }
+
+    /// The functions of `module` that contain a lambda. Checking one records
+    /// its closures in [`Self::closure_table`], which hoisting needs, so these
+    /// are the ones that cannot be skipped on the strength of an earlier run.
+    pub fn functions_with_lambdas(&self, module: &HirModule<'a, 'bump>) -> HashSet<ItemKey> {
+        let mut out = HashSet::default();
+        let mut visit = |f: &HirFunc<'a, 'bump>| {
+            let Some(body) = f.body else { return };
+            let mut finder = LambdaFinder::default();
+            finder.visit_stmt(&body);
+            if finder.found
+                && let Some(key) = self.function_key(f)
+            {
+                out.insert(key);
+            }
+        };
+        for item in module.items {
+            match item {
+                Hir::Func(f) => visit(f),
+                Hir::Impl(i) => {
+                    for f in i.methods.unwrap_or(&[]) {
+                        visit(f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn check_module_body(&mut self, module: &HirModule<'a, 'bump>, module_idx: ModuleId) {
+        for checked in self.check_module_functions(module, module_idx, None) {
+            self.errors.extend(checked.errors);
+        }
+    }
+
+    /// Checks the functions of `module` that `scope` needs (all of them for
+    /// `None`) and returns the errors of those it reports, one entry per
+    /// reported function, empty ones included. Errors outside function bodies
+    /// stay in [`Self::errors`].
+    ///
+    /// Occurrences of skipped functions are dropped, so a language server that
+    /// wants them for the whole module has to pass `None`.
+    pub fn check_module_functions(
+        &mut self,
+        module: &HirModule<'a, 'bump>,
+        module_idx: ModuleId,
+        scope: Option<&FunctionScope>,
+    ) -> Vec<CheckedFunction<'a>> {
         self.occurrences.retain(|o| o.module_idx != module_idx);
         self.context.current_module_idx = module_idx;
 
@@ -996,7 +1076,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         self.occurrences.push(Occurrence {
                             span: f.span,
                             name: f.name,
-                            hir_name: f.name,
+                            mangled_name: f.name,
                             ty: f.field_type,
                             module_idx,
                             symbol: SymbolId::Field {
@@ -1040,7 +1120,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                             self.occurrences.push(Occurrence {
                                 span: v.span,
                                 name: v.name,
-                                hir_name: v.name,
+                                mangled_name: v.name,
                                 ty: ety,
                                 module_idx,
                                 symbol: SymbolId::Variant {
@@ -1162,9 +1242,25 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         for i in 0..funcs.len() {
             visit(i, &used, &name_to_func, &mut done, &mut order);
         }
+        // `order` has callees first, so their facts exist when a caller is checked.
+        let mut checked = Vec::with_capacity(order.len());
         for i in order {
             let (f, g) = funcs[i];
+            self.context.current_module_idx = module_idx;
+            let key = self.function_key(f);
+            if scope.is_some_and(|s| !s.needs(key)) {
+                continue;
+            }
+            let mark = self.errors.len();
             self.check_function_in(f, g);
+            let errors = self.errors.split_off(mark);
+            if scope.is_none_or(|s| s.reports(key)) {
+                checked.push(CheckedFunction {
+                    key,
+                    span: f.span,
+                    errors,
+                });
+            }
         }
 
         self.context.current_module_idx = module_idx;
@@ -1176,7 +1272,14 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     continue;
                 };
 
-                if struct_interfaces.contains("Copy") && struct_interfaces.contains("Drop") {
+                let has_copy = self.context.known_type("Copy").is_some_and(|id| {
+                    struct_interfaces.contains(id) || struct_interfaces.contains(id.as_str())
+                });
+                let has_drop = self.context.known_type("Drop").is_some_and(|id| {
+                    struct_interfaces.contains(id) || struct_interfaces.contains(id.as_str())
+                });
+
+                if has_copy && has_drop {
                     self.record(TypeErrorKind::Generic(format!(
                         "{} should not implement Copy and Drop at the same time",
                         ty_struct.name
@@ -1185,6 +1288,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             }
         }
         self.propagate_invalidations();
+        checked
     }
 
     pub fn check_function(&mut self, func: &HirFunc<'a, 'bump>) {
@@ -1227,7 +1331,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         {
             let mut names = Vec::new();
             for c in g.constraints.iter() {
-                Self::collect_bound_names(c, &mut names);
+                self.collect_bound_names(c, &mut names);
             }
             self.generic_bounds.insert(g.name, names);
             if let Some(c) = g
@@ -1302,7 +1406,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         self.occurrences.push(Occurrence {
                             span: *span,
                             name: *name,
-                            hir_name: *name,
+                            mangled_name: *name,
                             ty: *param_type,
                             module_idx: self.context.current_module_idx,
                             symbol: symbol_id,
@@ -1358,7 +1462,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         self.occurrences.push(Occurrence {
                             span: *span,
                             name: self.this_id,
-                            hir_name: self.this_id,
+                            mangled_name: self.this_id,
                             ty: self_ty,
                             module_idx: self.context.current_module_idx,
                             symbol: symbol_id,
@@ -1853,10 +1957,21 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 let exp = *Self::peel_nullable(expected);
                 let lt = self.check_expr_expected(left, &exp);
                 let rt = self.check_expr_expected(right, &exp);
-                let r = self.check_binary_op(&lt, op, &rt);
-                self.recover(r, HirType::unknown(*span))
+                self.binary_op_result_type(&lt, op, &rt)
             }
 
+            HirExpr::Deref { expr, span } => {
+                self.set_span(*span);
+                let inner_ty = self.check_expr_suppressed(expr);
+                let inner_ty = self.refine_non_null_expr_type(expr, inner_ty);
+                match inner_ty.kind {
+                    HirTypeKind::Ref { inner, .. }
+                    | HirTypeKind::SafePointer { inner, .. }
+                    | HirTypeKind::UnsafePointer { inner, .. }
+                    | HirTypeKind::OwnedPointer { inner, .. } => *inner,
+                    _ => HirType::unknown(*span),
+                }
+            }
             _ => self.check_expr(expr),
         }
     }
@@ -1895,7 +2010,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     self.occurrences.push(Occurrence {
                         span: *span,
                         name: *name,
-                        hir_name: *name,
+                        mangled_name: *name,
                         ty,
                         module_idx: self.context.current_module_idx,
                         symbol: symbol_id,
@@ -1925,8 +2040,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             } => {
                 self.set_span(*span);
                 let object_ty = self.check_expr_suppressed(object);
-                let index_ty = self.check_expr_expected(index, &HirType::usize(*span));
-                self.recover(self.types_compatible(&HirType::usize(*span), &index_ty), ());
+                let _ = self.check_expr_expected(index, &HirType::usize(*span));
                 match object_ty.kind {
                     HirTypeKind::SafePointer { inner, .. }
                     | HirTypeKind::UnsafePointer { inner, .. } => {
@@ -1984,6 +2098,18 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         )));
                         HirType::unknown(*span)
                     }
+                }
+            }
+            HirExpr::Deref { expr, span } => {
+                self.set_span(*span);
+                let inner_ty = self.check_expr_suppressed(expr);
+                let inner_ty = self.refine_non_null_expr_type(expr, inner_ty);
+                match inner_ty.kind {
+                    HirTypeKind::Ref { inner, .. }
+                    | HirTypeKind::SafePointer { inner, .. }
+                    | HirTypeKind::UnsafePointer { inner, .. }
+                    | HirTypeKind::OwnedPointer { inner, .. } => *inner,
+                    _ => HirType::unknown(*span),
                 }
             }
             _ => self.check_expr(expr),
@@ -2115,6 +2241,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 interface,
                 args,
                 span,
+                self_ty: _,
             } => {
                 self.set_span(*span);
                 self.check_interface_call_expr(expr, callee, interface, args, *span)
@@ -2255,14 +2382,17 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 self.set_span(*span);
                 self.check_cast_expr(expr, target_type)
             }
-            HirExpr::Char(_, _) => HirType::char(span),
-            HirExpr::UnknownIntrinsic { span, name } => {
-                self.recover(
-                    Err(TypeErrorKind::Generic(format!("Unknown intrinsic: {}", name)).at(*span)),
-                    (),
-                );
-                HirType::unknown(*span)
+            HirExpr::Coerce {
+                expr,
+                kind,
+                target_type,
+                span,
+            } => {
+                self.set_span(*span);
+                self.check_coerce_expr(expr, *kind, target_type)
             }
+            HirExpr::Char(_, _) => HirType::char(span),
+            HirExpr::UnknownIntrinsic { span, .. } => HirType::unknown(*span),
             HirExpr::OrElse {
                 value,
                 else_body,
@@ -2274,15 +2404,26 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
     }
 
-    fn collect_bound_names(c: &HirType<'a, 'bump>, out: &mut Vec<String>) {
+    fn collect_bound_names(&self, c: &HirType<'a, 'bump>, out: &mut Vec<String>) {
         match c.kind {
             HirTypeKind::DynInterface { name: n, .. } | HirTypeKind::Struct { name: n, .. } => {
                 out.push(n.to_string())
             }
-            HirTypeKind::Dyn { bounds } => bounds
-                .iter()
-                .for_each(|b| Self::collect_bound_names(b, out)),
-            _ => {}
+            HirTypeKind::Dyn { bounds } => {
+                bounds.iter().for_each(|b| self.collect_bound_names(b, out))
+            }
+            HirTypeKind::Lambda { .. } | HirTypeKind::Generic(_) => {}
+            _ => {
+                // Whatever it is, its printed form usually names the interface(s): `A + B`.
+                let printed = type_to_string(c, &self.context.string_pool);
+                for part in printed.split('+', &self.context.string_pool) {
+                    let part = part.trim().trim_start_matches("dyn ").trim();
+                    let part = part.split('<').next().unwrap_or(part).trim();
+                    if !part.is_empty() {
+                        out.push(part.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -2489,7 +2630,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
     }
 
-    pub fn forget_module(&mut self, module_idx: usize) {
+    pub fn forget_module(&mut self, module_idx: ModuleId) {
         let g = std::sync::Arc::make_mut(&mut self.context.globals);
 
         let dead: Vec<StrId> = g
@@ -2545,7 +2686,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.borrow_checker
             .kill_facts_where(&|s| names.contains(&s));
         for &n in &names {
-            self.kill_facts_about(n); // whatever else the checker tracks per variable
+            self.kill_facts_about(n);
         }
     }
 }

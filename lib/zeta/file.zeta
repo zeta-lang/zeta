@@ -5,24 +5,24 @@ import zeta::io_error.IOError;
 import zeta::result.Result;
 import zeta::io_channel.ReadChannel;
 import zeta::io_channel.WriteChannel;
-import zeta::utils::array_list.ArrayList;
+import zeta::utils::array_list.DynamicArray;
 
-public const O_RDONLY: i32 = 0o0;
-public const O_WRONLY: i32 = 0o1;
-public const O_RDWR:   i32 = 0o2;
-public const O_CREAT:  i32 = 0o100;
-public const O_TRUNC:  i32 = 0o1000;
-public const O_APPEND: i32 = 0o2000;
+public O_RDONLY: i32 :: 0o0;
+public O_WRONLY: i32 :: 0o1;
+public O_RDWR:   i32 :: 0o2;
+public O_CREAT:  i32 :: 0o100;
+public O_TRUNC:  i32 :: 0o1000;
+public O_APPEND: i32 :: 0o2000;
 
-public const DEFAULT_MODE: i32 = 0o644;
+public DEFAULT_MODE: i32 :: 0o644;
 
-struct CPathBuf {
+CPathBuf :: struct {
     buf: [4096]u8,
     len: usize,
-}
+};
 
 impl CPathBuf {
-    unsafe func from_str(path: str): cbuf <- CPathBuf
+    from_str :: unsafe func(path: str): cbuf <- CPathBuf
     ensures cbuf.buf[0..<path.len() + 1] != uninit {
         let bytes: &[]u8 = path.as_bytes();
         if (bytes.len >= 4096) {
@@ -35,33 +35,33 @@ impl CPathBuf {
         cbuf.buf[bytes.len] = 0;
         return cbuf;
     }
-    unsafe func ptr(&this): [*]const u8 {
+    ptr :: unsafe func(&this): [*]const u8 {
         return &this.buf as [*]const u8;
     }
 }
 
-public struct File {
+public File :: struct {
     fd: i32,
-}
+};
 
 impl File {
-    public unsafe func from_raw_fd(fd: i32): File {
+    public from_raw_fd :: unsafe func(fd: i32): File {
         return File { fd };
     }
 
-    public func open(path: str): Result<File, IOError> {
+    public open :: func(path: str): Result<File, IOError> {
         return File.open_with_flags(path, O_RDONLY, 0);
     }
 
-    public func create(path: str): Result<File, IOError> {
+    public create :: func(path: str): Result<File, IOError> {
         return File.open_with_flags(path, O_WRONLY | O_CREAT | O_TRUNC, DEFAULT_MODE);
     }
 
-    public func append(path: str): Result<File, IOError> {
+    public append :: func(path: str): Result<File, IOError> {
         return File.open_with_flags(path, O_WRONLY | O_CREAT | O_APPEND, DEFAULT_MODE);
     }
 
-    public func open_with_flags(path: str, flags: i32, mode: i32): Result<File, IOError> {
+    public open_with_flags :: func(path: str, flags: i32, mode: i32): Result<File, IOError> {
         let cpath: CPathBuf = unsafe { CPathBuf.from_str(path) };
         let fd: i32 = unsafe { libc.open(cpath.ptr(), flags, mode) };
         if (fd < 0) {
@@ -70,21 +70,21 @@ impl File {
         return Result.Ok { value: File { fd } };
     }
 
-    public func stdin(): File  { return File { fd: 0 }; }
+    public stdin :: func(): File  { return File { fd: 0 }; }
 
-    public func stdout(): File { return File { fd: 1 }; }
+    public stdout :: func(): File { return File { fd: 1 }; }
 
-    public func stderr(): File { return File { fd: 2 }; }
+    public stderr :: func(): File { return File { fd: 2 }; }
 
-    public func reader(&this): FileReader {
+    public reader :: func(&this): FileReader {
         return FileReader { fd: this.fd };
     }
 
-    public func writer(&this): FileWriter {
+    public writer :: func(&this): FileWriter {
         return FileWriter { fd: this.fd };
     }
 
-    public func close(mut this): Result<void, IOError> {
+    public close :: func(mut this): Result<void, IOError> {
         let ret: i32 = unsafe { libc.close(this.fd) };
         if (ret < 0) {
             return Result.Err { error: IOError.from_errno() };
@@ -93,9 +93,9 @@ impl File {
     }
 }
 
-struct FileReader { fd: i32 }
+FileReader :: struct { fd: i32 };
 impl FileReader by ReadChannel {
-    unsafe func read_raw(&mut this, buffer: &mut []u8): Result<n <- usize, IOError>
+    read_raw :: unsafe func(&mut this, buffer: &mut []u8): Result<n <- usize, IOError>
     ensures buffer[0..<n] != uninit {
         let n: isize = libc.read(this.fd, buffer as [*]mut void, buffer.len);
         if (n < 0) {
@@ -104,7 +104,7 @@ impl FileReader by ReadChannel {
         return Result.Ok { value: n as usize };
     }
 
-    func read_exact(&mut this, buffer: &[]u8): Result<usize, IOError> {
+    read_exact :: func(&mut this, buffer: &mut []u8): Result<usize, IOError> {
         let mut filled: usize = 0;
         while (filled < buffer.len) {
             let n: usize = match (unsafe { this.read_raw(buffer[filled..<buffer.len]) }) {
@@ -119,7 +119,7 @@ impl FileReader by ReadChannel {
         return Result.Ok { value: filled };
     }
 
-    func skip(&mut this, count: usize): Result<usize, IOError> {
+    skip :: func(&mut this, count: usize): Result<usize, IOError> {
         let mut remaining: usize = count;
         let mut chunk: [4096]u8 = undefined;
         while (remaining > 0) {
@@ -134,7 +134,7 @@ impl FileReader by ReadChannel {
         return Result.Ok { value: count - remaining };
     }
 
-    func read_to_end<A: Allocator>(&mut this, out: &mut ArrayList<u8, A>): Result<usize, IOError> {
+    read_to_end<A: Allocator + Clone> :: func(&mut this, out: &mut DynamicArray<u8, A>): Result<usize, IOError> {
         let mut total: usize = 0;
         let mut chunk: [4096]u8 = uninit;
         while (true) {
@@ -154,7 +154,7 @@ impl FileReader by ReadChannel {
         return Result.Ok { value: total };
     }
 
-    func read_line<A: Allocator>(&mut this, out: &mut String<A>): Result<usize, IOError> {
+    read_line<A: Allocator + Clone> :: func(&mut this, out: &mut String<A>): Result<usize, IOError> {
         let mut total: usize = 0;
         let mut byte: [1]u8 = uninit;
         while (true) {
@@ -174,13 +174,13 @@ impl FileReader by ReadChannel {
     }
 }
 
-struct FileWriter { fd: i32 }
+FileWriter :: struct { fd: i32 };
 impl FileWriter {
-    public func write(&mut this, bytes: &[]u8): Result<usize, IOError> {
+    public write :: func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         unsafe { return this.write_raw(bytes); };
     }
 
-    public func write_all(&mut this, bytes: &[]u8): Result<usize, IOError> {
+    public write_all :: func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         let mut written: usize = 0;
         while (written < bytes.len) {
             let n: usize = match (unsafe { this.write_raw(bytes[written..<bytes.len]) }) {
@@ -195,25 +195,23 @@ impl FileWriter {
         return Result.Ok { value: written };
     }
 
-    public func writeln(&mut this, s: str): Result<usize, IOError> {
+    public writeln :: func(&mut this, s: str): Result<usize, IOError> {
         return match (this.write_all(s.as_bytes())) {
             case Result.Err { error } -> Result.Err { error },
-            case Result.Ok { value } -> {
-                match (this.write_all("\n".as_bytes())) {
-                    case Result.Err { error } -> Result.Err { error },
-                    case Result.Ok { value: second_value } -> Result.Ok { value: value + second_value },
-                }
+            case Result.Ok { value } -> match (this.write_all("\n".as_bytes())) {
+                case Result.Err { error } -> Result.Err { error },
+                case Result.Ok { value: second_value } -> Result.Ok { value: value + second_value },
             },
         }
     }
 
-    public func flush(&mut this): Result<bool, IOError> {
+    public flush :: func(&mut this): Result<bool, IOError> {
         return Result.Ok { value: false };
     }
 }
 
 impl FileWriter by WriteChannel {
-    unsafe func write_raw(&mut this, bytes: &[]u8): Result<usize, IOError> {
+    write_raw :: unsafe func(&mut this, bytes: &[]u8): Result<usize, IOError> {
         let n: isize = libc.write(this.fd, bytes as [*]const void, bytes.len);
         if (n < 0) {
             return Result.Err { error: IOError.from_errno() };
