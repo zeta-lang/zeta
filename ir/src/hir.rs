@@ -1443,6 +1443,7 @@ where
                 "{object}[{start}{}{end}]",
                 if *inclusive { ".." } else { "..<" }
             ),
+            HirExpr::ComptimeBlock { body, span } => todo!(),
         }
     }
 }
