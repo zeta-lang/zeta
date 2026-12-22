@@ -843,9 +843,6 @@ where
     },
     Block(&'bump Block<'a, 'bump>),
     UnsafeBlock(&'bump UnsafeBlock<'a, 'bump>),
-<<<<<<< HEAD
-    ComptimeBlock(&'bump Block<'a, 'bump>),
-=======
     /// `NAME :: comptime { ... };`, the only place a const may run code (including calls).
     ComptimeBlock(&'bump Block<'a, 'bump>),
 }
@@ -1061,7 +1058,6 @@ where
             Expr::ComptimeBlock(_) => f.write_str("comptime { ... }"),
         }
     }
->>>>>>> origin/main
 }
 
 /// A closure/anonymous-function parameter. Unlike `NormalParam`, the type
