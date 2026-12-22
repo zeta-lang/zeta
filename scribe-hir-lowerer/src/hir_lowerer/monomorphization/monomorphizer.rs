@@ -1,12 +1,14 @@
 use ir::hir_utils::hir_contains_this;
 use ir::span::SourceSpan;
 use smallvec::SmallVec;
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
-use zetaruntime::bump::GrowableBump;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, RwLock};
+use zetaruntime::arena::GrowableAtomicBump;
 
 use crate::hir_lowerer::LoweringCtx;
+use crate::hir_lowerer::monomorphization::anon_types::{
+    anon_names, emit_new_anon_items, mentions_anon,
+};
 use crate::hir_lowerer::monomorphization::assertions::peel_to_struct;
 
 #[cfg(debug_assertions)]
@@ -14,8 +16,11 @@ use crate::hir_lowerer::monomorphization::assertions::contains_unresolved_generi
 
 use super::naming::suffix_for_subs;
 use super::type_substitution::substitute_type;
-use ir::hir::{Hir, HirField, HirFunc, HirModule, HirParam, HirType, HirTypeKind, StrId};
-use ir::ir_hasher::FxHashMap;
+use ir::hir::{
+    Hir, HirEnumVariant, HirExpr, HirField, HirFunc, HirGeneric, HirModule, HirParam, HirType,
+    HirTypeKind, StrId,
+};
+use ir::ir_hasher::{FxHashMap, HashMap};
 use zetaruntime::string_pool::StringPool;
 
 pub(crate) struct FnScope<'a, 'bump> {
@@ -25,36 +30,37 @@ pub(crate) struct FnScope<'a, 'bump> {
 }
 
 pub struct Monomorphizer<'a, 'bump, 'ctx> {
-    pub(crate) instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    pub(crate) instantiated_structs: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
+    pub(crate) instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    pub(crate) instantiated_structs: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
     pub(crate) instantiated_struct_origins:
-        Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
-    pub(crate) instantiated_enums: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
+        Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+    pub(crate) instantiated_enums: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
     pub(crate) instantiated_enum_origins:
-        Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+        Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
     pub(crate) current_return_type: RefCell<Option<HirType<'a, 'bump>>>,
-    pub(crate) functions: Rc<RefCell<FxHashMap<StrId, HirFunc<'a, 'bump>>>>,
-    pub(crate) bump: &'bump GrowableBump,
+    pub(crate) functions: Arc<RwLock<FxHashMap<StrId, HirFunc<'a, 'bump>>>>,
+    pub(crate) bump: &'bump GrowableAtomicBump<'bump>,
     pub(crate) context: Arc<StringPool>,
     pub(crate) ctx: &'ctx mut LoweringCtx<'a, 'bump>,
     pub(crate) current_this: RefCell<Option<HirType<'a, 'bump>>>,
     pub(crate) current_params: RefCell<FxHashMap<StrId, HirType<'a, 'bump>>>,
     pub(crate) env_structs: FxHashMap<StrId, StrId>,
+    pub(crate) unify_fallbacks: std::cell::Cell<usize>,
 }
 
 impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
     pub fn new(
         context: Arc<StringPool>,
-        bump: &'bump GrowableBump,
-        functions: Rc<RefCell<FxHashMap<StrId, HirFunc<'a, 'bump>>>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        functions: Arc<RwLock<FxHashMap<StrId, HirFunc<'a, 'bump>>>>,
         ctx: &'ctx mut LoweringCtx<'a, 'bump>,
-        instantiated_functions: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_structs: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_struct_origins: Rc<
-            RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>,
+        instantiated_functions: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_structs: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_struct_origins: Arc<
+            RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>,
         >,
-        instantiated_enums: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-        instantiated_enum_origins: Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+        instantiated_enums: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+        instantiated_enum_origins: Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
         env_structs: FxHashMap<StrId, StrId>,
     ) -> Self {
         Self {
@@ -71,6 +77,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             current_return_type: RefCell::new(None),
             current_params: RefCell::new(FxHashMap::default()),
             env_structs,
+            unify_fallbacks: Cell::default(),
         }
     }
 
@@ -82,6 +89,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 .ctx
                 .dep_graph
                 .borrow()
+                .get_graph()
                 .resolve_module_path(import_path.path)
             else {
                 continue;
@@ -104,13 +112,15 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             }
         }
 
+        let anon_before = anon_names(self.ctx);
+
         let empty_subs: FxHashMap<StrId, HirType<'a, 'bump>> = FxHashMap::default();
         let mut new_items: Vec<Hir<'a, 'bump>> = Vec::with_capacity(module.items.len());
 
         for item in module.items {
             match item {
                 Hir::Func(f) => {
-                    let mut functions = self.functions.borrow_mut();
+                    let mut functions = self.functions.write().unwrap();
                     if !functions.contains_key(&f.name) {
                         functions.insert(f.name, (**f).clone());
                     }
@@ -290,7 +300,11 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                     self.ctx.module_idx = prev_module_idx;
                 }
 
-                Hir::Struct(s) if self.env_structs.contains_key(&s.name) => {
+                Hir::Struct(s)
+                    if self.env_structs.contains_key(&s.name)
+                        || (s.generics.is_none()
+                            && s.fields.iter().any(|f| mentions_anon(&f.field_type))) =>
+                {
                     let new_fields: Vec<HirField<'a, 'bump>> = s
                         .fields
                         .iter()
@@ -308,7 +322,11 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                         .collect();
                     let mut ns = (**s).clone();
                     ns.fields = self.bump.alloc_slice(&new_fields);
-                    self.ctx.structs.borrow_mut().insert(ns.name, ns.clone());
+                    self.ctx
+                        .structs
+                        .write()
+                        .unwrap()
+                        .insert(ns.name, ns.clone());
                     new_items.push(Hir::Struct(self.bump.alloc_value_immutable(ns)));
                 }
 
@@ -419,6 +437,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             }
         }
 
+        emit_new_anon_items(self.ctx, &anon_before, self.bump, &mut new_items);
+
         new_items.retain(|hir| match hir {
             Hir::Func(hir_func) => hir_func.generics.is_none(),
             Hir::Struct(hir_struct) => hir_struct.generics.is_none(),
@@ -490,8 +510,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             None
         };
 
-        let orig_name = func.name.clone();
-        let self_is_redundant = this_for_key.map_or(false, |t| match peel_to_struct(&t).kind {
+        let orig_name = func.name;
+        let self_is_redundant = this_for_key.is_some_and(|t| match peel_to_struct(&t).kind {
             HirTypeKind::Struct {
                 name, type_args, ..
             }
@@ -501,9 +521,14 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 type_args.is_empty()
                     && !self
                         .instantiated_struct_origins
-                        .borrow()
+                        .read()
+                        .unwrap()
                         .contains_key(&name)
-                    && !self.instantiated_enum_origins.borrow().contains_key(&name)
+                    && !self
+                        .instantiated_enum_origins
+                        .read()
+                        .unwrap()
+                        .contains_key(&name)
             }
             _ => false,
         });
@@ -516,7 +541,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             }
             _ => suffix_for_subs(self.context.clone(), substitutions),
         };
-        let key = (orig_name.clone(), suffix.clone());
+        let key = (orig_name, suffix.clone());
 
         let prev_module_idx =
             std::mem::replace(&mut self.ctx.module_idx, func.declaring_module_idx);
@@ -573,10 +598,12 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         new_func.name = new_name;
 
         self.instantiated_functions
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert(key, new_name);
         self.functions
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert(new_name, new_func.clone());
 
         let mut param_map: FxHashMap<StrId, HirType> = FxHashMap::default();
@@ -605,10 +632,115 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         self.current_return_type.replace(prev_return_type);
         *self.ctx.variable_types.borrow_mut() = prev_variable_types;
 
-        self.functions.borrow_mut().insert(new_name, new_func);
+        self.functions.write().unwrap().insert(new_name, new_func);
         self.ctx.module_idx = prev_module_idx;
 
         Some(new_name)
+    }
+
+    /// A hoisted closure literal is `StructInit { name: __closure_env_N }`. Its
+    /// inferred type is a `Fn`, which is not what the generic must become, so this
+    /// binding always wins over inference.
+    pub(crate) fn bind_closure_envs(
+        &self,
+        type_params: &[HirGeneric<'a, 'bump>],
+        declared: &[HirType<'a, 'bump>],
+        args: &[HirExpr<'a, 'bump>],
+        inner: &mut FxHashMap<StrId, HirType<'a, 'bump>>,
+    ) {
+        for (d, arg) in declared.iter().zip(args) {
+            let (
+                HirTypeKind::Generic(g),
+                HirExpr::StructInit {
+                    name,
+                    type_args: None,
+                    ..
+                },
+            ) = (d.kind, arg)
+            else {
+                continue;
+            };
+            let HirExpr::Ident(env_name, _) = &**name else {
+                continue;
+            };
+            let is_closure_param = type_params.iter().find(|p| p.name == g).is_some_and(|p| {
+                p.constraints
+                    .iter()
+                    .any(|c| matches!(c.kind, HirTypeKind::Lambda { .. }))
+            });
+            if self.env_structs.contains_key(env_name) && is_closure_param {
+                inner.insert(g, self.closure_env_type(*env_name));
+            }
+        }
+    }
+
+    pub(crate) fn bind_generics<'subs>(
+        &self,
+        type_params: &[HirGeneric<'a, 'bump>],
+        declared: &[HirType<'a, 'bump>],
+        args: &[HirExpr<'a, 'bump>],
+        type_args: Option<&[HirType<'a, 'bump>]>,
+        outer: &'subs FxHashMap<StrId, HirType<'a, 'bump>>,
+        inner: &mut FxHashMap<StrId, HirType<'a, 'bump>>,
+    ) {
+        self.bind_closure_envs(type_params, declared, args, inner);
+        if let Some(targs) = type_args.filter(|t| t.len() == type_params.len()) {
+            for (p, a) in type_params.iter().zip(targs) {
+                if inner.contains_key(&p.name) {
+                    continue;
+                }
+                let r = substitute_type(a, outer, &self.bump);
+                #[cfg(debug_assertions)]
+                if !contains_unresolved_generic(&r) {
+                    inner.insert(p.name, r);
+                }
+            }
+        }
+        if inner.len() != type_params.len() {
+            self.unify_fallbacks.set(self.unify_fallbacks.get() + 1);
+            self.infer_missing_generics(type_params, declared, args, outer, inner);
+        }
+        self.infer_generics_from_closure_constraints(type_params, &inner.clone(), inner);
+    }
+
+    pub(crate) fn monomorphize_generic_call<'subs>(
+        &mut self,
+        func: &HirFunc<'a, 'bump>,
+        name_span: SourceSpan<'a>,
+        args: &[HirExpr<'a, 'bump>],
+        type_args: Option<&'bump [HirType<'a, 'bump>]>,
+        subs: &'subs HashMap<StrId, HirType<'a, 'bump>>,
+        span: SourceSpan<'a>,
+    ) -> Option<HirExpr<'a, 'bump>> {
+        let (type_params, params) = (func.generics?, func.params?);
+        if type_params.is_empty() {
+            return None;
+        }
+        let declared: Vec<HirType> = params
+            .iter()
+            .filter_map(|p| match p {
+                HirParam::Normal { param_type, .. } => Some(*param_type),
+                _ => None,
+            })
+            .collect();
+        let mut inner = FxHashMap::default();
+        self.bind_generics(type_params, &declared, args, type_args, subs, &mut inner);
+        if inner.len() != type_params.len() {
+            return None;
+        }
+        let new_args: Vec<HirExpr> = args
+            .iter()
+            .map(|a| self.monomorphize_expr(a, subs))
+            .collect();
+        let new_name = self.monomorphize_function(func, &inner)?;
+        Some(HirExpr::Call {
+            callee: self
+                .bump
+                .alloc_value_immutable(HirExpr::Ident(new_name, name_span)),
+            args: self.bump.alloc_slice(&new_args),
+            type_args: None,
+            span,
+        })
     }
 
     fn params_map(params: Option<&[HirParam<'a, 'bump>]>) -> FxHashMap<StrId, HirType<'a, 'bump>> {
@@ -646,7 +778,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
 pub fn replace_this<'a, 'bump>(
     ty: &HirType<'a, 'bump>,
     self_ty: &HirType<'a, 'bump>,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
     span: SourceSpan<'a>,
 ) -> HirType<'a, 'bump> {
     if !hir_contains_this(ty) {
@@ -697,6 +829,38 @@ pub fn replace_this<'a, 'bump>(
             },
             span,
         },
+        HirTypeKind::AnonStruct { fields } => {
+            let new_fields: Vec<_> = fields
+                .iter()
+                .map(|f| HirField {
+                    field_type: r(&f.field_type),
+                    ..*f
+                })
+                .collect();
+            HirType::anon_struct(bump.alloc_slice(&new_fields), span)
+        }
+        HirTypeKind::AnonEnum { variants } => {
+            let new_variants: Vec<_> = variants
+                .iter()
+                .map(|v| {
+                    let fs: Vec<_> = v
+                        .fields
+                        .iter()
+                        .map(|f| HirField {
+                            field_type: r(&f.field_type),
+                            ..*f
+                        })
+                        .collect();
+                    HirEnumVariant {
+                        name: v.name,
+                        fields: bump.alloc_slice(&fs),
+                        span: v.span,
+                    }
+                })
+                .collect();
+            HirType::anon_enum(bump.alloc_slice(&new_variants), span)
+        }
+
         HirTypeKind::Tuple(ts) => {
             let v: Vec<_> = ts.iter().map(r).collect();
             HirType {

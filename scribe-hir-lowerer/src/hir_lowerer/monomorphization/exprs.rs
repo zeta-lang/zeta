@@ -63,7 +63,13 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                         .map(|t| substitute_type(t, subs, &self.bump))
                         .collect();
 
-                    let base_variants = self.ctx.enums.borrow().get(enum_name).map(|e| e.variants);
+                    let base_variants = self
+                        .ctx
+                        .enums
+                        .read()
+                        .unwrap()
+                        .get(enum_name)
+                        .map(|e| e.variants);
 
                     if let Some(_) = base_variants {
                         if let Some(new_enum) = instantiate_enum_for_types(
@@ -103,6 +109,22 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 expr: self
                     .bump
                     .alloc_value_immutable(self.monomorphize_expr(expr, subs)),
+                target_type: {
+                    let substituted = self.substitute_type_with_self(target_type, subs);
+                    self.instantiate_type_recursively(substituted, *span)
+                },
+                span: *span,
+            },
+            HirExpr::Coerce {
+                expr,
+                kind,
+                target_type,
+                span,
+            } => HirExpr::Coerce {
+                expr: self
+                    .bump
+                    .alloc_value_immutable(self.monomorphize_expr(expr, subs)),
+                kind: *kind,
                 target_type: {
                     let substituted = self.substitute_type_with_self(target_type, subs);
                     self.instantiate_type_recursively(substituted, *span)
@@ -150,187 +172,25 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 type_args,
                 span,
             } => {
-                if let (HirExpr::Ident(func_name, ident_span), None) = (&**callee, type_args) {
-                    let maybe_func = self.functions.borrow().get(func_name).cloned();
-                    if let Some(func) = maybe_func {
-                        if let (Some(type_params), Some(params)) = (func.generics, func.params) {
-                            if !type_params.is_empty() {
-                                let declared: Vec<HirType> = params
-                                    .iter()
-                                    .filter_map(|p| match p {
-                                        HirParam::Normal { param_type, .. } => Some(*param_type),
-                                        _ => None,
-                                    })
-                                    .collect();
-
-                                let mut inner_subs: FxHashMap<StrId, HirType> =
-                                    FxHashMap::default();
-
-                                // A hoisted closure literal is `StructInit { name: __closure_env_N }`;
-                                // it binds the `F: func(..)` generic to the env struct.
-                                for (declared_ty, arg) in declared.iter().zip(args.iter()) {
-                                    if let (
-                                        HirTypeKind::Generic(g),
-                                        HirExpr::StructInit {
-                                            name,
-                                            type_args: None,
-                                            ..
-                                        },
-                                    ) = (declared_ty.kind, arg)
-                                    {
-                                        if let HirExpr::Ident(env_name, _) = &**name {
-                                            let is_closure_param = type_params
-                                                .iter()
-                                                .find(|p| p.name == g)
-                                                .map_or(false, |p| {
-                                                    p.constraints.iter().any(|c| {
-                                                        matches!(c.kind, HirTypeKind::Lambda { .. })
-                                                    })
-                                                });
-
-                                            if self.env_structs.contains_key(env_name)
-                                                && is_closure_param
-                                            {
-                                                inner_subs
-                                                    .insert(g, self.closure_env_type(*env_name));
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Everything else (e.g. `T` from a non-closure argument).
-                                self.infer_missing_generics(
-                                    type_params,
-                                    &declared,
-                                    args,
-                                    subs,
-                                    &mut inner_subs,
-                                );
-
-                                // Infer chained generics that appear only in closure
-                                // constraints, e.g. `R` in `F: func(): R`.
-                                self.infer_generics_from_closure_constraints(
-                                    type_params,
-                                    &inner_subs.clone(),
-                                    &mut inner_subs,
-                                );
-
-                                if inner_subs.len() == type_params.len() {
-                                    let new_args: Vec<HirExpr> = args
-                                        .iter()
-                                        .map(|a| self.monomorphize_expr(a, subs))
-                                        .collect();
-                                    if let Some(new_name) =
-                                        self.monomorphize_function(&func, &inner_subs)
-                                    {
-                                        return HirExpr::Call {
-                                            callee: self.bump.alloc_value_immutable(
-                                                HirExpr::Ident(new_name, *ident_span),
-                                            ),
-                                            args: self.bump.alloc_slice(&new_args),
-                                            type_args: None,
-                                            span: *span,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let (HirExpr::ModuleAccess(acc), None) = (&**callee, type_args) {
-                    if let Some(func_name) = self.resolve_module_access_function(acc) {
-                        let maybe_func = self.functions.borrow().get(&func_name).cloned();
-                        if let Some(func) = maybe_func {
-                            if let (Some(type_params), Some(params)) = (func.generics, func.params)
-                            {
-                                if !type_params.is_empty() {
-                                    let declared: Vec<HirType> = params
-                                        .iter()
-                                        .filter_map(|p| match p {
-                                            HirParam::Normal { param_type, .. } => {
-                                                Some(*param_type)
-                                            }
-                                            _ => None,
-                                        })
-                                        .collect();
-
-                                    let mut inner_subs: FxHashMap<StrId, HirType> =
-                                        FxHashMap::default();
-
-                                    // Bind closure-env generics.
-                                    for (declared_ty, arg) in declared.iter().zip(args.iter()) {
-                                        if let (
-                                            HirTypeKind::Generic(g),
-                                            HirExpr::StructInit {
-                                                name,
-                                                type_args: None,
-                                                ..
-                                            },
-                                        ) = (declared_ty.kind, arg)
-                                        {
-                                            if let HirExpr::Ident(env_name, _) = &**name {
-                                                let is_closure_param = type_params
-                                                    .iter()
-                                                    .find(|p| p.name == g)
-                                                    .map_or(false, |p| {
-                                                        p.constraints.iter().any(|c| {
-                                                            matches!(
-                                                                c.kind,
-                                                                HirTypeKind::Lambda { .. }
-                                                            )
-                                                        })
-                                                    });
-
-                                                if self.env_structs.contains_key(env_name)
-                                                    && is_closure_param
-                                                {
-                                                    inner_subs.insert(
-                                                        g,
-                                                        self.closure_env_type(*env_name),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    self.infer_missing_generics(
-                                        type_params,
-                                        &declared,
-                                        args,
-                                        subs,
-                                        &mut inner_subs,
-                                    );
-
-                                    // Infer chained generics that appear only in closure
-                                    // constraints, e.g. `R` in `F: func(): R`.
-                                    self.infer_generics_from_closure_constraints(
-                                        type_params,
-                                        &inner_subs.clone(),
-                                        &mut inner_subs,
-                                    );
-
-                                    if inner_subs.len() == type_params.len() {
-                                        let new_args: Vec<HirExpr> = args
-                                            .iter()
-                                            .map(|a| self.monomorphize_expr(a, subs))
-                                            .collect();
-                                        if let Some(new_name) =
-                                            self.monomorphize_function(&func, &inner_subs)
-                                        {
-                                            return HirExpr::Call {
-                                                callee: self.bump.alloc_value_immutable(
-                                                    HirExpr::Ident(new_name, acc.span),
-                                                ),
-                                                args: self.bump.alloc_slice(&new_args),
-                                                type_args: None,
-                                                span: *span,
-                                            };
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                let target = match &**callee {
+                    HirExpr::Ident(n, sp) => self
+                        .functions
+                        .read()
+                        .unwrap()
+                        .get(n)
+                        .cloned()
+                        .map(|f| (f, *sp)),
+                    HirExpr::ModuleAccess(acc) => self
+                        .resolve_module_access_function(acc)
+                        .and_then(|n| self.functions.read().unwrap().get(&n).cloned())
+                        .map(|f| (f, acc.span)),
+                    _ => None,
+                };
+                if let Some((func, sp)) = target {
+                    if let Some(done) =
+                        self.monomorphize_generic_call(&func, sp, args, *type_args, subs, *span)
+                    {
+                        return done;
                     }
                 }
 
@@ -364,10 +224,14 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                                 *type_args,
                                 subs,
                             ) {
-                                let method_func =
-                                    self.functions.borrow().get(&concrete_method_name).cloned();
-                                let is_instance_method = method_func.as_ref().map_or(false, |f| {
-                                    f.params.as_ref().map_or(false, |p| {
+                                let method_func = self
+                                    .functions
+                                    .read()
+                                    .unwrap()
+                                    .get(&concrete_method_name)
+                                    .cloned();
+                                let is_instance_method = method_func.as_ref().is_some_and(|f| {
+                                    f.params.as_ref().is_some_and(|p| {
                                         matches!(p.first(), Some(HirParam::This { .. }))
                                     })
                                 });
@@ -416,7 +280,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 }
 
                 // Handle static method calls on generic types via ModuleAccess,
-                // e.g. `ArrayList.with_capacity<u8, A>(...)`.
+                // e.g. `DynamicArray.with_capacity<u8, A>(...)`.
                 if let HirExpr::ModuleAccess(acc) = &**callee {
                     if let Some(targs) = type_args {
                         let (&struct_name, module_path) = acc.path.split_last().unwrap_or_else(|| {
@@ -425,12 +289,13 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                             acc.member
                         )
                     });
-                        let target_key = if self.ctx.structs.borrow().contains_key(&struct_name) {
-                            struct_name
-                        } else {
-                            self.ctx
-                                .resolve_type_path_name(module_path, struct_name, acc.span)
-                        };
+                        let target_key =
+                            if self.ctx.structs.read().unwrap().contains_key(&struct_name) {
+                                struct_name
+                            } else {
+                                self.ctx
+                                    .resolve_type_path_name(module_path, struct_name, acc.span)
+                            };
 
                         let mut resolved_targs: Vec<HirType> = targs
                             .iter()
@@ -440,7 +305,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                         let declared = self
                             .ctx
                             .structs
-                            .borrow()
+                            .read()
+                            .unwrap()
                             .get(&target_key)
                             .and_then(|s| s.generics);
                         if let Some(declared) = declared {
@@ -463,11 +329,6 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                         let concrete_method_name = self
                         .resolve_method_for_type(&struct_ty, acc.member, None, subs)
                         .unwrap_or_else(|| {
-                            let sm = self.ctx.struct_methods.borrow();
-                            eprintln!("keys with ArrayList: {:?}",
-                                sm.keys().filter(|k| k.as_str().contains("ArrayList")).collect::<Vec<_>>());
-                            eprintln!("methods under target_key: {:?}", sm.get(&target_key).map(|m| m.keys().collect::<Vec<_>>()));
-                            eprintln!("module_idx = {}", self.ctx.module_idx);
                             panic!(
                                 "monomorphize_expr: could not resolve `{}.{}<...>` at {span}; struct key \
                                  `{}` with type args {:?} has no such method (or the struct/method \
@@ -512,6 +373,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 interface,
                 args,
                 span,
+                self_ty,
             } => {
                 let new_callee = self.monomorphize_expr(callee, subs);
                 let new_args: Vec<HirExpr> = args
@@ -519,11 +381,16 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                     .map(|a| self.monomorphize_expr(a, subs))
                     .collect();
                 let args_slice = self.bump.alloc_slice(&new_args);
+                let new_self = self_ty.map(|t| {
+                    let s = self.substitute_type_with_self(&t, subs);
+                    self.instantiate_type_recursively(s, *span)
+                });
                 HirExpr::InterfaceCall {
                     callee: self.bump.alloc_value_immutable(new_callee),
                     interface: *interface,
                     args: args_slice,
                     span: *span,
+                    self_ty: new_self,
                 }
             }
             HirExpr::StructInit {
@@ -539,7 +406,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                     let key = self.resolve_struct_key(*n);
 
                     let expected: Option<HirType<'a, 'bump>> = {
-                        let structs_binding = self.ctx.structs.borrow();
+                        let structs_binding = self.ctx.structs.read().unwrap();
                         structs_binding.get(&key).map(|struct_ty| {
                             let field_types: Vec<HirType<'a, 'bump>> =
                                 struct_ty.fields.iter().map(|f| f.field_type).collect();
@@ -587,7 +454,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                             let field_tys: FxHashMap<StrId, HirType> = self
                                 .ctx
                                 .structs
-                                .borrow()
+                                .read()
+                                .unwrap()
                                 .get(&new_struct.name)
                                 .map(|s| s.fields.iter().map(|f| (f.name, f.field_type)).collect())
                                 .unwrap_or_default();
@@ -675,18 +543,20 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                     if let HirTypeKind::Struct { name: rn, .. } = peel_to_struct_owned(recv).kind {
                         let origin = self
                             .instantiated_struct_origins
-                            .borrow()
+                            .read()
+                            .unwrap()
                             .get(&rn)
                             .map(|(o, _)| *o)
                             .unwrap_or(rn);
                         let is_generic_method = self
                             .ctx
                             .struct_methods
-                            .borrow()
+                            .read()
+                            .unwrap()
                             .get(&origin)
                             .and_then(|m| m.get(field))
-                            .and_then(|n| self.functions.borrow().get(n).cloned())
-                            .map_or(false, |f| f.generics.map_or(false, |g| !g.is_empty()));
+                            .and_then(|n| self.functions.read().unwrap().get(n).cloned())
+                            .is_some_and(|f| f.generics.is_some_and(|g| !g.is_empty()));
                         if is_generic_method {
                             panic!(
                                 "monomorphize_expr: generic method `{}` on `{}` left uninstantiated at {span}",
@@ -906,10 +776,11 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                     .map(|t| substitute_type(t, subs, &self.bump))
                     .collect();
 
-                let maybe_func = self.functions.borrow().get(name).cloned().or_else(|| {
+                let maybe_func = self.functions.read().unwrap().get(name).cloned().or_else(|| {
                     let candidates: Vec<_> = self
                         .functions
-                        .borrow()
+                        .read()
+                        .unwrap()
                         .values()
                         .filter(|f| f.unmangled_name == *name && f.generics.is_some())
                         .cloned()
@@ -1057,13 +928,15 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
     }
 
     pub fn force_instantiate_drops(&mut self) {
-        let drop_iface = StrId::from_static("Drop");
+        let bare_drop = StrId::from_static("Drop");
+        let known_drop = self.ctx.known_type(bare_drop);
         let drop_method_name = StrId::from_static("drop");
         let mut done: HashSet<StrId> = HashSet::default();
         loop {
             let batch: Vec<(StrId, StrId, Vec<HirType<'a, 'bump>>)> = self
                 .instantiated_struct_origins
-                .borrow()
+                .read()
+                .unwrap()
                 .iter()
                 .filter(|(inst, _)| !done.contains(*inst))
                 .map(|(inst, (origin, targs))| (*inst, *origin, targs.clone()))
@@ -1076,9 +949,13 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 let implements_drop = self
                     .ctx
                     .struct_interfaces
-                    .borrow()
+                    .read()
+                    .unwrap()
                     .get(&origin_name)
-                    .map(|ifaces| ifaces.contains(&drop_iface))
+                    .map(|ifaces| {
+                        ifaces.contains(&bare_drop)
+                            || known_drop.is_some_and(|k| ifaces.contains(&k))
+                    })
                     .unwrap_or(false);
                 if !implements_drop {
                     continue;
@@ -1133,7 +1010,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let names_match = expected_struct_name == *struct_name
             || self
                 .instantiated_struct_origins
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&expected_struct_name)
                 .map(|(origin, _)| *origin == *struct_name)
                 .unwrap_or(false);
@@ -1145,9 +1023,10 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             && self
                 .ctx
                 .structs
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&expected_struct_name)
-                .map_or(false, |s| s.generics.is_some())
+                .is_some_and(|s| s.generics.is_some())
         {
             return None; // bare template type: let the old path handle it
         }
@@ -1182,7 +1061,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let field_tys: FxHashMap<StrId, HirType> = self
             .ctx
             .structs
-            .borrow()
+            .read()
+            .unwrap()
             .get(&new_struct_name)
             .map(|s| s.fields.iter().map(|f| (f.name, f.field_type)).collect())
             .unwrap_or_default();
@@ -1243,7 +1123,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let names_match = expected_enum_name == enum_name
             || self
                 .instantiated_enum_origins
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&expected_enum_name)
                 .map(|(origin, _)| *origin == *enum_name)
                 .unwrap_or(false);
@@ -1288,11 +1169,13 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
 
     pub fn force_instantiate_allocator_frees(&mut self) {
         let free_method_name = StrId::from_static("free");
-        let allocator_iface = StrId::from_static("Allocator");
+        let bare_allocator = StrId::from_static("Allocator");
+        let known_allocator = self.ctx.known_type(bare_allocator);
 
         let mut needed: Vec<(StrId, HirType<'a, 'bump>)> = Vec::new();
 
-        let funcs: Vec<HirFunc<'a, 'bump>> = self.functions.borrow().values().cloned().collect();
+        let funcs: Vec<HirFunc<'a, 'bump>> =
+            self.functions.read().unwrap().values().cloned().collect();
 
         for func in &funcs {
             let Some(body) = func.body else { continue };
@@ -1335,16 +1218,20 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         }
 
         let all_structs: Vec<HirStruct<'a, 'bump>> =
-            self.ctx.structs.borrow().values().cloned().collect();
+            self.ctx.structs.read().unwrap().values().cloned().collect();
+
+        let is_alloc_ifaces = |ifaces: &[StrId]| {
+            ifaces.contains(&bare_allocator) || known_allocator.is_some_and(|k| ifaces.contains(&k))
+        };
 
         let allocator_field_of = |name: StrId| -> Option<StrId> {
-            self.ctx.structs.borrow().get(&name).and_then(|s| {
+            self.ctx.structs.read().unwrap().get(&name).and_then(|s| {
                 s.fields.iter().find_map(|f| match f.field_type.kind {
                     HirTypeKind::Struct { name: fty_name, .. } => {
-                        let ifaces = self.ctx.struct_interfaces.borrow();
+                        let ifaces = self.ctx.struct_interfaces.read().unwrap();
                         ifaces
                             .get(&fty_name)
-                            .map_or(false, |v| v.contains(&allocator_iface))
+                            .is_some_and(|v| is_alloc_ifaces(v))
                             .then_some(fty_name)
                     }
                     _ => None,
@@ -1374,12 +1261,11 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
 
         let wildcard = StrId::from_static("*");
         let allocators: Vec<StrId> = {
-            let si = self.ctx.struct_interfaces.borrow();
-            let st = self.ctx.structs.borrow();
+            let si = self.ctx.struct_interfaces.read().unwrap();
+            let st = self.ctx.structs.read().unwrap();
             si.iter()
                 .filter(|(n, v)| {
-                    v.contains(&allocator_iface)
-                        && st.get(*n).map_or(false, |s| s.generics.is_none())
+                    is_alloc_ifaces(v) && st.get(*n).is_some_and(|s| s.generics.is_none())
                 })
                 .map(|(n, _)| *n)
                 .collect()
@@ -1461,6 +1347,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             }
 
             HirExpr::Cast { expr, .. }
+            | HirExpr::Coerce { expr, .. }
             | HirExpr::Deref { expr, .. }
             | HirExpr::Ref { expr, .. } => self.infer_allocator_ty_from_expr(expr),
 
@@ -1606,6 +1493,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 self.collect_owned_pointer_allocs_expr(object, needed);
             }
             HirExpr::Cast { expr, .. }
+            | HirExpr::Coerce { expr, .. }
             | HirExpr::Deref { expr, .. }
             | HirExpr::Ref { expr, .. } => {
                 self.collect_owned_pointer_allocs_expr(expr, needed);
@@ -1688,12 +1576,14 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
 
         let origin_entry = self
             .instantiated_struct_origins
-            .borrow()
+            .read()
+            .unwrap()
             .get(&recv_name)
             .cloned()
             .or_else(|| {
                 self.instantiated_enum_origins
-                    .borrow()
+                    .read()
+                    .unwrap()
                     .get(&recv_name)
                     .cloned()
             });
@@ -1703,13 +1593,24 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             None => (recv_name, recv_targs.to_vec()),
         };
 
-        let base_method_name = *self.ctx.struct_methods.borrow().get(&origin)?.get(&field)?;
-        let base_func = self.functions.borrow().get(&base_method_name)?.clone();
+        let base_method_name = *self
+            .ctx
+            .struct_methods
+            .read()
+            .unwrap()
+            .get(&origin)?
+            .get(&field)?;
+        let base_func = self
+            .functions
+            .read()
+            .unwrap()
+            .get(&base_method_name)?
+            .clone();
         let type_params = base_func.generics?;
 
         let is_instance_method = base_func
             .params
-            .map_or(false, |p| matches!(p.first(), Some(HirParam::This { .. })));
+            .is_some_and(|p| matches!(p.first(), Some(HirParam::This { .. })));
 
         let mut inner_subs: FxHashMap<StrId, HirType> = FxHashMap::default();
 
@@ -1717,52 +1618,44 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             inner_subs.insert(p.name, substitute_type(a, outer_subs, &self.bump));
         }
 
+        let declared_types: Vec<HirType> = base_func
+            .params
+            .into_iter()
+            .flatten()
+            .filter_map(|p| match p {
+                HirParam::Normal { param_type, .. } => Some(*param_type),
+                _ => None,
+            })
+            .collect();
+
+        self.bind_closure_envs(type_params, &declared_types, args, &mut inner_subs);
+
         if let Some(targs) = call_type_args {
-            if type_params.len() != targs.len() {
+            let start = if targs.len() == type_params.len() {
+                0
+            } else if recv_targs.len() + targs.len() == type_params.len() {
+                recv_targs.len()
+            } else {
                 return None;
-            }
-            for (p, a) in type_params.iter().zip(targs.iter()) {
-                let resolved = substitute_type(a, outer_subs, &self.bump);
-                assert!(
-                    !contains_unresolved_generic(&resolved),
-                    "resolved generic for {}",
-                    base_func.name
-                );
-                inner_subs.insert(p.name, resolved);
-            }
-        } else if let Some(declared_params) = base_func.params {
-            let declared_types: Vec<HirType> = declared_params
-                .iter()
-                .filter_map(|p| match p {
-                    HirParam::Normal { param_type, .. } => Some(*param_type),
-                    HirParam::This { .. } => None,
-                })
-                .collect();
-            // A hoisted closure literal (`StructInit { name: __closure_env_N }`) binds the
-            // `F: func(..)` generic to its env struct.
-            for (declared_ty, arg) in declared_types.iter().zip(args.iter()) {
-                if let (
-                    HirTypeKind::Generic(g),
-                    HirExpr::StructInit {
-                        name,
-                        type_args: None,
-                        ..
-                    },
-                ) = (declared_ty.kind, arg)
-                {
-                    if let HirExpr::Ident(env_name, _) = &**name {
-                        let is_closure_param =
-                            type_params.iter().find(|p| p.name == g).map_or(false, |p| {
-                                p.constraints
-                                    .iter()
-                                    .any(|c| matches!(c.kind, HirTypeKind::Lambda { .. }))
-                            });
-                        if self.env_structs.contains_key(env_name) && is_closure_param {
-                            inner_subs.insert(g, self.closure_env_type(*env_name));
+            };
+            for (p, a) in type_params[start..].iter().zip(targs.iter()) {
+                let r = substitute_type(a, outer_subs, &self.bump);
+                if contains_unresolved_generic(&r) {
+                    return None;
+                }
+                if let Some(&bound) = inner_subs.get(&p.name) {
+                    if start != 0 {
+                        if bound != r {
+                            return None;
                         }
+                        continue;
                     }
                 }
+                inner_subs.insert(p.name, r);
             }
+        }
+        if inner_subs.len() != type_params.len() {
+            self.unify_fallbacks.set(self.unify_fallbacks.get() + 1);
             self.infer_missing_generics(
                 type_params,
                 &declared_types,
@@ -1770,16 +1663,13 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 outer_subs,
                 &mut inner_subs,
             );
-            // Generics that only appear in closure constraints, e.g. `R` in `F: func(): R`.
-            self.infer_generics_from_closure_constraints(
-                type_params,
-                &inner_subs.clone(),
-                &mut inner_subs,
-            );
-            if inner_subs.len() != type_params.len() {
-                return None;
-            }
-        } else {
+        }
+        self.infer_generics_from_closure_constraints(
+            type_params,
+            &inner_subs.clone(),
+            &mut inner_subs,
+        );
+        if inner_subs.len() != type_params.len() {
             return None;
         }
 
@@ -1963,7 +1853,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         if acc.member.is_empty() {
             return None;
         }
-        let dg = self.ctx.dep_graph.borrow();
+        let dg_borrow = self.ctx.dep_graph.borrow();
+        let dg = dg_borrow.get_graph();
         let module_idx = self
             .ctx
             .imported_modules
@@ -1972,9 +1863,11 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             .copied()
             .or_else(|| dg.resolve_module_path(acc.path))?;
 
-        let real_idx = dg.canonical_member_module(module_idx, acc.member);
-        let mangled = dg.mangle_free_function(real_idx, acc.member, false, &self.ctx.context);
-        self.functions.borrow().get(&mangled).map(|f| f.name)
+        let real_idx = dg
+            .canonical_member_module(module_idx, acc.member)
+            .unwrap_or(module_idx);
+        let mangled = dg.mangle_free_function_id(real_idx, acc.member, false, &self.ctx.context);
+        self.functions.read().unwrap().get(&mangled).map(|f| f.name)
     }
 
     /// After closure-env generics (e.g. `F -> __closure_env_0`) are bound in
@@ -2003,7 +1896,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 let Some(&call_name) = self.env_structs.get(&env_name) else {
                     continue;
                 };
-                let call_fn = self.functions.borrow().get(&call_name).cloned();
+                let call_fn = self.functions.read().unwrap().get(&call_name).cloned();
                 let Some(ret) = call_fn.and_then(|f| f.return_type) else {
                     continue;
                 };

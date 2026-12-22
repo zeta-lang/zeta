@@ -2,21 +2,22 @@ use crate::ast::F64Bits;
 use crate::ast::LambdaModifier;
 use crate::ast::MutabilityState;
 pub use crate::ast::{FuncModifiers, Path, Visibility};
-use crate::hir::DropKind::Undroppable;
 use crate::span::SourceSpan;
+use rkyv::Archive;
+use rkyv::Deserialize;
+use rkyv::Serialize;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::ops::Deref;
-use std::str::pattern::Pattern;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
 use zetaruntime::string_pool::VmString;
 
 /// A reference to an interned string in the global string pool
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Archive, Serialize, Deserialize)]
 pub struct StrId(pub VmString);
 
 pub trait JoinStr {
@@ -68,53 +69,73 @@ impl Default for StrId {
     }
 }
 
-pub struct Split<P: Pattern> {
-    inner: std::str::Split<'static, P>,
+pub trait SplitPattern {
+    fn find(&self, haystack: &str) -> Option<(usize, usize)>;
 }
 
-impl<P: Pattern> Iterator for Split<P> {
+impl SplitPattern for &str {
+    #[inline]
+    fn find(&self, haystack: &str) -> Option<(usize, usize)> {
+        haystack
+            .find(*self)
+            .map(|start| (start, start + self.len()))
+    }
+}
+
+impl SplitPattern for char {
+    #[inline]
+    fn find(&self, haystack: &str) -> Option<(usize, usize)> {
+        haystack
+            .find(*self)
+            .map(|start| (start, start + self.len_utf8()))
+    }
+}
+
+pub struct Split<'a, P> {
+    remaining: &'a str,
+    pattern: P,
+    pool: &'a StringPool,
+    finished: bool,
+}
+
+impl<'a, P: SplitPattern> Iterator for Split<'a, P> {
     type Item = StrId;
 
-    #[inline]
-    fn next(&mut self) -> Option<StrId> {
-        self.inner.next().map(StrId::from_static)
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+
+        if let Some((start, end)) = self.pattern.find(self.remaining) {
+            let result = &self.remaining[..start];
+            self.remaining = &self.remaining[end..];
+
+            Some(StrId(self.pool.intern(result)))
+        } else {
+            self.finished = true;
+            Some(StrId(self.pool.intern(self.remaining)))
+        }
+    }
+}
+
+impl StrId {
+    pub fn split<'a, P: SplitPattern>(&self, pat: P, pool: &'a StringPool) -> Split<'a, P> {
+        Split {
+            remaining: self.as_str(),
+            pattern: pat,
+            finished: false,
+            pool,
+        }
+    }
+
+    pub fn trim(&self) -> &str {
+        self.as_str().trim()
     }
 }
 
 impl AsRef<str> for StrId {
     fn as_ref(&self) -> &str {
         self.as_str()
-    }
-}
-
-impl StrId {
-    pub fn split<P: std::str::pattern::Pattern>(&self, pat: P) -> Split<P> {
-        Split {
-            inner: self.as_str().split(pat),
-        }
-    }
-
-    pub fn join<I>(parts: I, sep: &str, pool: &StringPool) -> StrId
-    where
-        I: IntoIterator,
-        I::Item: AsRef<str>,
-    {
-        StrId(pool.intern(&Self::join_string(parts, sep)))
-    }
-
-    pub fn join_string<I>(parts: I, sep: &str) -> String
-    where
-        I: IntoIterator,
-        I::Item: AsRef<str>,
-    {
-        let mut out = String::new();
-        for (i, p) in parts.into_iter().enumerate() {
-            if i > 0 {
-                out.push_str(sep);
-            }
-            out.push_str(p.as_ref());
-        }
-        out
     }
 }
 
@@ -197,10 +218,6 @@ impl PartialEq<str> for StrId {
     fn eq(&self, other: &str) -> bool {
         self.as_str() == other
     }
-
-    fn ne(&self, other: &str) -> bool {
-        self.as_str() != other
-    }
 }
 
 impl From<VmString> for StrId {
@@ -246,7 +263,7 @@ pub enum IntrinsicKind {
     Reinterpret,
     Replace,
     Leak,
-    FnPtr,
+    FuncPtr,
     DropInPlace,
     MemForget,
     AssumeInit,
@@ -268,11 +285,12 @@ pub enum IntrinsicKind {
     PtrCopyNonoverlapping,
 }
 
+use crate::graph_ids::ModuleId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProvenanceRoot {
     Var(StrId),
     ThisRoot,
-    Global { module_idx: usize, name: StrId },
+    Global { module_idx: ModuleId, name: StrId },
     ImplicitParam(u32),
     Static,
 }
@@ -380,7 +398,7 @@ where
     pub return_binders: &'bump [HirReturnBinder<'a, 'bump>],
     pub body: Option<HirStmt<'a, 'bump>>,
     pub unmangled_name: StrId,
-    pub declaring_module_idx: usize,
+    pub declaring_module_idx: ModuleId,
     pub impl_target: Option<StrId>,
     pub name_span: SourceSpan<'a>,
     pub span: SourceSpan<'a>,
@@ -416,7 +434,7 @@ where
     pub target_span: SourceSpan<'a>,
     pub interface_span: SourceSpan<'a>,
     pub span: SourceSpan<'a>,
-    pub declaring_module_idx: usize,
+    pub declaring_module_idx: ModuleId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -429,9 +447,10 @@ where
     pub generics: Option<&'bump [HirGeneric<'a, 'bump>]>,
     pub methods: Option<&'bump [HirFunc<'a, 'bump>]>,
     pub unmangled_name: StrId,
+    pub is_unsafe: bool,
     pub name_span: SourceSpan<'a>,
     pub span: SourceSpan<'a>,
-    pub declaring_module_idx: usize,
+    pub declaring_module_idx: ModuleId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -971,6 +990,24 @@ where
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HirCoercionKind {
+    /// `T` -> `T?`
+    ToNullable,
+    /// `[N]T` -> `[]T`, `&[N]T` -> `&[]T`, `[*][N]T` -> `[*]T` / `[*][]T`
+    Unsize,
+    /// `&T` -> `&dyn Interface`
+    UnsizeDyn,
+    /// `&mut T` -> `&alias T` / `&T`, `&alias T` -> `&T`, `[*]mut T` -> `[*]const T`, `*mut T` -> `*const T`
+    Downgrade,
+    /// `!` -> `T`
+    NeverToAny,
+    /// `T` -> `*const T` / `*mut T` / `[*]const T` / `[*]mut T`
+    AutoPtr,
+    /// `?^T` -> `?&T` / `?&mut T` / `?&alias T`
+    NullableOwnedToRef,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HirExpr<'a, 'bump>
 where
     'bump: 'a,
@@ -988,6 +1025,12 @@ where
     },
     Cast {
         expr: &'bump HirExpr<'a, 'bump>,
+        target_type: HirType<'a, 'bump>,
+        span: SourceSpan<'a>,
+    },
+    Coerce {
+        expr: &'bump HirExpr<'a, 'bump>,
+        kind: HirCoercionKind,
         target_type: HirType<'a, 'bump>,
         span: SourceSpan<'a>,
     },
@@ -1020,6 +1063,7 @@ where
         args: &'bump [HirExpr<'a, 'bump>],
         interface: StrId,
         span: SourceSpan<'a>,
+        self_ty: Option<HirType<'a, 'bump>>,
     },
     FieldAccess {
         object: &'bump HirExpr<'a, 'bump>,
@@ -1194,6 +1238,10 @@ where
             HirExpr::Cast {
                 expr, target_type, ..
             } => write!(f, "({expr} as {target_type})"),
+
+            HirExpr::Coerce {
+                expr, target_type, ..
+            } => write!(f, "({expr} :coerce {target_type})"),
 
             HirExpr::Uninit { ty, .. } => write!(f, "uninit<{ty}>"),
             HirExpr::Undefined { ty, .. } => write!(f, "undefined<{ty}>"),
@@ -1404,6 +1452,7 @@ where
             Self::OrElse { span, .. }
             | Self::Intrinsic { span, .. }
             | Self::Cast { span, .. }
+            | Self::Coerce { span, .. }
             | Self::Uninit { span, .. }
             | Self::Binary { span, .. }
             | Self::Call { span, .. }
@@ -2250,10 +2299,7 @@ pub enum DropKind<'a, 'bump> {
 
 impl<'a, 'bump> DropKind<'a, 'bump> {
     pub fn is_droppable(&self) -> bool {
-        match self {
-            Undroppable => false,
-            _ => true,
-        }
+        matches!(self, DropKind::Undroppable)
     }
 }
 
@@ -2376,7 +2422,7 @@ pub struct ClosureLowering<'a, 'bump> {
 pub fn static_effect_path<'x, 'bump>(
     expr: &HirExpr<'x, 'bump>,
     this_id: StrId,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> Option<(StrId, Vec<HirEffectSegment<'bump>>)> {
     match expr {
         HirExpr::Ident(name, _) => Some((*name, Vec::new())),
@@ -2399,7 +2445,7 @@ pub fn static_effect_path<'x, 'bump>(
 fn static_index_key<'x, 'bump>(
     index: &HirExpr<'x, 'bump>,
     this_id: StrId,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> Option<EffectIndexKey<'bump>> {
     match index {
         HirExpr::Number(n, _) => Some(EffectIndexKey::Const(*n)),

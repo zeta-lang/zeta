@@ -1,3 +1,4 @@
+pub mod anon_types;
 pub mod assertions;
 pub mod exprs;
 pub mod monomorphizer;

@@ -43,7 +43,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         *self.var_map.get(&this_name).unwrap()
     }
 
-    pub(crate) fn lower_expr_list_expr(&mut self, list: &[HirExpr<'a, 'bump>]) -> Value {
+    pub(crate) fn lower_expr_list_expr(
+        &mut self,
+        list: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
+    ) -> Value {
         if list.is_empty() {
             let v = self.current_block_data.fresh_value();
             self.emit(Instruction::Undef {
@@ -53,9 +57,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             self.current_block_data.value_types.insert(v, SsaType::Void);
             v
         } else {
-            let mut result = self.lower_expr(&list[0]);
+            let mut result = self.lower_expr(&list[0], span);
             for expr in &list[1..] {
-                result = self.lower_expr(expr);
+                result = self.lower_expr(expr, span);
             }
             result
         }
@@ -75,7 +79,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         v
     }
 
-    pub(crate) fn lower_tuple_expr(&mut self, elements: &[HirExpr<'a, 'bump>]) -> Value {
+    pub(crate) fn lower_tuple_expr(
+        &mut self,
+        elements: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
+    ) -> Value {
         if elements.is_empty() {
             let v = self.current_block_data.fresh_value();
             self.emit(Instruction::Const {
@@ -89,7 +97,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         let mut elem_vals: Vec<(Value, SsaType)> = Vec::with_capacity(elements.len());
         for elem in elements {
-            let val = self.lower_expr(elem);
+            let val = self.lower_expr(elem, span);
             let ty = self
                 .current_block_data
                 .value_types
@@ -134,6 +142,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     cursor,
                     fty,
                     crate::midend::ir::mir_lowering::lowerer::FieldInitVal::Val(*val),
+                    span,
                 );
             } else {
                 self.emit(Instruction::StoreField {
@@ -210,7 +219,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             .resolve_bare(self.module_idx, *name)
             .map(|(m, v)| (m, *v))
         {
-            self.lower_const_value(m, &value, None)
+            self.lower_const_value(m, &value, None, *span)
         } else if let Some((addr, ty)) = self.lower_static_addr(*name) {
             if Self::is_aggregate_ssa_type(&ty) || matches!(ty, SsaType::Array(..)) {
                 addr // aggregates are carried by address
@@ -287,8 +296,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
     }
 
-    pub(crate) fn lower_array_literal(&mut self, elements: &[HirExpr<'a, 'bump>]) -> Value {
-        let elem_values: Vec<Value> = elements.iter().map(|e| self.lower_expr(e)).collect();
+    pub(crate) fn lower_array_literal(
+        &mut self,
+        elements: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
+    ) -> Value {
+        let elem_values: Vec<Value> = elements.iter().map(|e| self.lower_expr(e, span)).collect();
 
         let elem_ty = self
             .current_block_data
@@ -427,8 +440,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         left: &HirExpr<'a, 'bump>,
         op: &Operator,
         right: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> Value {
-        self.lower_expr_binary_expected(left, op, right, None)
+        self.lower_expr_binary_expected(left, op, right, None, span)
     }
 
     pub(crate) fn lower_expr_binary_expected(
@@ -437,28 +451,29 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         op: &Operator,
         right: &HirExpr<'a, 'bump>,
         expected: Option<&SsaType>,
+        span: SourceSpan<'a>,
     ) -> Value {
         match op {
-            Operator::LogicalAnd => self.lower_short_circuit_and(left, right),
-            Operator::LogicalOr => self.lower_short_circuit_or(left, right),
+            Operator::LogicalAnd => self.lower_short_circuit_and(left, right, span),
+            Operator::LogicalOr => self.lower_short_circuit_or(left, right, span),
             _ => {
                 let left_is_lit = matches!(left, HirExpr::Number(..) | HirExpr::Decimal(..));
                 let right_is_lit = matches!(right, HirExpr::Number(..) | HirExpr::Decimal(..));
 
                 let (l, r, l_ty) = if expected.is_none() && left_is_lit && !right_is_lit {
-                    let r = self.lower_expr(right);
+                    let r = self.lower_expr(right, span);
                     let r_ty = self
                         .current_block_data
                         .value_types
                         .get(&r)
                         .cloned()
                         .unwrap_or(SsaType::I64);
-                    let l = self.lower_expr_expected(left, &r_ty);
+                    let l = self.lower_expr_expected(left, &r_ty, span);
                     (l, r, r_ty)
                 } else {
                     let l = match expected {
-                        Some(exp) => self.lower_expr_expected(left, exp),
-                        None => self.lower_expr(left),
+                        Some(exp) => self.lower_expr_expected(left, exp, span),
+                        None => self.lower_expr(left, span),
                     };
                     let l_ty = self
                         .current_block_data
@@ -466,7 +481,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         .get(&l)
                         .cloned()
                         .unwrap_or(SsaType::I64);
-                    let r = self.lower_expr_expected(right, &l_ty);
+                    let r = self.lower_expr_expected(right, &l_ty, span);
                     (l, r, l_ty)
                 };
 
@@ -484,7 +499,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     }
 
     pub(crate) fn lower_static_addr(&mut self, name: StrId) -> Option<(Value, SsaType)> {
-        let ty = self.registry.statics.borrow().get(&name)?.ty.clone();
+        let ty = self.registry.statics.read().unwrap().get(&name)?.ty.clone();
         let v = self.current_block_data.fresh_value();
         self.emit(Instruction::GlobalAddr { dest: v, name });
         let vt = match &ty {

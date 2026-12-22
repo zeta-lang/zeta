@@ -160,7 +160,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 if let HirExpr::ModuleAccess(acc) = &**callee {
                     let (&struct_name, module_path) =
                         acc.path.split_last().unwrap_or((&acc.member, &[]));
-                    let target_key = if self.ctx.structs.borrow().contains_key(&struct_name) {
+                    let target_key = if self.ctx.structs.read().unwrap().contains_key(&struct_name)
+                    {
                         struct_name
                     } else {
                         self.ctx
@@ -169,7 +170,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                     let still_generic = self
                         .ctx
                         .structs
-                        .borrow()
+                        .read()
+                        .unwrap()
                         .get(&target_key)
                         .map(|s| s.generics.is_some())
                         .unwrap_or(false);
@@ -198,7 +200,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 let still_generic = self
                     .ctx
                     .enums
-                    .borrow()
+                    .read()
+                    .unwrap()
                     .get(enum_name)
                     .map(|e| e.generics.is_some())
                     .unwrap_or(false);
@@ -246,6 +249,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 }
             }
             HirExpr::Cast { expr, .. }
+            | HirExpr::Coerce { expr, .. }
             | HirExpr::Deref { expr, .. }
             | HirExpr::Ref { expr, .. } => self.assert_expr_monomorphized(expr, owner),
             HirExpr::Index { object, index, .. } => {

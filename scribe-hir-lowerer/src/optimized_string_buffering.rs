@@ -1,5 +1,7 @@
 use arrayvec::ArrayVec;
-use codex_dependency_graph::dep_graph::DepGraph;
+
+use codex_dependency_graph::nodes::DepGraphCompilation;
+use ir::graph_ids::ModuleId;
 use ir::hir::JoinStr;
 use ir::hir::StrId;
 use smallvec::SmallVec;
@@ -8,20 +10,13 @@ use std::sync::Arc;
 use zetaruntime::string_pool::StringPool;
 
 pub fn mangle_method_name(
-    dep_graph: &DepGraph,
-    module_idx: usize,
+    dep_graph: &DepGraphCompilation<'_, '_>,
+    module_id: ModuleId,
     struct_name: StrId,
     method_name: StrId,
     context: Arc<StringPool>,
 ) -> StrId {
-    let mut segments: Vec<StrId> = Vec::with_capacity(4);
-    segments.push(struct_name);
-
-    if let Some(pkg) = dep_graph.get_module_package(module_idx) {
-        segments.extend(pkg.split("::"));
-    }
-
-    build_module_scoped_name(&segments, method_name, None, context)
+    dep_graph.mangle_struct_method_id(module_id, struct_name, method_name, &context)
 }
 
 const VTABLE_LEN: usize = 8;
@@ -45,7 +40,7 @@ pub fn make_vtable_name(name: StrId, string_pool: Arc<StringPool>) -> StrId {
 
 pub fn get_type(name: StrId, string_pool: Arc<StringPool>) -> StrId {
     let mut parts: ArrayVec<&str, 2> = ArrayVec::<&str, 2>::new();
-    for part in name.split('_') {
+    for part in name.split('_', &string_pool) {
         if parts.try_push(part.as_str()).is_err() {
             panic!("Unexpected type name with too many parts: {}", name);
         }

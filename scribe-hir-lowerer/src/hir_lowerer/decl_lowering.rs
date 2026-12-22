@@ -2,7 +2,7 @@ use crate::hir_lowerer::module_lowering::{ImplTargetKind, primitive_hir_type};
 
 use super::context::HirLowerer;
 use ir::ast::{
-    EffectAccess, EffectSegment, EnsuresClause, FuncDecl, Generic, InterfaceDecl, Param,
+    self, EffectAccess, EffectSegment, EnsuresClause, FuncDecl, Generic, InterfaceDecl, Param,
     ParamPassingKind, ReturnBinder, StructDecl,
 };
 use ir::hir::{
@@ -11,7 +11,7 @@ use ir::hir::{
     HirReturnBinder, HirStmt, HirStruct, HirType, HirTypeKind, StrId, ThisPassingKind,
 };
 use ir::span::SourceSpan;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::intern_fmt;
 
 impl<'a, 'bump> HirLowerer<'a, 'bump> {
@@ -23,7 +23,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             .iter()
             .map(|e| HirEnsures {
                 pattern: e.pattern.map(|p| self.lower_pattern(p)),
-                condition: self.lower_expr(e.condition),
+                condition: self.without_body(|| self.lower_expr(e.condition)),
                 span: e.span,
             })
             .collect();
@@ -100,16 +100,26 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         let params = self
             .ctx
             .functions
-            .borrow()
+            .read()
+            .unwrap()
             .get(&lookup_name)
             .and_then(|p| p.params);
 
+        let wanted = self
+            .ctx
+            .body_filter
+            .as_ref()
+            .is_none_or(|only| only.contains(&(f as *const FuncDecl<'a, 'bump> as usize)));
+
+        self.enter_body(f);
         let (lowered_body, lowered_ensures) = self.with_params_in_scope(params, || {
             (
-                f.body.map(|b| self.lower_block(b)),
+                f.body.filter(|_| wanted).map(|b| self.lower_block(b)),
                 self.lower_ensures(f.ensures),
             )
         });
+        self.leave_body();
+        let return_binders = self.lower_return_binders(f.return_binders);
 
         if let Some(gs) = generics {
             for g in gs {
@@ -117,17 +127,20 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             }
         }
 
-        let mut fb = self.ctx.functions.borrow_mut();
-        let func = fb.get_mut(&lookup_name).unwrap();
-        func.body = lowered_body;
-        func.ensures = lowered_ensures;
-        func.return_binders = self.lower_return_binders(f.return_binders);
-        Hir::Func(self.ctx.bump.alloc_value(func.clone()))
+        let func = {
+            let mut fb = self.ctx.functions.write().unwrap();
+            let func = fb.get_mut(&lookup_name).unwrap();
+            func.body = lowered_body;
+            func.ensures = lowered_ensures;
+            func.return_binders = return_binders;
+            func.clone()
+        };
+        Hir::Func(self.ctx.bump.alloc_value(func))
     }
 
     pub(super) fn lower_func_body_from_proto(
         &mut self,
-        func: FuncDecl<'a, 'bump>,
+        func: &FuncDecl<'a, 'bump>,
         struct_name: Option<StrId>,
     ) -> HirFunc<'a, 'bump> {
         let is_extern = matches!(
@@ -141,13 +154,9 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         } else {
             self.mangle_function_name(self.ctx.module_idx, struct_name, unmangled_name)
         };
-        let binding = self.ctx.functions.borrow();
-        let proto = match binding.get(&lookup_name) {
-            Some(p) => p,
-            None => {
-                drop(binding);
-                return self.make_error_function(func);
-            }
+        let proto = match self.ctx.functions.read().unwrap().get(&lookup_name) {
+            Some(p) => *p,
+            None => return self.make_error_function(*func),
         };
         let generics = self.lower_generics_slice(func.generics.unwrap_or_default());
 
@@ -157,6 +166,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             }
         }
 
+        self.begin_body_by_name(lookup_name);
+        self.enter_body(func);
         let (body, ensures) = self.with_params_in_scope(proto.params, || {
             let body = func.body.map(|b| {
                 let stmts: Vec<HirStmt<'a, 'bump>> =
@@ -168,6 +179,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             });
             (body, self.lower_ensures(func.ensures))
         });
+        self.leave_body();
 
         let return_binders = self.lower_return_binders(func.return_binders);
 
@@ -338,23 +350,21 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
     }
 
     pub fn lower_interface_decl(&mut self, i: InterfaceDecl<'a, 'bump>) -> HirInterface<'a, 'bump> {
-        let is_builtin = matches!(
-            i.name.as_str(),
-            "Drop" | "Copy" | "Clone" | "Allocator" | "RawAllocator" | "Send" | "Sync"
-        );
+        let is_builtin = self.ctx.known_type(i.name).is_some();
 
-        let interface_name = if is_builtin && !self.ctx.interfaces.borrow().contains_key(&i.name) {
-            i.name
-        } else {
-            self.mangle_with_module_path(i.name)
-        };
+        let interface_name =
+            if is_builtin && !self.ctx.interfaces.read().unwrap().contains_key(&i.name) {
+                i.name
+            } else {
+                self.mangle_with_module_path(i.name)
+            };
 
         let methods_vec: Vec<HirFunc<'a, 'bump>> = i
             .methods
             .unwrap_or_default()
             .into_iter()
             .map(|f| {
-                let mut func = self.lower_func_body_from_proto(*f, Some(i.name));
+                let mut func = self.lower_func_body_from_proto(f, Some(i.name));
 
                 func.impl_target = Some(interface_name);
                 func
@@ -367,6 +377,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         HirInterface {
             name: interface_name,
             visibility: i.visibility,
+            is_unsafe: i.is_unsafe,
             methods: if methods.is_empty() {
                 None
             } else {
@@ -446,7 +457,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             .into_iter()
             .map(|f| {
                 let prev_self = self.ctx.current_this_type.replace(Some(self_ty));
-                let mut func = self.lower_func_body_from_proto(*f, Some(target_key));
+                let mut func = self.lower_func_body_from_proto(f, Some(target_key));
                 self.ctx.current_this_type.replace(prev_self);
                 func.generics = Self::merge_generics(generics, func.generics, self.ctx.bump);
                 func
@@ -455,7 +466,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         let methods = self.ctx.bump.alloc_slice(&methods_vec);
 
         for m in methods.iter() {
-            self.ctx.functions.borrow_mut().insert(m.name, *m);
+            self.ctx.functions.write().unwrap().insert(m.name, *m);
         }
 
         if let Some(gs) = generics {
@@ -495,7 +506,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 let field_types: Vec<HirType<'a, 'bump>> = self
                     .ctx
                     .structs
-                    .borrow()
+                    .read()
+                    .unwrap()
                     .get(&target_key)
                     .map(|c| {
                         let mut subs = ir::ir_hasher::FxHashMap::default();
@@ -523,7 +535,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         unmangled_name: self
                             .ctx
                             .structs
-                            .borrow()
+                            .read()
+                            .unwrap()
                             .get(&target_key)
                             .map(|s_ty| s_ty.unmangled_name)
                             .unwrap_or_default(),
@@ -564,7 +577,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
     fn merge_generics<'x>(
         impl_generics: Option<&'bump [HirGeneric<'a, 'bump>]>,
         method_generics: Option<&'bump [HirGeneric<'a, 'bump>]>,
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
     ) -> Option<&'bump [HirGeneric<'a, 'bump>]> {
         match (impl_generics, method_generics) {
             (None, m) => m,
@@ -652,27 +665,43 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         }
     }
 
-    pub(super) fn lower_const_stmt(
-        &self,
-        const_stmt: ir::ast::ConstStmt<'a, '_>,
-    ) -> ConstStmt<'a, 'bump> {
-        let value = self.lower_expr(&const_stmt.value);
-        let final_type = if matches!(const_stmt.type_annotation.kind, ir::ast::TypeKind::Infer) {
-            self.infer_type(&value)
+    pub(super) fn lower_const_stmt(&self, c: ast::ConstStmt<'a, '_>) -> ConstStmt<'a, 'bump> {
+        let in_body = self.in_body();
+        if !in_body {
+            self.enter_addr(c.value as *const _ as usize);
+        }
+        let value = self.lower_expr(c.value);
+        let annotated = !matches!(c.type_annotation.kind, ir::ast::TypeKind::Infer);
+
+        let from_inference = if annotated {
+            None
+        } else if in_body {
+            self.inferred_local_ty(c.ident, c.span)
         } else {
-            self.lower_type(&const_stmt.type_annotation, const_stmt.span)
+            self.current_entry().map(|e| e.types.ret)
+        }
+        .filter(|g| !g.has_error())
+        .map(|g| self.hir_type_of(g, c.span));
+        if !in_body {
+            self.leave_body();
+        }
+
+        let ty = if annotated {
+            self.lower_type(&c.type_annotation, c.span)
+        } else if let Some(t) = from_inference {
+            t
+        } else {
+            self.ctx
+                .type_fallbacks
+                .set(self.ctx.type_fallbacks.get() + 1);
+            self.infer_type(&value)
         };
-
-        self.ctx
-            .variable_types
-            .borrow_mut()
-            .insert(const_stmt.ident, final_type);
-
+        self.ctx.variable_types.borrow_mut().insert(c.ident, ty);
         ConstStmt {
-            name: const_stmt.ident,
-            ty: final_type,
+            name: c.ident,
+            ty,
             value,
-            visibility: const_stmt.visibility,
+            visibility: c.visibility,
         }
     }
 

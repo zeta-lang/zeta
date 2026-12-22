@@ -10,7 +10,7 @@ use crate::hir_lowerer::monomorphization::{
     assertions::{contains_unresolved_generic, peel_to_struct},
     instantiate_struct_for_types,
     monomorphizer::replace_this,
-    struct_instantiation::instantiate_enum_for_types,
+    struct_instantiation::{instantiate_enum_for_types, instantiate_type_recursively_ctx},
     substitute_type,
 };
 
@@ -109,6 +109,17 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                     .map(|e| self.instantiate_type_recursively(*e, span))
                     .collect();
                 HirType::tuple(self.bump.alloc_slice(&new_elems), span)
+            }
+            HirTypeKind::AnonStruct { .. } | HirTypeKind::AnonEnum { .. } => {
+                instantiate_type_recursively_ctx(
+                    self.ctx,
+                    &self.instantiated_structs,
+                    &self.instantiated_struct_origins,
+                    &self.instantiated_enums,
+                    &self.instantiated_enum_origins,
+                    ty,
+                    &self.bump,
+                )
             }
             _ => ty,
         }
@@ -235,7 +246,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         // An instantiated enum (`Result_i64_i32`) maps back to its template + args.
         let (origin, targs): (StrId, Vec<HirType<'a, 'bump>>) = if type_args.is_empty() {
             self.instantiated_enum_origins
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&name)
                 .cloned()
                 .unwrap_or((name, Vec::new()))
@@ -252,10 +264,16 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let base_method_name = *self
             .ctx
             .struct_methods
-            .borrow()
+            .read()
+            .unwrap()
             .get(&origin)?
             .get(&method_name)?;
-        let base_func = self.functions.borrow().get(&base_method_name)?.clone();
+        let base_func = self
+            .functions
+            .read()
+            .unwrap()
+            .get(&base_method_name)?
+            .clone();
         let Some(type_params) = base_func.generics else {
             return Some(base_method_name);
         };
@@ -274,11 +292,12 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             return None;
         }
 
+        let unmangled_name = self.ctx.enums.read().unwrap().get(&origin)?.unmangled_name;
         let this_ty = self.instantiate_type_recursively(
             HirType {
                 kind: HirTypeKind::Enum {
                     name: origin,
-                    unmangled_name: self.ctx.structs.borrow().get(&origin)?.unmangled_name,
+                    unmangled_name,
                     variants: &[],
                     type_args: self.bump.alloc_slice(&targs),
                 },
@@ -325,7 +344,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         if type_args.is_empty() {
             let origin = self
                 .instantiated_struct_origins
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&name)
                 .cloned();
             if let Some((origin_name, origin_targs)) = origin {
@@ -348,10 +368,16 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             let base_method_name = *self
                 .ctx
                 .struct_methods
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&name)?
                 .get(&method_name)?;
-            let base_func = self.functions.borrow().get(&base_method_name)?.clone();
+            let base_func = self
+                .functions
+                .read()
+                .unwrap()
+                .get(&base_method_name)?
+                .clone();
 
             if let Some(type_params) = base_func.generics {
                 let targs = call_type_args?;
@@ -430,24 +456,39 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let base_method_name = *self
             .ctx
             .struct_methods
-            .borrow()
+            .read()
+            .unwrap()
             .get(&name)?
             .get(&method_name)?;
-        let base_func = self.functions.borrow().get(&base_method_name)?.clone();
+        let base_func = self
+            .functions
+            .read()
+            .unwrap()
+            .get(&base_method_name)?
+            .clone();
         let struct_generics = self
             .ctx
             .structs
-            .borrow()
+            .read()
+            .unwrap()
             .get(&name)
             .and_then(|s| s.generics.clone());
         let type_params = base_func.generics.as_ref().or(struct_generics.as_ref());
         let mut inner_subs: FxHashMap<StrId, HirType> = FxHashMap::default();
         if let Some(type_params) = type_params {
-            if type_params.len() != type_args.len() {
+            if type_params.len() < type_args.len() {
                 return None;
             }
             for (p, a) in type_params.iter().zip(type_args.iter()) {
                 inner_subs.insert(p.name, a.clone());
+            }
+            if let Some(cta) = call_type_args {
+                for (p, a) in type_params.iter().skip(type_args.len()).zip(cta.iter()) {
+                    inner_subs.insert(p.name, substitute_type(a, outer_subs, &self.bump));
+                }
+            }
+            if inner_subs.len() != type_params.len() {
+                return None;
             }
         }
 
@@ -467,7 +508,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
     }
 
     pub(crate) fn resolve_struct_key(&self, name: StrId) -> StrId {
-        if self.ctx.structs.borrow().contains_key(&name) {
+        if self.ctx.structs.read().unwrap().contains_key(&name) {
             return name;
         }
         self.ctx
@@ -495,7 +536,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             HirExpr::Call { callee, .. } => match &**callee {
                 HirExpr::Ident(name, _) => self
                     .functions
-                    .borrow()
+                    .read()
+                    .unwrap()
                     .get(name)
                     .and_then(|f| f.return_type)
                     .filter(|t| !contains_unresolved_generic(t) && !hir_contains_this(t)),
@@ -523,7 +565,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                             }
                             let origin = self
                                 .instantiated_struct_origins
-                                .borrow()
+                                .read()
+                                .unwrap()
                                 .get(&cur_struct_name)
                                 .cloned();
                             if let Some((origin, _)) = origin {
@@ -533,7 +576,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                             }
                         }
                     }
-                    if let Some(s_ty) = self.ctx.structs.borrow().get(&resolved_name) {
+                    if let Some(s_ty) = self.ctx.structs.read().unwrap().get(&resolved_name) {
                         return Some(HirType::struct_type(
                             resolved_name,
                             s_ty.unmangled_name,
@@ -561,10 +604,12 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 }
             }
             HirExpr::Ref { expr, .. } => self.concrete_type_of(expr),
-            HirExpr::Cast { target_type, .. } => Some(*target_type),
+            HirExpr::Cast { target_type, .. } | HirExpr::Coerce { target_type, .. } => {
+                Some(*target_type)
+            }
             HirExpr::ModuleAccess(acc) => {
                 let (&struct_name, module_path) = acc.path.split_last()?;
-                let target_key = if self.ctx.structs.borrow().contains_key(&struct_name) {
+                let target_key = if self.ctx.structs.read().unwrap().contains_key(&struct_name) {
                     struct_name
                 } else {
                     self.ctx
@@ -582,7 +627,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                         }
                         if let Some((origin, _)) = self
                             .instantiated_struct_origins
-                            .borrow()
+                            .read()
+                            .unwrap()
                             .get(&cur_struct_name)
                             .cloned()
                         {
@@ -592,7 +638,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                         }
                     }
                 }
-                if let Some(s_ty) = self.ctx.structs.borrow().get(&target_key) {
+                if let Some(s_ty) = self.ctx.structs.read().unwrap().get(&target_key) {
                     return Some(HirType::struct_type(
                         target_key,
                         s_ty.unmangled_name,
@@ -631,7 +677,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             _ => return None,
         };
 
-        let structs = self.ctx.structs.borrow();
+        let structs = self.ctx.structs.read().unwrap();
         let hir_struct = structs.get(&struct_name)?;
         let field_def = hir_struct.fields.iter().find(|f| f.name == field)?;
         Some(field_def.field_type)
@@ -683,7 +729,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let field_types: Vec<HirType<'a, 'bump>> = self
             .ctx
             .structs
-            .borrow()
+            .read()
+            .unwrap()
             .get(&env_name)
             .map(|s| s.fields.iter().map(|f| f.field_type).collect())
             .unwrap_or_default();

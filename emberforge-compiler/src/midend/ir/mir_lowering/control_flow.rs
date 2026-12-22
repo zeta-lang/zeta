@@ -34,7 +34,7 @@ type ArmEdge<'a, 'bump> = (BlockId, VarSnapshot, DropMoveState<'a, 'bump>);
 ///
 /// One `LoopCtx` is pushed on `loop_stack` when a loop starts and popped when its
 /// body is finished, so `loop_stack.last()` is always the innermost loop, which is
-/// exactly the loop an unlabeled `break` / `continue` refers to.
+/// exactly the loop an unlabeled `break` or `continue` refer to.
 pub struct LoopCtx<'a, 'bump> {
     /// Where `continue` jumps to (the loop header for `while` or the
     /// increment block for `for`).
@@ -50,7 +50,7 @@ pub struct LoopCtx<'a, 'bump> {
     /// The block (== `break_target`) whose phis a `break` must contribute
     /// an edge to.
     pub(super) break_join_phis: Vec<PendingPhi>,
-    /// `scope_stack.len()` when the loop began. `break` / `continue` must emit drops for
+    /// `scope_stack.len()` when the loop began. `break` and `continue` must emit drops for
     /// every scope *deeper* than this (the ones they are jumping out of), and none of the
     /// scopes that stay alive.
     pub(super) scope_depth_at_entry: usize,
@@ -131,7 +131,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             vars: Vec::new(),
             drops: Vec::new(),
         };
-        let cond = self.lower_expr_scoped(condition);
+        let cond = self.lower_expr_scoped(condition, span);
 
         let narrowed_before = self.narrowed_fields.clone();
 
@@ -200,9 +200,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ) -> IfArm {
         self.current_block_data.switch_to(then_bb);
         self.scope_stack.push(DropScope::default());
-        let then_narrowed = self.narrow_nonnull(condition, true);
+        let then_narrowed = self.narrow_nonnull(condition, true, span);
         let then_narrowed_path = self.narrow_nonnull_path(condition, true);
-        let value = self.lower_block_value_inner(then_block, expected);
+        let value = self.lower_block_value_inner(then_block, expected, span);
         let then_scope = self.scope_stack.pop().unwrap();
 
         // Undo the narrowing so it does not escape the arm.
@@ -253,12 +253,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         join: &mut IfJoin<'a, 'bump>,
     ) -> IfArm {
         self.current_block_data.switch_to(else_bb);
-        let else_narrowed = self.narrow_nonnull(condition, false);
+        let else_narrowed = self.narrow_nonnull(condition, false, span);
         let else_narrowed_path = self.narrow_nonnull_path(condition, false);
         let value = match else_block {
             Some(HirStmt::Block { body, span: _ }) => {
                 self.scope_stack.push(DropScope::default());
-                let v = self.lower_block_value_inner(body, expected);
+                let v = self.lower_block_value_inner(body, expected, span);
                 let else_scope = self.scope_stack.pop().unwrap();
                 if !self.block_terminated() {
                     self.emit_scope_drops(&else_scope, span);
@@ -385,6 +385,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         cond: &HirExpr<'a, 'bump>,
         body: &HirStmt<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) {
         let pre_loop_bb = self.current_block_data.current_block;
         let vars_before = self.var_map.clone();
@@ -398,7 +399,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         let (header_phis, header_drop) = self.open_loop_header(cond_bb, pre_loop_bb, &vars_before);
 
-        let cond_val = self.lower_expr_scoped(cond);
+        let cond_val = self.lower_expr_scoped(cond, span);
         let cond_end = self.current_block_data.current_block;
         self.emit(Instruction::Branch {
             cond: Operand::Value(cond_val),
@@ -412,7 +413,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         self.push_loop_ctx(cond_bb, after_bb, &header_phis, &exit_phis);
 
         self.var_map = header_vars;
-        self.lower_loop_body(body_bb, Some(cond), body);
+        self.lower_loop_body(body_bb, Some(cond), body, span);
         self.jump_with_join_edge(cond_bb, &header_phis);
         let ctx = self.loop_stack.pop().unwrap();
 
@@ -442,9 +443,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         condition: Option<&'bump HirExpr<'a, 'bump>>,
         increment: Option<&'bump HirExpr<'a, 'bump>>,
         body: &HirStmt<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) {
         if let Some(init_stmt) = init {
-            self.lower_stmt(init_stmt);
+            self.lower_stmt(init_stmt, span);
         }
 
         let pre_loop_bb = self.current_block_data.current_block;
@@ -460,7 +462,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
         let (header_phis, header_drop) = self.open_loop_header(cond_bb, pre_loop_bb, &vars_before);
 
-        let cond_end = self.lower_for_condition(condition, cond_bb, body_bb, after_bb);
+        let cond_end = self.lower_for_condition(condition, cond_bb, body_bb, after_bb, span);
         let header_vars = self.var_map.clone();
 
         let exit_phis = self.open_loop_exit_join(after_bb, cond_end, &header_vars);
@@ -472,7 +474,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         self.push_loop_ctx(incr_bb, after_bb, &incr_phis, &exit_phis);
 
         self.var_map = header_vars;
-        self.lower_loop_body(body_bb, condition, body);
+        self.lower_loop_body(body_bb, condition, body, span);
         self.jump_with_join_edge(incr_bb, &incr_phis);
         let ctx = self.loop_stack.pop().unwrap();
 
@@ -483,6 +485,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             &header_phis,
             &header_drop,
             increment,
+            span,
         );
 
         self.narrowed_fields = narrowed_before;
@@ -571,10 +574,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         cond_bb: BlockId,
         body_bb: BlockId,
         after_bb: BlockId,
+        span: SourceSpan<'a>,
     ) -> BlockId {
         match condition {
             Some(cond_expr) => {
-                let cond_val = self.lower_expr_scoped(cond_expr);
+                let cond_val = self.lower_expr_scoped(cond_expr, span);
                 let cond_end = self.current_block_data.current_block;
                 self.emit(Instruction::Branch {
                     cond: Operand::Value(cond_val),
@@ -602,15 +606,16 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         body_bb: BlockId,
         condition: Option<&HirExpr<'a, 'bump>>,
         body: &HirStmt<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) {
         self.current_block_data.switch_to(body_bb);
         self.narrowed_fields.clear();
         let mut loop_narrowed = None;
         if let Some(cond_expr) = condition {
-            loop_narrowed = self.narrow_nonnull(cond_expr, true);
+            loop_narrowed = self.narrow_nonnull(cond_expr, true, span);
             self.narrow_nonnull_path(cond_expr, true);
         }
-        self.lower_stmt(body);
+        self.lower_stmt(body, span);
         Self::revert_narrow_in_map(&mut self.var_map, loop_narrowed);
         self.narrowed_fields.clear();
     }
@@ -644,6 +649,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         header_phis: &[PendingPhi],
         header_drop: &DropMoveState<'a, 'bump>,
         increment: Option<&HirExpr<'a, 'bump>>,
+        span: SourceSpan<'a>,
     ) {
         self.var_map = incr_phis
             .iter()
@@ -653,7 +659,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         self.narrowed_fields.clear();
         self.drop_state = header_drop.clone();
         if let Some(inc_expr) = increment {
-            let _ = self.lower_expr_scoped(inc_expr);
+            let _ = self.lower_expr_scoped(inc_expr, span);
         }
         self.jump_with_join_edge(cond_bb, header_phis);
     }
@@ -1000,7 +1006,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         let drop_before = self.drop_state.clone();
         let mut live_drop = Vec::new();
         let narrowed_before = self.narrowed_fields.clone();
-        let cond_val = self.lower_expr_scoped(cond);
+        let cond_val = self.lower_expr_scoped(cond, span);
         let pre_if_bb = self.current_block_data.current_block;
         let vars_before = self.var_map.clone();
 
@@ -1070,9 +1076,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ) -> Option<(BlockId, VarSnapshot)> {
         self.current_block_data.switch_to(then_bb);
         self.scope_stack.push(DropScope::default());
-        let then_narrowed = self.narrow_nonnull(cond, true);
+        let then_narrowed = self.narrow_nonnull(cond, true, span);
         self.narrow_nonnull_path(cond, true);
-        self.lower_stmt_seq(then_block);
+        self.lower_stmt_seq(then_block, span);
         let then_scope = self.scope_stack.pop().unwrap();
 
         if self.block_terminated() {
@@ -1122,12 +1128,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         live_drop: &mut Vec<DropMoveState<'a, 'bump>>,
     ) -> Option<(BlockId, VarSnapshot)> {
         self.current_block_data.switch_to(else_bb);
-        let else_narrowed = self.narrow_nonnull(cond, false);
+        let else_narrowed = self.narrow_nonnull(cond, false, span);
         self.narrow_nonnull_path(cond, false);
 
         if let Some(else_stmt) = else_block {
             self.scope_stack.push(DropScope::default());
-            self.lower_stmt(else_stmt);
+            self.lower_stmt(else_stmt, span);
         }
 
         if self.block_terminated() {
@@ -1162,6 +1168,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         raw_val: Value,
         pattern: &HirErrorHandlerPattern<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) {
         let branches: Vec<(HirType, Option<StrId>, &[HirStmt])> = match pattern {
             HirErrorHandlerPattern::Single {
@@ -1238,7 +1245,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 });
                 self.var_map.insert(*b, payload);
             }
-            self.lower_catch_arm_body(error_type, *body);
+            self.lower_catch_arm_body(error_type, *body, span);
         }
     }
 
@@ -1285,10 +1292,15 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         });
     }
 
-    fn lower_catch_arm_body(&mut self, error_type: &HirType, body: &'bump [HirStmt<'a, 'bump>]) {
+    fn lower_catch_arm_body(
+        &mut self,
+        error_type: &HirType,
+        body: &'bump [HirStmt<'a, 'bump>],
+        span: SourceSpan<'a>,
+    ) {
         let saved = self.drop_state.clone();
-        self.lower_stmt_seq(body);
-        if !body.last().map_or(false, Self::stmt_diverges) {
+        self.lower_stmt_seq(body, span);
+        if !body.last().is_some_and(Self::stmt_diverges) {
             panic!(
                 "`catch` arm for `{:?}` must end in return, throw, break, or continue",
                 error_type
@@ -1411,7 +1423,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         span: SourceSpan<'a>,
         expected: Option<&SsaType>, // the *unwrapped* type, if known
     ) -> Value {
-        let raw = self.lower_expr(value);
+        let raw = self.lower_expr(value, span);
         let raw_ty = self
             .value_type(raw)
             .cloned()
@@ -1444,7 +1456,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         self.var_map = vars_before.clone();
         self.drop_state = drop_after_move;
         self.narrowed_fields = narrowed_before.clone();
-        let unwrapped = self.unwrap_known_nonnull(val, &ty);
+        let unwrapped = self.unwrap_known_nonnull(val, &ty, span);
 
         let Some(else_edge) = else_edge else {
             return unwrapped; // else diverged: one path, no merge needed
@@ -1481,7 +1493,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ) -> (Value, Option<ArmEdge<'a, 'bump>>) {
         self.current_block_data.switch_to(none_bb);
         self.scope_stack.push(DropScope::default());
-        let else_val = self.lower_block_value_inner(else_body, expected);
+        let else_val = self.lower_block_value_inner(else_body, expected, span);
         let else_scope = self.scope_stack.pop().unwrap();
 
         // Divergence is a property of the lowered CFG, not of the last statement's syntax.
@@ -1598,7 +1610,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         if let Some(e) = expr {
             self.record_move_if_any(e);
         }
-        let value = expr.map(|e| Operand::Value(self.lower_return_value(e)));
+        let value = expr.map(|e| Operand::Value(self.lower_return_value(e, span)));
         self.emit_drops_for_return(span);
         self.emit(Instruction::Ret { value });
     }
@@ -1612,16 +1624,15 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ///   (so literals pick the right width), then wrapped into the tagged-nullable shape if the
     ///   return type is nullable and the value is not yet one (`coerce_into_tagged_nullable`).
     /// * With no declared return type, the expression is lowered normally.
-    fn lower_return_value(&mut self, e: &HirExpr<'a, 'bump>) -> Value {
+    fn lower_return_value(&mut self, e: &HirExpr<'a, 'bump>, span: SourceSpan<'a>) -> Value {
         match e {
             HirExpr::Null(_) => self.lower_null_as(self.return_type),
             _ => match self.return_type {
                 Some(ref rt) => {
                     let expected = lower_type_hir(rt, self.enums, self.structs);
-                    let v = self.lower_expr_expected(e, &expected);
-                    self.coerce_into_tagged_nullable(v, &expected)
+                    self.lower_expr_expected(e, &expected, span)
                 }
-                None => self.lower_expr(e),
+                None => self.lower_expr(e, span),
             },
         }
     }
@@ -1795,8 +1806,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
 
     /// Lowers a block of statements whose *last expression is its value*, with no type hint.
     /// Wrapper over [`Self::lower_block_value_inner`].
-    pub(super) fn lower_block_value(&mut self, stmts: &[HirStmt<'a, 'bump>]) -> Value {
-        self.lower_block_value_inner(stmts, None)
+    pub(super) fn lower_block_value(
+        &mut self,
+        stmts: &[HirStmt<'a, 'bump>],
+        span: SourceSpan<'a>,
+    ) -> Value {
+        self.lower_block_value_inner(stmts, None, span)
     }
 
     /// Lowers `stmts` as a block that produces a value (the language is expression-oriented:
@@ -1815,6 +1830,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         stmts: &[HirStmt<'a, 'bump>],
         expected: Option<&SsaType>,
+        span: SourceSpan<'a>,
     ) -> Value {
         if stmts.is_empty() {
             return self.unit_value();
@@ -1824,19 +1840,20 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             if self.block_terminated() {
                 return self.unreachable_value();
             }
-            self.lower_stmt_inner(&stmts[i], Some(&stmts[i + 1..]));
+            self.lower_stmt_inner(&stmts[i], Some(&stmts[i + 1..]), span);
         }
-        self.lower_trailing_stmt_value(last, expected)
+        self.lower_trailing_stmt_value(last, expected, span)
     }
 
     fn lower_trailing_stmt_value(
         &mut self,
         last: &HirStmt<'a, 'bump>,
         expected: Option<&SsaType>,
+        span: SourceSpan<'a>,
     ) -> Value {
         match (last, expected) {
-            (HirStmt::Expr(e), Some(exp)) => self.lower_expr_expected(e, exp),
-            (HirStmt::Expr(e), None) => self.lower_expr(e),
+            (HirStmt::Expr(e), Some(exp)) => self.lower_expr_expected(e, exp, span),
+            (HirStmt::Expr(e), None) => self.lower_expr(e, span),
 
             (HirStmt::Match { expr, arms, span }, _) => match expected {
                 Some(exp) => self.lower_match_expr_inner(expr, arms, *span, Some(exp)),
@@ -1846,15 +1863,17 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         arms,
                         span: Default::default(),
                     };
-                    self.lower_expr(&match_expr)
+                    self.lower_expr(&match_expr, *span)
                 }
             },
 
             (HirStmt::UnsafeBlock { body }, _) => {
                 self.unsafe_depth += 1;
                 let v = match body {
-                    HirStmt::Block { body, .. } => self.lower_block_value_inner(body, expected),
-                    other => self.lower_stmt_then_unit(other),
+                    HirStmt::Block { body, .. } => {
+                        self.lower_block_value_inner(body, expected, span)
+                    }
+                    other => self.lower_stmt_then_unit(other, span),
                 };
                 self.unsafe_depth -= 1;
                 v
@@ -1875,18 +1894,20 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     else_block: None, ..
                 },
                 _,
-            ) => self.lower_stmt_then_unit(last),
+            ) => self.lower_stmt_then_unit(last, span),
 
-            (HirStmt::Block { body, span: _ }, _) => self.lower_block_value_inner(body, expected),
+            (HirStmt::Block { body, span: _ }, _) => {
+                self.lower_block_value_inner(body, expected, span)
+            }
 
-            (other, _) => self.lower_stmt_then_unit(other),
+            (other, _) => self.lower_stmt_then_unit(other, span),
         }
     }
 
     /// Lowers `stmt` for its effects only and returns a value for it: an unreachable `Void` if the
     /// statement ended the block (it diverged), otherwise a unit value.
-    fn lower_stmt_then_unit(&mut self, stmt: &HirStmt<'a, 'bump>) -> Value {
-        self.lower_stmt(stmt);
+    fn lower_stmt_then_unit(&mut self, stmt: &HirStmt<'a, 'bump>, span: SourceSpan<'a>) -> Value {
+        self.lower_stmt(stmt, span);
         if self.block_terminated() {
             self.unreachable_value()
         } else {
@@ -1904,7 +1925,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             .bb()
             .instructions
             .last()
-            .map_or(false, |i| ir::ssa_ir::inst_is_terminator(i))
+            .is_some_and(|i| ir::ssa_ir::inst_is_terminator(i))
     }
 
     /// Returns a fresh `Void`-typed value standing for "no meaningful value" (a statement used where an

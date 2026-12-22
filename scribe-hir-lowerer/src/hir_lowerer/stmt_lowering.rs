@@ -1,7 +1,8 @@
 use super::context::HirLowerer;
 use ir::ast::{self, Block, ElseBranch, ErrorHandlerPattern, LetStmt, MatchArm, Stmt, Type};
 use ir::hir::{
-    HirErrorHandlerBranch, HirErrorHandlerPattern, HirMatchArm, HirStmt, HirType, StrId,
+    HirErrorHandlerBranch, HirErrorHandlerPattern, HirExpr, HirMatchArm, HirStmt, HirTypeKind,
+    StrId,
 };
 
 impl<'a, 'bump> HirLowerer<'a, 'bump> {
@@ -283,58 +284,63 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
     }
 
     fn lower_let_stmt(&self, l: &LetStmt<'a, 'bump>) -> HirStmt<'a, 'bump> {
-        let inferred_ty = l.type_annotation == Type::infer(l.type_annotation.span);
-        let value = self.lower_expr_expected(
-            l.value,
-            if inferred_ty {
-                HirType::unknown(l.span)
-            } else {
-                self.lower_type(&l.type_annotation, l.span)
-            },
-        );
-        let final_type: HirType<'a, 'bump> = if inferred_ty {
-            self.infer_type(&value)
+        let is_infer = l.type_annotation.kind == ast::TypeKind::Infer;
+        let annotated = !is_infer;
+        let declared = annotated.then(|| self.lower_type(&l.type_annotation, l.span));
+
+        // A top-level static's initializer has its own inferred entry; locals use the body's.
+        let static_top = l.is_static && !self.in_body();
+        if static_top {
+            self.enter_addr(l.value as *const _ as usize);
+        }
+        let mut value = self.lower_expr(l.value);
+
+        let from_inference = if annotated {
+            None
+        } else if static_top {
+            self.current_entry().map(|e| e.types.ret)
         } else {
-            self.lower_type(&l.type_annotation, l.span)
+            self.inferred_local_ty(l.ident, l.span)
+        }
+        .and_then(|g| self.hir_type_checked(g, l.span));
+
+        if static_top {
+            self.leave_body();
+        }
+
+        let final_type = match (declared, from_inference) {
+            (Some(d), _) => d,
+            (None, Some(t)) => t,
+            (None, None) => {
+                self.ctx
+                    .type_fallbacks
+                    .set(self.ctx.type_fallbacks.get() + 1);
+                self.infer_type(&value)
+            }
         };
+        if let Some(d) = declared {
+            value = match value {
+                HirExpr::Undefined { span, ty: t } if matches!(t.kind, HirTypeKind::Unknown) => {
+                    HirExpr::Undefined { span, ty: d }
+                }
+                HirExpr::Uninit { span, ty: t } if matches!(t.kind, HirTypeKind::Unknown) => {
+                    HirExpr::Uninit { span, ty: d }
+                }
+                other => other,
+            }
+        }
 
         let catch_pattern = l.catch_pattern.as_ref().map(|pat| {
-            // `catch` is only legal when the value expression's callee declares `throws`.
-            /*
-            let declared_throws = self.ctx.throws_of(&l.value);
-            if declared_throws.is_empty() {
-                self.ctx
-                    .diag
-                    .borrow_mut()
-                    .record_error("`catch` used on an expression that cannot throw", l.span);
-            }
-            */
-
             let lower_branch = |error_type: &Type<'a, 'bump>,
                                 binding: Option<StrId>,
                                 body: &'bump Block<'a, 'bump>| {
                 let hir_error_type = self.lower_type(error_type, l.span);
-
-                // Every named catch branch must correspond to a type the callee actually throws.
-                /*
-                if !declared_throws.iter().any(|t| *t == hir_error_type) {
-                    self.ctx.diag.borrow_mut().record_error(
-                        format!(
-                            "`catch` branch handles `{}`, which this expression never throws",
-                            hir_error_type
-                        ),
-                        l.span,
-                    );
-                }
-                */
-
                 if let Some(b) = binding {
                     self.ctx
                         .variable_types
                         .borrow_mut()
                         .insert(b, hir_error_type);
                 }
-
                 let body_stmts = self.lower_block(body);
                 (hir_error_type, body_stmts)
             };
@@ -371,18 +377,6 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                             }
                         })
                         .collect();
-
-                    /*
-                    for thrown in &declared_throws {
-                        if !lowered.iter().any(|br| br.error_type == *thrown) {
-                            self.ctx.diag.borrow_mut().record_error(
-                                format!("non-exhaustive `catch`: missing branch for `{}`", thrown),
-                                l.span,
-                            );
-                        }
-                    }
-                    */
-
                     HirErrorHandlerPattern::Multiple {
                         branches: self.ctx.bump.alloc_slice(&lowered),
                     }
@@ -405,7 +399,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             span: l.span,
             manual: l.manual,
             visibility: l.visibility,
-            inferred_ty,
+            inferred_ty: is_infer,
         }
     }
 }

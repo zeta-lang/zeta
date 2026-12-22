@@ -1,23 +1,23 @@
 use super::naming::instantiate_struct_name;
 use super::type_substitution::substitute_type;
 use crate::hir_lowerer::context::LoweringCtx;
+use crate::hir_lowerer::monomorphization::anon_types::canonicalize_anon_type;
 use crate::hir_lowerer::monomorphization::assertions::contains_unresolved_generic;
 use crate::hir_lowerer::monomorphization::naming::instantiate_enum_name;
 use crate::hir_lowerer::monomorphization::suffix_for_subs;
 use ir::hir::{HirEnum, HirEnumVariant, HirField, HirStruct, HirType, HirTypeKind, StrId};
 use ir::hir_utils::hir_contains_this;
 use ir::ir_hasher::FxHashMap;
-use std::cell::RefCell;
-use std::rc::Rc;
-use zetaruntime::bump::GrowableBump;
+use std::sync::{Arc, RwLock};
+use zetaruntime::arena::GrowableAtomicBump;
 
 pub fn instantiate_enum_for_types<'a, 'bump>(
     ctx: &LoweringCtx<'a, 'bump>,
-    instantiated_enums: &Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    instantiated_enum_origins: &Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+    instantiated_enums: &Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    instantiated_enum_origins: &Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
     base_id: StrId,
     concrete_args: &[HirType<'a, 'bump>],
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> Option<HirEnum<'a, 'bump>> {
     if concrete_args
         .iter()
@@ -27,7 +27,7 @@ pub fn instantiate_enum_for_types<'a, 'bump>(
     }
 
     if concrete_args.is_empty() {
-        return ctx.enums.borrow().get(&base_id).copied();
+        return ctx.enums.read().unwrap().get(&base_id).copied();
     }
 
     if concrete_args
@@ -37,35 +37,33 @@ pub fn instantiate_enum_for_types<'a, 'bump>(
         return None;
     }
 
-    let binding = ctx.enums.borrow();
-    let base = binding.get(&base_id)?;
-    let type_map = if let Some(generics) = &base.generics {
-        let mut map = FxHashMap::default();
-        for (param, arg) in generics.iter().zip(concrete_args) {
-            map.insert(param.name, arg.clone());
-        }
-        map
-    } else {
-        FxHashMap::default()
+    let (base, type_map) = {
+        let binding = ctx.enums.read().unwrap();
+        let base = binding.get(&base_id)?.clone();
+        let type_map = if let Some(generics) = &base.generics {
+            let mut map = FxHashMap::default();
+            for (param, arg) in generics.iter().zip(concrete_args) {
+                map.insert(param.name, arg.clone());
+            }
+            map
+        } else {
+            FxHashMap::default()
+        };
+        (base, type_map)
     };
     let suffix = suffix_for_subs(ctx.context.clone(), &type_map);
     let key = (base_id, suffix);
 
     {
-        let cache = instantiated_enums.borrow();
+        let cache = instantiated_enums.read().unwrap();
         if let Some(cached) = cache.get(&key) {
-            let ptr = ctx.enums.borrow().get(cached).copied();
+            let ptr = ctx.enums.read().unwrap().get(cached).copied();
             if ptr.is_some() {
                 return ptr;
             }
         }
     }
-    drop(binding);
 
-    let base = {
-        let enums = ctx.enums.borrow();
-        enums.get(&base_id)?.clone()
-    };
     let mut new_enum = base.clone();
     let interned = instantiate_enum_name(concrete_args, &base, ctx.context.clone());
     new_enum.name = interned;
@@ -99,23 +97,31 @@ pub fn instantiate_enum_for_types<'a, 'bump>(
     }
 
     {
-        let mut enums = ctx.enums.borrow_mut();
+        let mut enums = ctx.enums.write().unwrap();
         enums.insert(interned, new_enum);
-        instantiated_enums.borrow_mut().insert(key, new_enum.name);
+        instantiated_enums
+            .write()
+            .unwrap()
+            .insert(key, new_enum.name);
         instantiated_enum_origins
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert(interned, (base_id, concrete_args.to_vec()));
     }
 
-    let interfaces = { ctx.struct_interfaces.borrow().get(&base_id).cloned() };
+    let interfaces = { ctx.struct_interfaces.read().unwrap().get(&base_id).cloned() };
     if let Some(interfaces) = interfaces {
         ctx.struct_interfaces
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert(interned, interfaces);
     }
-    let methods = { ctx.struct_methods.borrow().get(&base_id).cloned() };
+    let methods = { ctx.struct_methods.read().unwrap().get(&base_id).cloned() };
     if let Some(methods) = methods {
-        ctx.struct_methods.borrow_mut().insert(interned, methods);
+        ctx.struct_methods
+            .write()
+            .unwrap()
+            .insert(interned, methods);
     }
 
     Some(new_enum)
@@ -123,13 +129,13 @@ pub fn instantiate_enum_for_types<'a, 'bump>(
 
 pub fn instantiate_struct_for_types<'a, 'bump>(
     ctx: &LoweringCtx<'a, 'bump>,
-    instantiated_structs: &Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    instantiated_struct_origins: &Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
-    instantiated_enums: &Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    instantiated_enum_origins: &Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+    instantiated_structs: &Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    instantiated_struct_origins: &Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+    instantiated_enums: &Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    instantiated_enum_origins: &Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
     base_id: StrId,
     concrete_args: &[HirType<'a, 'bump>],
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> Option<HirStruct<'a, 'bump>> {
     if concrete_args
         .iter()
@@ -139,7 +145,7 @@ pub fn instantiate_struct_for_types<'a, 'bump>(
     }
 
     if concrete_args.is_empty() {
-        return ctx.structs.borrow().get(&base_id).copied();
+        return ctx.structs.read().unwrap().get(&base_id).copied();
     }
 
     if concrete_args
@@ -149,10 +155,12 @@ pub fn instantiate_struct_for_types<'a, 'bump>(
         return None;
     }
 
-    let binding = ctx.structs.borrow();
-    let base = binding.get(&base_id)?;
+    let base_owned = {
+        let binding = ctx.structs.read().unwrap();
+        binding.get(&base_id)?.clone()
+    };
     let mut full_concrete_args = concrete_args.to_vec();
-    if let Some(generics) = &base.generics {
+    if let Some(generics) = &base_owned.generics {
         if full_concrete_args.len() < generics.len() {
             let mut subs = FxHashMap::default();
             for (param, arg) in generics.iter().zip(full_concrete_args.iter()) {
@@ -170,7 +178,7 @@ pub fn instantiate_struct_for_types<'a, 'bump>(
             }
         }
     }
-    let type_map = if let Some(generics) = &base.generics {
+    let type_map = if let Some(generics) = &base_owned.generics {
         let mut map = FxHashMap::default();
         for (param, arg) in generics.iter().zip(full_concrete_args.iter()) {
             map.insert(param.name, arg.clone());
@@ -182,37 +190,40 @@ pub fn instantiate_struct_for_types<'a, 'bump>(
     let suffix = suffix_for_subs(ctx.context.clone(), &type_map);
     let key = (base_id, suffix);
     {
-        let cache = instantiated_structs.borrow();
+        let cache = instantiated_structs.read().unwrap();
         if let Some(cached) = cache.get(&key) {
-            let ptr = ctx.structs.borrow().get(cached).copied();
+            let ptr = ctx.structs.read().unwrap().get(cached).copied();
             if ptr.is_some() {
                 return ptr;
             }
         }
     }
 
-    let interned = instantiate_struct_name(&full_concrete_args, base, ctx.context.clone());
-    let base_owned = base.clone();
-    drop(binding);
+    let interned = instantiate_struct_name(&full_concrete_args, &base_owned, ctx.context.clone());
 
     let mut placeholder = base_owned.clone();
     placeholder.name = interned;
     placeholder.generics = None;
-    ctx.structs.borrow_mut().insert(interned, placeholder);
-    instantiated_structs.borrow_mut().insert(key, interned);
+    ctx.structs.write().unwrap().insert(interned, placeholder);
+    instantiated_structs.write().unwrap().insert(key, interned);
     instantiated_struct_origins
-        .borrow_mut()
+        .write()
+        .unwrap()
         .insert(interned, (base_id, full_concrete_args.clone()));
 
-    let interfaces = { ctx.struct_interfaces.borrow().get(&base_id).cloned() };
+    let interfaces = { ctx.struct_interfaces.read().unwrap().get(&base_id).cloned() };
     if let Some(interfaces) = interfaces {
         ctx.struct_interfaces
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert(interned, interfaces);
     }
-    let methods = { ctx.struct_methods.borrow().get(&base_id).cloned() };
+    let methods = { ctx.struct_methods.read().unwrap().get(&base_id).cloned() };
     if let Some(methods) = methods {
-        ctx.struct_methods.borrow_mut().insert(interned, methods);
+        ctx.struct_methods
+            .write()
+            .unwrap()
+            .insert(interned, methods);
     }
 
     let mut new_struct = base_owned.clone();
@@ -248,21 +259,21 @@ pub fn instantiate_struct_for_types<'a, 'bump>(
     }
 
     let new_struct_ptr = new_struct.clone();
-    ctx.structs.borrow_mut().insert(interned, new_struct);
+    ctx.structs.write().unwrap().insert(interned, new_struct);
 
     Some(new_struct_ptr)
 }
 
 pub fn direct_method_lookup<'a, 'bump>(
     ctx: &LoweringCtx<'a, 'bump>,
-    instantiated_structs: &Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    instantiated_struct_origins: &Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
-    instantiated_enums: &Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    instantiated_enum_origins: &Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+    instantiated_structs: &Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    instantiated_struct_origins: &Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+    instantiated_enums: &Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    instantiated_enum_origins: &Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
     struct_name: &StrId,
     struct_args: &[HirType<'a, 'bump>],
     method_name: &StrId,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> Option<StrId> {
     let concrete_name = if struct_args.is_empty() {
         *struct_name
@@ -279,19 +290,19 @@ pub fn direct_method_lookup<'a, 'bump>(
         )?
         .name
     };
-    let struct_methods = ctx.struct_methods.borrow();
+    let struct_methods = ctx.struct_methods.read().unwrap();
     let methods = struct_methods.get(&concrete_name)?;
     methods.get(method_name).map(|m| *m)
 }
 
-fn instantiate_type_recursively_ctx<'a, 'bump>(
+pub(crate) fn instantiate_type_recursively_ctx<'a, 'bump>(
     ctx: &LoweringCtx<'a, 'bump>,
-    instantiated_structs: &Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    instantiated_struct_origins: &Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
-    instantiated_enums: &Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
-    instantiated_enum_origins: &Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+    instantiated_structs: &Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    instantiated_struct_origins: &Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+    instantiated_enums: &Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
+    instantiated_enum_origins: &Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
     ty: HirType<'a, 'bump>,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> HirType<'a, 'bump> {
     let span = ty.span;
     match ty.kind {
@@ -509,6 +520,62 @@ fn instantiate_type_recursively_ctx<'a, 'bump>(
             )),
             span,
         ),
+        HirTypeKind::AnonStruct { fields } => {
+            let new_fields: Vec<HirField<'a, 'bump>> = fields
+                .iter()
+                .map(|f| HirField {
+                    field_type: instantiate_type_recursively_ctx(
+                        ctx,
+                        instantiated_structs,
+                        instantiated_struct_origins,
+                        instantiated_enums,
+                        instantiated_enum_origins,
+                        f.field_type,
+                        bump,
+                    ),
+                    ..*f
+                })
+                .collect();
+            canonicalize_anon_type(
+                ctx,
+                HirType::anon_struct(bump.alloc_slice(&new_fields), span),
+                bump,
+            )
+        }
+        HirTypeKind::AnonEnum { variants } => {
+            let new_variants: Vec<HirEnumVariant<'a, 'bump>> = variants
+                .iter()
+                .map(|v| {
+                    let new_fields: Vec<HirField<'a, 'bump>> = v
+                        .fields
+                        .iter()
+                        .map(|f| HirField {
+                            field_type: instantiate_type_recursively_ctx(
+                                ctx,
+                                instantiated_structs,
+                                instantiated_struct_origins,
+                                instantiated_enums,
+                                instantiated_enum_origins,
+                                f.field_type,
+                                bump,
+                            ),
+                            ..*f
+                        })
+                        .collect();
+                    HirEnumVariant {
+                        name: v.name,
+                        fields: bump.alloc_slice(&new_fields),
+                        span: v.span,
+                    }
+                })
+                .collect();
+            canonicalize_anon_type(
+                ctx,
+                HirType::anon_enum(bump.alloc_slice(&new_variants), span),
+                bump,
+            )
+        }
+
         HirTypeKind::Tuple(hir_types) => {
             let types: Vec<HirType<'a, 'bump>> = hir_types
                 .iter()

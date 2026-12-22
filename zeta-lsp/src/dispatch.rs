@@ -1,6 +1,9 @@
 #![allow(unused)]
 use anyhow::{Context, Result};
+use codex_dependency_graph::file_loader::choose_file_loader;
+use codex_dependency_graph::nodes::TypeDeclKind;
 use ir::ast::{ExternModifier, FuncSafety, InlineModifier, Stmt, Visibility};
+use ir::graph_ids::{ItemKey, ItemRole, ModuleId};
 use ir::hir::{
     HirEnum, HirFunc, HirGeneric, HirInterface, HirParam, HirStruct, HirType, HirTypeKind, StrId,
 };
@@ -29,10 +32,11 @@ use sentinel_typechecker::type_checker::SymbolId;
 use sentinel_typechecker::{TypeChecker, TypeContext};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use zeta_compiler_api::ReachableStatus;
 use zeta_compiler_api::file_handling::compiler_lib_path;
-use zeta_compiler_api::file_loader::choose_file_loader;
 
 use crate::implementations::{all_modules, go_to_implementation, implementations_of};
 use crate::lsp_diagnostics::group_by_file;
@@ -48,6 +52,8 @@ use lsp_types::CompletionItemKind as K;
 use crate::text_utils::byte_offset_from_utf16;
 
 use crate::state::ModuleCandidates;
+
+const AUTO_IMPORTED: &[&str] = &["io", "env", "threads", "process"];
 
 struct ImportSite {
     pos: Position,
@@ -68,13 +74,12 @@ impl ImportSite {
 }
 
 /// Where new `import` lines go: after the last import, else after `package`, else the top.
-fn import_site<'a, 'bump>(state: &ServerState<'a, 'bump>, module_idx: usize) -> Option<ImportSite> {
+fn import_site<'a, 'bump>(
+    state: &ServerState<'a, 'bump>,
+    module_idx: ModuleId,
+) -> Option<ImportSite> {
     let src = state.compiler.source_text(module_idx)?;
-    let stmts = &state
-        .compiler
-        .module_with_arena(module_idx)?
-        .parse_result
-        .statements;
+    let stmts = state.compiler.module_stmts(module_idx)?;
     let (mut last_import, mut package) = (None::<usize>, None::<usize>);
     for s in stmts.iter() {
         match s.peel().1 {
@@ -117,21 +122,23 @@ fn import_site<'a, 'bump>(state: &ServerState<'a, 'bump>, module_idx: usize) -> 
 fn build_module_candidates<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &TypeContext<'a, 'bump>,
-    m: usize,
+    m: ModuleId,
 ) -> ModuleCandidates {
     let (package, package_segments) = {
         let dep = state.compiler.dep_graph_ref().borrow();
+        let g = dep.get_graph();
         (
-            dep.get_module_package(m).map(|p| p.as_str().to_string()),
-            dep.package_segments(m).map(|s| s.to_vec()),
+            g.get_module_package(m, &ctx.string_pool)
+                .map(|p| p.as_str().to_string()),
+            g.get_package_segments(m).map(|s| s.to_vec()),
         )
     };
     let mut items = Vec::new();
-    if let (Some(arena), Some(src)) = (
-        state.compiler.module_with_arena(m),
+    if let (Some(stmts), Some(src)) = (
+        state.compiler.module_stmts(m),
         state.compiler.source_text(m),
     ) {
-        for s in arena.parse_result.statements.iter() {
+        for s in stmts.iter() {
             let stmt = s.peel().1;
             let vis = match stmt {
                 Stmt::FuncDecl(f) => f.function_metadata.visibility,
@@ -143,7 +150,7 @@ fn build_module_candidates<'a, 'bump>(
             if vis == Visibility::Private {
                 continue;
             }
-            if let Some(it) = item_from_stmt(ctx, m, stmt, usize::MAX, &src) {
+            if let Some(it) = item_from_stmt(ctx, m, stmt, None, &src) {
                 items.push((vis, it));
             }
         }
@@ -168,7 +175,7 @@ fn fuzzy_match(label: &str, typed: &str) -> bool {
 fn auto_import_items<'a, 'bump>(
     state: &mut ServerState<'a, 'bump>,
     checker: &TypeChecker<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     visible: &HashSet<String>,
     typed: &str,
 ) -> Vec<CompletionItem> {
@@ -178,25 +185,27 @@ fn auto_import_items<'a, 'bump>(
     let ctx = checker.context();
     let (auto_targets, my_pkg) = {
         let dep = state.compiler.dep_graph_ref().borrow();
-        let targets: std::collections::HashSet<usize> = dep
-            .auto_import_packages()
+        let g = dep.get_graph();
+        let targets: std::collections::HashSet<ModuleId> = g
+            .get_auto_import_packages()
             .iter()
-            .filter_map(|p| dep.resolve_module_path(p))
+            .filter_map(|p| g.resolve_module_path(p))
             .collect();
         (
             targets,
-            dep.package_segments(module_idx).map(|s| s.to_vec()),
+            g.get_package_segments(module_idx).map(|s| s.to_vec()),
         )
     };
 
-    let count = *state
+    let all_ids = state
         .completion_cache
-        .module_count
-        .get_or_insert_with(|| all_modules(checker).len());
+        .module_ids
+        .get_or_insert_with(|| all_modules(checker))
+        .clone();
 
     let mut offered: HashSet<(String, String)> = HashSet::default();
     let mut out = Vec::new();
-    for m in 0..count {
+    for m in all_ids {
         if m == module_idx {
             continue;
         }
@@ -294,9 +303,9 @@ fn import_ref_at(source: &str, position: Position) -> Option<ImportRef> {
 
 fn module_package_span<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
-    m: usize,
+    m: ModuleId,
 ) -> Option<SourceSpan<'a>> {
-    let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
+    let stmts = state.compiler.module_stmts(m)?;
     stmts.iter().find_map(|s| match s.peel().1 {
         Stmt::Package(p) => Some(p.span),
         _ => None,
@@ -304,7 +313,7 @@ fn module_package_span<'a, 'bump>(
 }
 
 /// package.zeta: first `///` block in the file. Any other file: the docs above its `package` stmt.
-fn module_doc<'a, 'bump>(state: &ServerState<'a, 'bump>, m: usize) -> Option<String> {
+fn module_doc<'a, 'bump>(state: &ServerState<'a, 'bump>, m: ModuleId) -> Option<String> {
     let src = state.compiler.source_text(m)?;
     let path = state.compiler.path_for_module(m)?;
     if path.file_name().and_then(|n| n.to_str()) == Some("package.zeta") {
@@ -314,7 +323,7 @@ fn module_doc<'a, 'bump>(state: &ServerState<'a, 'bump>, m: usize) -> Option<Str
     crate::doc_comments::doc_comment_above(&src, span.line)
 }
 
-fn module_location<'a, 'bump>(state: &ServerState<'a, 'bump>, m: usize) -> Option<Location> {
+fn module_location<'a, 'bump>(state: &ServerState<'a, 'bump>, m: ModuleId) -> Option<Location> {
     let path = state.compiler.path_for_module(m)?;
     let src = state.compiler.source_text(m)?;
     let range = module_package_span(state, m)
@@ -326,27 +335,25 @@ fn module_location<'a, 'bump>(state: &ServerState<'a, 'bump>, m: usize) -> Optio
     })
 }
 
-/// Hover for a declared item, resolved from the dep graph's (module, item, tag) coordinate.
+/// Hover for a declared item, resolved from the dep graph's `ItemKey`.
 fn hover_for_item<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    m: usize,
-    item_idx: usize,
-    tag: &str,
+    item_key: ItemKey,
 ) -> Option<Hover> {
+    let span = {
+        let dep = state.compiler.dep_graph_ref().borrow();
+        dep.get_graph().get_item_facts(item_key)?.span
+    };
     let doc = state
         .compiler
-        .module_with_arena(m)
-        .and_then(|a| item_decl_span(&a.parse_result.statements, item_idx, tag))
-        .and_then(|span| {
-            let src = state.compiler.source_text(m)?;
-            crate::doc_comments::doc_comment_above(&src, span.line)
-        });
-    let sig = match tag {
-        "func_sig" | "func_body" => {
-            func_for_item(state, ctx, m, item_idx, tag).map(|f| format_func_signature(&f))
+        .source_text(item_key.module)
+        .and_then(|src| crate::doc_comments::doc_comment_above(&src, span.line));
+    let sig = match item_key.role {
+        ItemRole::FuncSig | ItemRole::FuncBody => {
+            func_for_item(state, ctx, item_key).map(|f| format_func_signature(&f))
         }
-        "type" | "interface" => decl_hir_key(state, ctx, m, item_idx)
+        ItemRole::Type | ItemRole::Interface => decl_hir_key(state, ctx, item_key)
             .and_then(|key| {
                 let k = key.as_str();
                 ctx.structs
@@ -356,8 +363,8 @@ fn hover_for_item<'a, 'bump>(
                     .or_else(|| ctx.interfaces.get(k).map(|i| format_interface_signature(i)))
             })
             // type aliases have no HIR entry: show their declaration line
-            .or_else(|| item_declaration_text(state, m, item_idx, tag)),
-        "const" | "static" => item_declaration_text(state, m, item_idx, tag),
+            .or_else(|| item_declaration_text(state, item_key.module, span)),
+        ItemRole::Const | ItemRole::Static => item_declaration_text(state, item_key.module, span),
         _ => None,
     }?;
     Some(Hover {
@@ -380,15 +387,17 @@ fn import_hover<'a, 'bump>(
         .compiler
         .dep_graph_ref()
         .borrow()
+        .get_graph()
         .resolve_module_path(&ids)?;
     if let Some(member) = &r.member {
         let mid = StrId(ctx.string_pool.intern(member));
-        let (dm, idx, tag) = state
+        let key = state
             .compiler
             .dep_graph_ref()
             .borrow()
-            .resolve_item_in_module(m, mid)?;
-        return hover_for_item(state, ctx, dm, idx, tag);
+            .get_graph()
+            .resolve_any_item_in_module(m, mid)?;
+        return hover_for_item(state, ctx, key);
     }
     let sig = format!("package {}", r.modules.join("::"));
     Some(Hover {
@@ -412,20 +421,50 @@ pub fn initialize<'a, 'bump>(
                 init.root_uri.as_ref().and_then(|uri| uri_to_path(uri).ok())
             });
 
-        let stdlib = compiler_lib_path().map_err(|e| anyhow::anyhow!("{}", e))?;
+        let stdlib_path = compiler_lib_path().map_err(|e| anyhow::anyhow!("{}", e))?;
         let loader = choose_file_loader();
 
+        let only: ReachableStatus = match &state.workspace_root {
+            Some(workspace_root) => match find_entry(&workspace_root) {
+                Some(entry) => {
+                    state
+                        .compiler
+                        .configure_units(&stdlib_path, &workspace_root);
+                    match state.compiler.reachable_files(
+                        choose_file_loader,
+                        &entry,
+                        &auto_import_seeds(&stdlib_path),
+                    ) {
+                        Ok(_) => ReachableStatus::Reachable,
+                        Err(e) => {
+                            eprintln!(
+                                "warning: import scan from {} failed, compiling everything: {e}",
+                                entry.display()
+                            );
+                            ReachableStatus::Unreachable
+                        }
+                    }
+                }
+                None => ReachableStatus::Unreachable,
+            },
+            None => ReachableStatus::Unreachable,
+        };
+
         state
             .compiler
-            .load_directory(&loader, &stdlib, true)
+            .stage_directory(&loader, &stdlib_path, true, only)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        let Some(root) = state.workspace_root.clone() else {
-            return Ok(());
-        };
+        if let Some(root) = state.workspace_root.clone() {
+            state
+                .compiler
+                .stage_directory(&loader, &root.join("src"), false, only)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+        }
+
         state
             .compiler
-            .load_directory(&loader, &root.join("src"), false)
+            .compile_staged()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
     }
     Ok(())
@@ -522,6 +561,7 @@ pub fn notification<'a, 'bump>(
     notification: &Notification,
     recheck: bool,
 ) -> Result<()> {
+    let loader = choose_file_loader();
     match notification.method.as_str() {
         DidOpenTextDocument::METHOD => {
             let params: DidOpenTextDocumentParams =
@@ -541,7 +581,9 @@ pub fn notification<'a, 'bump>(
 
             invalidate_completions(&state.compiler, &mut state.completion_cache, &path, true);
 
-            let reporter = state.compiler.open_module(&path, params.text_document.text);
+            let reporter = state
+                .compiler
+                .open_module(&path, params.text_document.text, &loader);
             publish_all(connection, &reporter, Some(&path))?;
         }
 
@@ -565,7 +607,9 @@ pub fn notification<'a, 'bump>(
 
             invalidate_completions(&state.compiler, &mut state.completion_cache, &path, true);
 
-            let reporter = state.compiler.update_module(&path, doc.text.clone());
+            let reporter = state
+                .compiler
+                .update_module(&loader, &path, doc.text.clone());
             publish_all(connection, &reporter, Some(&path))?;
         }
 
@@ -591,7 +635,7 @@ pub fn notification<'a, 'bump>(
 
             invalidate_completions(&state.compiler, &mut state.completion_cache, &path, true);
 
-            let reporter = state.compiler.update_module(&path, source);
+            let reporter = state.compiler.update_module(&loader, &path, source);
             publish_all(connection, &reporter, Some(&path))?;
         }
 
@@ -603,7 +647,7 @@ pub fn notification<'a, 'bump>(
             if let Some(doc) = state.documents.remove(&uri) {
                 if let Ok(disk) = std::fs::read_to_string(&doc.path) {
                     if disk != doc.text {
-                        let r = state.compiler.update_module(&doc.path, disk);
+                        let r = state.compiler.update_module(&loader, &doc.path, disk);
                         publish_all(connection, &r, Some(&doc.path))?;
                     }
                 }
@@ -707,7 +751,7 @@ fn rename_at<'a, 'bump>(
         );
     }
 
-    let mut by_module: HashMap<usize, Vec<(SourceSpan, StrId)>> = HashMap::default();
+    let mut by_module: HashMap<ModuleId, Vec<(SourceSpan, StrId)>> = HashMap::default();
     for o in checker.occurrences() {
         if o.symbol == symbol_id {
             by_module
@@ -818,33 +862,41 @@ pub fn hover_at<'a, 'bump>(state: &ServerState<'a, 'bump>, params: &HoverParams)
                         range: None,
                     });
                 }
-                SymbolId::Item {
-                    module_idx: m,
-                    item_idx,
-                    tag,
-                } => {
+                SymbolId::Item(item_key) => {
                     let doc = doc_for_symbol(state, &checker, symbol_id);
-                    let key = occ.hir_name.as_str();
-                    let sig = match tag {
-                        "func_sig" | "func_body" => ctx
+                    let key = occ.mangled_name.as_str();
+                    let span = state
+                        .compiler
+                        .dep_graph_ref()
+                        .borrow()
+                        .get_graph()
+                        .get_item_facts(item_key)
+                        .map(|f| f.span);
+                    let sig = match item_key.role {
+                        ItemRole::FuncSig | ItemRole::FuncBody => ctx
                             .module_functions
-                            .get(&m)
+                            .get(&item_key.module)
                             .and_then(|f| f.get(key))
                             .copied()
-                            .or_else(|| func_for_item(state, &ctx, m, item_idx, tag))
+                            .or_else(|| func_for_item(state, &ctx, item_key))
                             .map(|f| format_func_signature(&f)),
-                        "type" => ctx
+                        ItemRole::Type => ctx
                             .structs
                             .get(key)
                             .map(|d| format_struct_signature(d))
                             .or_else(|| ctx.enums.get(key).map(|e| format_enum_signature(e)))
-                            .or_else(|| item_declaration_text(state, m, item_idx, tag)),
-                        "const" | "static" => item_declaration_text(state, m, item_idx, tag),
-                        "interface" => ctx
+                            .or_else(|| {
+                                span.and_then(|sp| {
+                                    item_declaration_text(state, item_key.module, sp)
+                                })
+                            }),
+                        ItemRole::Const | ItemRole::Static => {
+                            span.and_then(|sp| item_declaration_text(state, item_key.module, sp))
+                        }
+                        ItemRole::Interface => ctx
                             .interfaces
                             .get(key)
                             .map(|i| format_interface_signature(i)),
-
                         _ => None,
                     };
                     if let Some(sig) = sig {
@@ -857,13 +909,9 @@ pub fn hover_at<'a, 'bump>(state: &ServerState<'a, 'bump>, params: &HoverParams)
                         });
                     }
                 }
-                SymbolId::Method {
-                    module_idx: m,
-                    item_idx,
-                    method_idx,
-                } => {
+                SymbolId::Method(method_key) => {
                     let doc = doc_for_symbol(state, &checker, symbol_id);
-                    if let Some(func) = method_for_symbol(state, &ctx, m, item_idx, method_idx) {
+                    if let Some(func) = method_for_symbol(state, &ctx, method_key) {
                         let sig = format_func_signature(&func);
                         return Some(Hover {
                             contents: HoverContents::Markup(format_hover_markup(
@@ -912,8 +960,8 @@ pub fn hover_at<'a, 'bump>(state: &ServerState<'a, 'bump>, params: &HoverParams)
 
     // 2. Fallback resolution for `word` (declarations, type annotations, imports, etc.)
     let word_id = StrId(ctx.string_pool.intern(word));
-    if let Some((m, item_idx, tag)) = resolve_visible_item(state, module_idx, word_id) {
-        if let Some(h) = hover_for_item(state, ctx, m, item_idx, tag) {
+    if let Some(key) = resolve_visible_item(state, module_idx, word_id) {
+        if let Some(h) = hover_for_item(state, ctx, key) {
             return Some(h);
         }
     }
@@ -932,11 +980,11 @@ pub fn hover_at<'a, 'bump>(state: &ServerState<'a, 'bump>, params: &HoverParams)
 pub fn module_receiver_at<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     checker: &TypeChecker<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     source: &str,
     position: Position,
     word: &str,
-) -> Option<usize> {
+) -> Option<ModuleId> {
     let line_text = line_at(source, position.line)?;
     let cursor = byte_offset_from_utf16(line_text, position.character).min(line_text.len());
     let is_id = |c: char| c.is_alphanumeric() || c == '_';
@@ -970,11 +1018,8 @@ pub fn module_receiver_at<'a, 'bump>(
     if let Some(occ) = tightest_occurrence(checker.occurrences(), module_idx, line, column) {
         let is_fn = matches!(
             occ.symbol,
-            SymbolId::Item {
-                tag: "func_sig" | "func_body",
-                ..
-            } | SymbolId::Method { .. }
-        );
+            SymbolId::Item(k) if k.role.is_function()
+        ) || matches!(occ.symbol, SymbolId::Method(_));
         if occ.name.as_str() == word && !is_fn {
             return None;
         }
@@ -983,13 +1028,16 @@ pub fn module_receiver_at<'a, 'bump>(
     module_for_alias(state, checker.context(), module_idx, word)
 }
 
-fn module_hover<'a, 'bump>(state: &ServerState<'a, 'bump>, m: usize) -> Option<Hover> {
-    let pkg = state
-        .compiler
-        .dep_graph_ref()
-        .borrow()
-        .get_module_package(m)?;
-    let sig = format!("package {}", pkg.as_str());
+fn module_hover<'a, 'bump>(state: &ServerState<'a, 'bump>, m: ModuleId) -> Option<Hover> {
+    let pkg = {
+        let dep = state.compiler.dep_graph_ref().borrow();
+        let segs = dep.get_graph().get_package_segments(m)?;
+        segs.iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("::")
+    };
+    let sig = format!("package {pkg}");
     Some(Hover {
         contents: HoverContents::Markup(format_hover_markup(&sig, module_doc(state, m).as_deref())),
         range: None,
@@ -998,12 +1046,9 @@ fn module_hover<'a, 'bump>(state: &ServerState<'a, 'bump>, m: usize) -> Option<H
 
 fn item_declaration_text<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
-    m: usize,
-    item_idx: usize,
-    tag: &str,
+    m: ModuleId,
+    span: SourceSpan<'a>,
 ) -> Option<String> {
-    let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
-    let span = item_decl_span(stmts, item_idx, tag)?;
     let src = state.compiler.source_text(m)?;
     let line = line_at(&src, span.line.checked_sub(1)? as u32)?;
     Some(line.trim().trim_end_matches(';').to_string())
@@ -1027,10 +1072,10 @@ fn document_symbols_at<'a, 'bump>(
     let doc = state.documents.get(uri)?;
     let module_idx = state.compiler.module_idx_for_path(&doc.path)?;
     let source = state.compiler.source_text(module_idx)?;
-    let module_with_arena = state.compiler.module_with_arena(module_idx)?;
+    let stmts = state.compiler.module_stmts(module_idx)?;
 
     let mut symbols = Vec::new();
-    for stmt in &module_with_arena.parse_result.statements {
+    for stmt in stmts {
         let (_, stmt) = stmt.peel();
         let (name, kind, span) = match stmt {
             Stmt::FuncDecl(f) => (f.name.to_string(), SymbolKind::FUNCTION, f.span),
@@ -1114,8 +1159,8 @@ pub fn find_ident_range_on_line(
             };
             let after = line_str[actual_idx + name.len()..].chars().next();
             let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
-            let word_boundary_before = before.map_or(true, |c| !is_ident_char(c));
-            let word_boundary_after = after.map_or(true, |c| !is_ident_char(c));
+            let word_boundary_before = before.is_none_or(|c| !is_ident_char(c));
+            let word_boundary_after = after.is_none_or(|c| !is_ident_char(c));
             if word_boundary_before && word_boundary_after {
                 let start_char = crate::text_utils::utf16_offset_from_byte(line_str, actual_idx);
                 let end_char =
@@ -1151,7 +1196,8 @@ fn format_generic(g: &HirGeneric) -> String {
         s.push_str(&c_strs.join(" + "));
     }
     if let Some(def) = &g.default_type {
-        s.push_str(&format!(" = {}", def));
+        s.push_str(" = ");
+        write!(s, "{}", def);
     }
     s
 }
@@ -1159,7 +1205,7 @@ fn format_generic(g: &HirGeneric) -> String {
 pub fn format_struct_signature(s: &HirStruct) -> String {
     let mut sig = String::new();
     sig.push_str(visibility_prefix(s.visibility));
-    sig.push_str("struct ");
+
     sig.push_str(s.unmangled_name.as_str());
     if let Some(generics) = s.generics {
         if !generics.is_empty() {
@@ -1169,6 +1215,7 @@ pub fn format_struct_signature(s: &HirStruct) -> String {
             sig.push('>');
         }
     }
+    sig.push_str(":: struct");
     if s.fields.is_empty() {
         sig.push_str(" {}");
     } else {
@@ -1180,7 +1227,7 @@ pub fn format_struct_signature(s: &HirStruct) -> String {
             sig.push_str(manual_display);
             sig.push_str(f.name.as_str());
             sig.push_str(": ");
-            sig.push_str(&f.field_type.to_string());
+            write!(sig, "{}", f.field_type);
             sig.push_str(",\n");
         }
         sig.push('}');
@@ -1188,12 +1235,11 @@ pub fn format_struct_signature(s: &HirStruct) -> String {
     sig
 }
 
-pub fn format_enum_signature(e: &HirEnum) -> String {
+pub fn format_enum_signature(expr: &HirEnum) -> String {
     let mut sig = String::new();
-    sig.push_str(visibility_prefix(e.visibility));
-    sig.push_str("enum ");
-    sig.push_str(e.unmangled_name.as_str());
-    if let Some(generics) = e.generics {
+    sig.push_str(visibility_prefix(expr.visibility));
+    sig.push_str(expr.unmangled_name.as_str());
+    if let Some(generics) = expr.generics {
         if !generics.is_empty() {
             sig.push('<');
             let g_strs: Vec<String> = generics.iter().map(format_generic).collect();
@@ -1201,11 +1247,12 @@ pub fn format_enum_signature(e: &HirEnum) -> String {
             sig.push('>');
         }
     }
-    if e.variants.is_empty() {
+    sig.push_str(" :: enum");
+    if expr.variants.is_empty() {
         sig.push_str(" {}");
     } else {
         sig.push_str(" {\n");
-        for v in e.variants {
+        for v in expr.variants {
             sig.push_str("    ");
             sig.push_str(v.name.as_str());
             if !v.fields.is_empty() {
@@ -1225,8 +1272,6 @@ pub fn format_enum_signature(e: &HirEnum) -> String {
 pub fn format_interface_signature(i: &HirInterface) -> String {
     let mut sig = String::new();
     sig.push_str(visibility_prefix(i.visibility));
-    sig.push_str("interface ");
-    sig.push_str(i.unmangled_name.as_str());
     if let Some(generics) = i.generics {
         if !generics.is_empty() {
             sig.push('<');
@@ -1235,6 +1280,7 @@ pub fn format_interface_signature(i: &HirInterface) -> String {
             sig.push('>');
         }
     }
+    sig.push_str(i.unmangled_name.as_str());
     sig.push_str(" { ... }");
     sig
 }
@@ -1260,9 +1306,9 @@ pub fn format_hover_markup(code_block: &str, doc: Option<&str>) -> MarkupContent
 fn find_func<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     name: &str,
-) -> Option<(HirFunc<'a, 'bump>, usize)> {
+) -> Option<(HirFunc<'a, 'bump>, ModuleId)> {
     if let Some(func) = ctx
         .module_functions
         .get(&module_idx)
@@ -1272,22 +1318,31 @@ fn find_func<'a, 'bump>(
     }
 
     let dep_graph = state.compiler.dep_graph_ref().borrow();
-    for imp_idx in dep_graph.get_module_imports(module_idx) {
+    let g = dep_graph.get_graph();
+    for imp_idx in g.find_module_imports(module_idx) {
         if let Some(func) = ctx.module_functions.get(&imp_idx).and_then(|f| f.get(name)) {
             return Some((*func, func.declaring_module_idx));
         }
     }
 
     let name_id = StrId(ctx.string_pool.intern(name));
-    if let Some((decl_m, _, _)) = dep_graph.resolve_item_in_module(module_idx, name_id) {
-        if let Some(func) = ctx.module_functions.get(&decl_m).and_then(|f| f.get(name)) {
+    if let Some(key) = g.resolve_any_item_in_module(module_idx, name_id) {
+        if let Some(func) = ctx
+            .module_functions
+            .get(&key.module)
+            .and_then(|f| f.get(name))
+        {
             return Some((*func, func.declaring_module_idx));
         }
     }
 
     let mut found: Vec<HirFunc<'a, 'bump>> = Vec::new();
-    for cand_m in dep_graph.find_function_by_name_anywhere(name_id) {
-        if let Some(f) = ctx.module_functions.get(&cand_m).and_then(|f| f.get(name)) {
+    for fref in g.find_function_by_name_anywhere(name_id) {
+        if let Some(f) = ctx
+            .module_functions
+            .get(&fref.sig.module)
+            .and_then(|f| f.get(name))
+        {
             found.push(*f);
         }
     }
@@ -1337,24 +1392,17 @@ pub fn go_to_definition<'a, 'bump>(
             .compiler
             .dep_graph_ref()
             .borrow()
+            .get_graph()
             .resolve_module_path(&ids)?;
         if let Some(member) = &r.member {
             let mid = StrId(ctx.string_pool.intern(member));
-            let (dm, idx, tag) = state
+            let key = state
                 .compiler
                 .dep_graph_ref()
                 .borrow()
-                .resolve_item_in_module(m, mid)?;
-            let (_, loc) = definition_location(
-                state,
-                &checker,
-                SymbolId::Item {
-                    module_idx: dm,
-                    item_idx: idx,
-                    tag,
-                },
-                member,
-            )?;
+                .get_graph()
+                .resolve_any_item_in_module(m, mid)?;
+            let (_, loc) = definition_location(state, &checker, SymbolId::Item(key), member)?;
             return Some(GotoDefinitionResponse::Scalar(loc));
         }
         return module_location(state, m).map(GotoDefinitionResponse::Scalar);
@@ -1378,7 +1426,7 @@ pub fn go_to_definition<'a, 'bump>(
     // Module path fallback
     let word_id = StrId(checker.context().string_pool.intern(word));
     let dep_graph = state.compiler.dep_graph_ref().borrow();
-    let m = dep_graph.resolve_module_path(&[word_id])?;
+    let m = dep_graph.get_graph().resolve_module_path(&[word_id])?;
     let target_path = state.compiler.path_for_module(m)?;
     Some(GotoDefinitionResponse::Scalar(Location {
         uri: path_to_uri(target_path).ok()?,
@@ -1467,59 +1515,10 @@ fn doc_for_symbol<'a, 'bump>(
     sid: SymbolId,
 ) -> Option<String> {
     let (m, span) = match sid {
-        SymbolId::Item {
-            module_idx,
-            item_idx,
-            tag,
-        } => {
-            let stmts = &state
-                .compiler
-                .module_with_arena(module_idx)?
-                .parse_result
-                .statements;
-            (module_idx, item_decl_span(stmts, item_idx, tag)?)
-        }
-        SymbolId::Method {
-            module_idx,
-            item_idx,
-            method_idx,
-        } => {
-            let stmts = &state
-                .compiler
-                .module_with_arena(module_idx)?
-                .parse_result
-                .statements;
-            (module_idx, method_decl_span(stmts, item_idx, method_idx)?)
-        }
-        SymbolId::Field {
-            struct_name,
-            field_name,
-        } => {
-            let struct_str = struct_name.to_string();
-            let &owner_m = checker.context().struct_owner_module.get(&struct_str)?;
-            let stmts = &state
-                .compiler
-                .module_with_arena(owner_m)?
-                .parse_result
-                .statements;
-            let span = stmts.iter().find_map(|s| {
-                let (_, s) = s.peel();
-                if let Stmt::StructDecl(sd) = s {
-                    if sd.name == struct_name {
-                        if let Some(params) = sd.params {
-                            for p in params {
-                                if let ir::ast::Param::Normal(np) = p {
-                                    if np.name == field_name {
-                                        return Some(np.span);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                None
-            })?;
-            (owner_m, span)
+        SymbolId::Item(item_key) | SymbolId::Method(item_key) => {
+            let dep = state.compiler.dep_graph_ref().borrow();
+            let span = dep.get_graph().get_item_facts(item_key)?.span;
+            (item_key.module, span)
         }
         SymbolId::Field {
             struct_name,
@@ -1544,14 +1543,15 @@ pub fn field_decl_span<'a, 'bump>(
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
     struct_name: StrId,
     field_name: StrId,
-) -> Option<(usize, SourceSpan<'a>)> {
+) -> Option<(ModuleId, SourceSpan<'a>)> {
     let m = *ctx.struct_owner_module.get(struct_name.as_str())?;
-    let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
+    let stmts = state.compiler.module_stmts(m)?;
     let dep = state.compiler.dep_graph_ref().borrow();
+    let g = dep.get_graph();
     stmts.iter().find_map(|s| {
         let (_, s) = s.peel();
         let Stmt::StructDecl(sd) = s else { return None };
-        if dep.mangle_type_name(m, sd.name, &ctx.string_pool) != struct_name {
+        if g.mangle_type_name_id(m, sd.name, &ctx.string_pool) != struct_name {
             return None;
         }
         sd.params?.iter().find_map(|p| match p {
@@ -1566,14 +1566,15 @@ pub fn variant_decl_span<'a, 'bump>(
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
     enum_name: StrId,
     variant_name: StrId,
-) -> Option<(usize, SourceSpan<'a>)> {
+) -> Option<(ModuleId, SourceSpan<'a>)> {
     let m = *ctx.enum_owner_module.get(enum_name.as_str())?;
-    let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
+    let stmts = state.compiler.module_stmts(m)?;
     let dep = state.compiler.dep_graph_ref().borrow();
+    let g = dep.get_graph();
     stmts.iter().find_map(|s| {
         let (_, s) = s.peel();
         let Stmt::EnumDecl(ed) = s else { return None };
-        if dep.mangle_type_name(m, ed.name, &ctx.string_pool) != enum_name {
+        if g.mangle_type_name_id(m, ed.name, &ctx.string_pool) != enum_name {
             return None;
         }
         ed.variants
@@ -1586,14 +1587,17 @@ pub fn variant_decl_span<'a, 'bump>(
 fn func_for_item<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    m: usize,
-    item_idx: usize,
-    tag: &str,
+    item_key: ItemKey,
 ) -> Option<HirFunc<'a, 'bump>> {
-    let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
-    let span = item_decl_span(stmts, item_idx, tag)?;
+    let span = state
+        .compiler
+        .dep_graph_ref()
+        .borrow()
+        .get_graph()
+        .get_item_facts(item_key)?
+        .span;
     ctx.module_functions
-        .get(&m)?
+        .get(&item_key.module)?
         .values()
         .find(|f| f.span == span)
         .copied()
@@ -1602,30 +1606,33 @@ fn func_for_item<'a, 'bump>(
 fn method_for_symbol<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    m: usize,
-    item_idx: usize,
-    method_idx: usize,
+    method_key: ItemKey,
 ) -> Option<HirFunc<'a, 'bump>> {
-    let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
-    let span = method_decl_span(stmts, item_idx, method_idx)?;
+    let span = state
+        .compiler
+        .dep_graph_ref()
+        .borrow()
+        .get_graph()
+        .get_item_facts(method_key)?
+        .span;
     ctx.type_methods
         .values()
         .flat_map(|t| t.methods.values())
-        .find(|f| f.declaring_module_idx == m && f.span == span)
+        .find(|f| f.declaring_module_idx == method_key.module && f.span == span)
         .copied()
         .or_else(|| {
             ctx.interfaces
                 .values()
                 .filter_map(|i| i.methods)
                 .flatten()
-                .find(|f| f.declaring_module_idx == m && f.span == span)
+                .find(|f| f.declaring_module_idx == method_key.module && f.span == span)
                 .copied()
         })
 }
 
 fn struct_in_module<'a, 'bump>(
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    m: usize,
+    m: ModuleId,
     unmangled: &str,
 ) -> Option<HirStruct<'a, 'bump>> {
     ctx.structs
@@ -1638,7 +1645,7 @@ fn struct_in_module<'a, 'bump>(
 
 fn enum_in_module<'a, 'bump>(
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    m: usize,
+    m: ModuleId,
     unmangled: &str,
 ) -> Option<HirEnum<'a, 'bump>> {
     ctx.enums
@@ -1651,7 +1658,7 @@ fn enum_in_module<'a, 'bump>(
 
 fn interface_in_module<'a, 'bump>(
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    m: usize,
+    m: ModuleId,
     unmangled: &str,
 ) -> Option<HirInterface<'a, 'bump>> {
     ctx.interfaces
@@ -1662,22 +1669,17 @@ fn interface_in_module<'a, 'bump>(
         .map(|(_, i)| *i)
 }
 
-/// Items compare by declaration site. The tag ("func_sig" vs "func_body", ...) only says which
+/// Items compare by declaration site. The role (`FuncSig` vs `FuncBody`) only says which
 /// facet of the item an occurrence was recorded for.
 fn same_symbol(a: SymbolId, b: SymbolId) -> bool {
     match (a, b) {
-        (
-            SymbolId::Item {
-                module_idx: m1,
-                item_idx: i1,
-                ..
-            },
-            SymbolId::Item {
-                module_idx: m2,
-                item_idx: i2,
-                ..
-            },
-        ) => m1 == m2 && i1 == i2,
+        (SymbolId::Item(k1), SymbolId::Item(k2)) => {
+            k1 == k2
+                || (k1.module == k2.module
+                    && k1.item == k2.item
+                    && k1.role.is_function()
+                    && k2.role.is_function())
+        }
         _ => a == b,
     }
 }
@@ -1687,7 +1689,7 @@ fn same_symbol(a: SymbolId, b: SymbolId) -> bool {
 pub fn symbol_under_cursor<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     checker: &sentinel_typechecker::TypeChecker<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     source: &str,
     position: Position,
     word: &str,
@@ -1703,18 +1705,14 @@ pub fn symbol_under_cursor<'a, 'bump>(
         return Some(symbol);
     }
     let word_id = StrId(ctx.string_pool.intern(word));
-    let (m, item_idx, tag) = resolve_visible_item(state, module_idx, word_id)?;
-    Some(SymbolId::Item {
-        module_idx: m,
-        item_idx,
-        tag,
-    })
+    let key = resolve_visible_item(state, module_idx, word_id)?;
+    Some(SymbolId::Item(key))
 }
 
 fn declaration_symbol_at<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     source: &str,
     position: Position,
     word: &str,
@@ -1730,33 +1728,40 @@ fn declaration_symbol_at<'a, 'bump>(
             )
     };
 
-    let stmts = &state
-        .compiler
-        .module_with_arena(module_idx)?
-        .parse_result
-        .statements;
+    let stmts = state.compiler.module_stmts(module_idx)?;
     let dep = state.compiler.dep_graph_ref().borrow();
+    let g = dep.get_graph();
 
-    for (item_idx, stmt) in stmts.iter().enumerate() {
+    for stmt in stmts.iter() {
         let (_, stmt) = stmt.peel();
-        let item = |tag: &'static str| SymbolId::Item {
-            module_idx,
-            item_idx,
-            tag,
+        let item = |span: SourceSpan<'a>, role: ItemRole| {
+            g.get_item_key_for_span(module_idx, span, Some(role))
+                .map(SymbolId::Item)
+        };
+        let method = |span: SourceSpan<'a>| {
+            g.get_item_key_for_span(module_idx, span, Some(ItemRole::FuncSig))
+                .or_else(|| g.get_item_key_for_span(module_idx, span, Some(ItemRole::FuncBody)))
+                .map(SymbolId::Method)
         };
         match stmt {
-            Stmt::TypeAliasDecl(t) if on_name(t.name_span) => return Some(item("type")),
-            Stmt::FuncDecl(f) if on_name(f.name_span) => return Some(item("func_sig")),
-            Stmt::Const(c) if on_ident_in(c.span, c.ident) => return Some(item("const")),
+            Stmt::TypeAliasDecl(t) if on_name(t.name_span) => {
+                return item(t.span, ItemRole::Type);
+            }
+            Stmt::FuncDecl(f) if on_name(f.name_span) => {
+                return item(f.span, ItemRole::FuncSig);
+            }
+            Stmt::Const(c) if on_ident_in(c.span, c.ident) => {
+                return item(c.span, ItemRole::Const);
+            }
             Stmt::StructDecl(s) => {
                 if on_name(s.name_span) {
-                    return Some(item("type"));
+                    return item(s.span, ItemRole::Type);
                 }
                 for p in s.params.into_iter().flatten() {
                     if let ir::ast::Param::Normal(np) = p {
                         if on_ident_in(np.span, np.name) {
                             return Some(SymbolId::Field {
-                                struct_name: dep.mangle_type_name(
+                                struct_name: g.mangle_type_name_id(
                                     module_idx,
                                     s.name,
                                     &ctx.string_pool,
@@ -1769,12 +1774,12 @@ fn declaration_symbol_at<'a, 'bump>(
             }
             Stmt::EnumDecl(e) => {
                 if on_name(e.name_span) {
-                    return Some(item("type"));
+                    return item(e.span, ItemRole::Type);
                 }
                 for v in e.variants.iter() {
                     if on_ident_in(v.span, v.name) {
                         return Some(SymbolId::Variant {
-                            enum_name: dep.mangle_type_name(module_idx, e.name, &ctx.string_pool),
+                            enum_name: g.mangle_type_name_id(module_idx, e.name, &ctx.string_pool),
                             variant_name: v.name,
                         });
                     }
@@ -1782,25 +1787,17 @@ fn declaration_symbol_at<'a, 'bump>(
             }
             Stmt::InterfaceDecl(i) => {
                 if on_name(i.name_span) {
-                    return Some(item("interface"));
+                    return item(i.span, ItemRole::Interface);
                 }
                 let methods = i.methods.unwrap_or(&[]);
-                if let Some(method_idx) = methods.iter().position(|m| on_name(m.name_span)) {
-                    return Some(SymbolId::Method {
-                        module_idx,
-                        item_idx,
-                        method_idx,
-                    });
+                if let Some(m) = methods.iter().find(|m| on_name(m.name_span)) {
+                    return method(m.span);
                 }
             }
             Stmt::ImplDecl(i) => {
                 let methods = i.methods.unwrap_or(&[]);
-                if let Some(method_idx) = methods.iter().position(|m| on_name(m.name_span)) {
-                    return Some(SymbolId::Method {
-                        module_idx,
-                        item_idx,
-                        method_idx,
-                    });
+                if let Some(m) = methods.iter().find(|m| on_name(m.name_span)) {
+                    return method(m.span);
                 }
             }
             _ => {}
@@ -1816,28 +1813,22 @@ pub fn definition_location<'a, 'bump>(
     checker: &sentinel_typechecker::TypeChecker<'a, 'bump>,
     symbol: SymbolId,
     word: &str,
-) -> Option<(usize, Location)> {
+) -> Option<(ModuleId, Location)> {
     let ctx = checker.context();
     let (m, span) = match symbol {
         SymbolId::Variant {
             enum_name,
             variant_name,
         } => variant_decl_span(state, ctx, enum_name, variant_name)?,
-        SymbolId::Item {
-            module_idx: m,
-            item_idx,
-            tag,
-        } => {
-            let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
-            (m, item_decl_span(stmts, item_idx, tag)?)
-        }
-        SymbolId::Method {
-            module_idx: m,
-            item_idx,
-            method_idx,
-        } => {
-            let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
-            (m, method_decl_span(stmts, item_idx, method_idx)?)
+        SymbolId::Item(item_key) | SymbolId::Method(item_key) => {
+            let span = state
+                .compiler
+                .dep_graph_ref()
+                .borrow()
+                .get_graph()
+                .get_item_facts(item_key)?
+                .span;
+            (item_key.module, span)
         }
         SymbolId::Field {
             struct_name,
@@ -2079,7 +2070,12 @@ fn receiver_chain(base: &str) -> Option<Vec<&str>> {
     Some(segs)
 }
 
-fn mk(label: &str, kind: K, detail: Option<String>, sort: &str) -> CompletionItem {
+fn make_completion_item(
+    label: &str,
+    kind: K,
+    detail: Option<String>,
+    sort: &str,
+) -> CompletionItem {
     CompletionItem {
         label: label.to_string(),
         kind: Some(kind),
@@ -2093,6 +2089,7 @@ pub fn format_func_signature(func: &HirFunc) -> String {
     let mut sig = String::new();
 
     sig.push_str(visibility_prefix(func.function_metadata.visibility));
+    sig.push_str(func.unmangled_name.as_str());
 
     if func.function_metadata.func_safety == FuncSafety::Unsafe {
         sig.push_str("unsafe ");
@@ -2101,7 +2098,7 @@ pub fn format_func_signature(func: &HirFunc) -> String {
     match func.function_metadata.extern_modifier {
         ExternModifier::None => {}
         ExternModifier::Abi(abi) => {
-            sig.push_str(&format!("extern \"{}\" ", abi));
+            write!(sig, "extern \"{}\" ", abi);
         }
     }
 
@@ -2111,8 +2108,7 @@ pub fn format_func_signature(func: &HirFunc) -> String {
         InlineModifier::None => {}
     }
 
-    sig.push_str("func ");
-    sig.push_str(func.unmangled_name.as_str());
+    sig.push_str(":: func ");
 
     if let Some(generics) = func.generics {
         if !generics.is_empty() {
@@ -2125,21 +2121,27 @@ pub fn format_func_signature(func: &HirFunc) -> String {
 
     sig.push('(');
     if let Some(params) = func.params {
-        let p_strs: Vec<String> = params
-            .iter()
-            .map(|p| match p {
+        for (i, p) in params.iter().enumerate() {
+            if i > 0 {
+                sig.push_str(", ");
+            }
+
+            match p {
                 HirParam::Normal {
                     name, param_type, ..
-                } => format!("{}: {}", name, param_type),
-                HirParam::This { kind, .. } => format!("{}", kind),
-            })
-            .collect();
-        sig.push_str(&p_strs.join(", "));
+                } => {
+                    write!(sig, "{}: {}", name, param_type).unwrap();
+                }
+                HirParam::This { kind, .. } => {
+                    write!(sig, "{}", kind).unwrap();
+                }
+            }
+        }
     }
     sig.push(')');
 
     if let Some(ret) = &func.return_type {
-        sig.push_str(&format!(": {}", ret));
+        write!(sig, ": {}", ret);
     }
 
     sig.push(';');
@@ -2162,7 +2164,7 @@ fn func_item(label: &str, func: &HirFunc, kind: K, sort: &str) -> CompletionItem
         .map(|(i, n)| format!("${{{}:{}}}", i + 1, n))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut it = mk(label, kind, Some(format_func_signature(func)), sort);
+    let mut it = make_completion_item(label, kind, Some(format_func_signature(func)), sort);
     it.insert_text = Some(format!("{label}({snippet})"));
     it.insert_text_format = Some(InsertTextFormat::SNIPPET);
     it
@@ -2186,11 +2188,40 @@ fn decl_line(src: &str, line: usize) -> Option<String> {
     )
 }
 
+fn stmt_for_span<'a, 'b, 'bump>(
+    stmts: &'b [Stmt<'a, 'bump>],
+    span: SourceSpan<'a>,
+) -> Option<Stmt<'a, 'bump>> {
+    for s in stmts {
+        let (_, peeled) = s.peel();
+        let matches = match peeled {
+            Stmt::FuncDecl(f) => f.span == span,
+            Stmt::StructDecl(s) => s.span == span,
+            Stmt::EnumDecl(e) => e.span == span,
+            Stmt::InterfaceDecl(i) => i.span == span,
+            Stmt::TypeAliasDecl(t) => t.span == span,
+            Stmt::Const(c) => c.span == span,
+            Stmt::Let(l) if l.is_static => l.span == span,
+            Stmt::Module(md) => {
+                if let Some(found) = stmt_for_span(md.body, span) {
+                    return Some(found);
+                }
+                false
+            }
+            _ => false,
+        };
+        if matches {
+            return Some(peeled);
+        }
+    }
+    None
+}
+
 fn item_from_stmt<'a, 'bump>(
     ctx: &TypeContext<'a, 'bump>,
-    m: usize,
+    m: ModuleId,
     stmt: Stmt<'a, 'bump>,
-    from: usize,
+    from: Option<ModuleId>,
     src: &str,
 ) -> Option<CompletionItem> {
     let (name, kind, private, span) = match stmt {
@@ -2217,7 +2248,7 @@ fn item_from_stmt<'a, 'bump>(
         Stmt::Const(c) => (c.ident, K::CONSTANT, false, c.span),
         _ => return None,
     };
-    if private && m != from {
+    if private && from.is_some_and(|f| m != f) {
         return None;
     }
     if matches!(stmt, Stmt::FuncDecl(_)) {
@@ -2230,24 +2261,27 @@ fn item_from_stmt<'a, 'bump>(
             return Some(func_item(name.as_str(), &func, K::FUNCTION, "1"));
         }
     }
-    Some(mk(name.as_str(), kind, decl_line(src, span.line), "1"))
+    Some(make_completion_item(
+        name.as_str(),
+        kind,
+        decl_line(src, span.line),
+        "1",
+    ))
 }
 
 fn module_items<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &TypeContext<'a, 'bump>,
-    m: usize,
-    from: usize,
+    m: ModuleId,
+    from: Option<ModuleId>,
 ) -> Vec<CompletionItem> {
-    let Some(arena) = state.compiler.module_with_arena(m) else {
+    let Some(stmts) = state.compiler.module_stmts(m) else {
         return vec![];
     };
     let Some(src) = state.compiler.source_text(m) else {
         return vec![];
     };
-    arena
-        .parse_result
-        .statements
+    stmts
         .iter()
         .filter_map(|s| item_from_stmt(ctx, m, s.peel().1, from, &src))
         .collect()
@@ -2256,42 +2290,49 @@ fn module_items<'a, 'bump>(
 fn item_at<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &TypeContext<'a, 'bump>,
-    m: usize,
-    idx: usize,
-    from: usize,
+    key: ItemKey,
+    from: Option<ModuleId>,
 ) -> Option<CompletionItem> {
-    let arena = state.compiler.module_with_arena(m)?;
-    let src = state.compiler.source_text(m)?;
-    let stmt = arena.parse_result.statements.get(idx)?.peel().1;
-    item_from_stmt(ctx, m, stmt, from, &src)
+    let span = state
+        .compiler
+        .dep_graph_ref()
+        .borrow()
+        .get_graph()
+        .get_item_facts(key)?
+        .span;
+    let stmts = state.compiler.module_stmts(key.module)?;
+    let src = state.compiler.source_text(key.module)?;
+    let stmt = stmt_for_span(stmts, span)?;
+    item_from_stmt(ctx, key.module, stmt, from, &src)
 }
 
 /// Names this module imported: `import a.b` -> module `b`, `import a.b.Name` -> `Name`.
 fn import_items<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &TypeContext<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
 ) -> Vec<CompletionItem> {
-    let Some(arena) = state.compiler.module_with_arena(module_idx) else {
+    let Some(stmts) = state.compiler.module_stmts(module_idx) else {
         return vec![];
     };
     let dep = state.compiler.dep_graph_ref().borrow();
+    let g = dep.get_graph();
     let mut out = Vec::new();
-    for s in arena.parse_result.statements.iter() {
+    for s in stmts.iter() {
         let Stmt::Import(i) = s.peel().1 else {
             continue;
         };
         match i.path.member {
             Some(member) => {
-                let Some(target) = dep.resolve_module_path(i.path.path) else {
+                let Some(target) = g.resolve_module_path(i.path.path) else {
                     continue;
                 };
-                let real = dep.canonical_member_module(target, member);
-                let hit = dep
-                    .resolve_item_in_module(real, member)
-                    .or_else(|| dep.resolve_item_in_module(target, member));
-                if let Some((dm, idx, _)) = hit {
-                    out.extend(item_at(state, ctx, dm, idx, module_idx));
+                let real = g.canonical_member_module(target, member).unwrap_or(target);
+                let hit = g
+                    .resolve_any_item_in_module(real, member)
+                    .or_else(|| g.resolve_any_item_in_module(target, member));
+                if let Some(key) = hit {
+                    out.extend(item_at(state, ctx, key, Some(module_idx)));
                 }
             }
             None => {
@@ -2303,7 +2344,7 @@ fn import_items<'a, 'bump>(
                         .map(|s| s.as_str())
                         .collect::<Vec<_>>()
                         .join("::");
-                    out.push(mk(
+                    out.push(make_completion_item(
                         last.as_str(),
                         K::MODULE,
                         Some(format!("import {full}")),
@@ -2319,31 +2360,28 @@ fn import_items<'a, 'bump>(
 fn module_for_alias<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &TypeContext<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     alias: &str,
-) -> Option<usize> {
+) -> Option<ModuleId> {
     let qid = StrId(ctx.string_pool.intern(alias));
     let dep = state.compiler.dep_graph_ref().borrow();
-    let stmts = &state
-        .compiler
-        .module_with_arena(module_idx)?
-        .parse_result
-        .statements;
+    let g = dep.get_graph();
+    let stmts = state.compiler.module_stmts(module_idx)?;
     stmts
         .iter()
         .find_map(|s| match s.peel().1 {
             Stmt::Import(i) if i.path.member.is_none() && i.path.path.last() == Some(&qid) => {
-                dep.resolve_module_path(i.path.path)
+                g.resolve_module_path(i.path.path)
             }
             _ => None,
         })
         .or_else(|| {
-            dep.auto_import_packages()
+            g.get_auto_import_packages()
                 .into_iter()
                 .find(|p| p.last() == Some(&qid))
-                .and_then(|p| dep.resolve_module_path(&p))
+                .and_then(|p| g.resolve_module_path(&p))
         })
-        .or_else(|| dep.resolve_module_path(&[qid]))
+        .or_else(|| g.resolve_module_path(&[qid]))
 }
 
 fn import_completions<'a, 'bump>(
@@ -2363,6 +2401,7 @@ fn import_completions<'a, 'bump>(
     let body = &line[body_start..cursor];
     let ctx = checker.context();
     let dep = state.compiler.dep_graph_ref().borrow();
+    let g = dep.get_graph();
 
     // `a::b.Mem`: members of module a::b
     if let Some((path, _)) = body.split_once('.') {
@@ -2371,8 +2410,8 @@ fn import_completions<'a, 'bump>(
             .filter(|s| !s.is_empty())
             .map(|s| StrId(ctx.string_pool.intern(s)))
             .collect();
-        let m = dep.resolve_module_path(&ids)?;
-        return Some(module_items(state, ctx, m, usize::MAX));
+        let m = g.resolve_module_path(&ids)?;
+        return Some(module_items(state, ctx, m, None));
     }
 
     // `a::b::par`: next path segment of every known package
@@ -2385,7 +2424,7 @@ fn import_completions<'a, 'bump>(
     let mut seen = HashSet::default();
     let mut items = Vec::new();
     for m in all_modules(checker) {
-        let Some(pkg) = dep.get_module_package(m) else {
+        let Some(pkg) = g.get_module_package(m, &ctx.string_pool) else {
             continue;
         };
         let pkg = pkg.as_str();
@@ -2397,7 +2436,7 @@ fn import_completions<'a, 'bump>(
             push(
                 &mut items,
                 &mut seen,
-                mk(seg, K::MODULE, Some(pkg.to_string()), "0"),
+                make_completion_item(seg, K::MODULE, Some(pkg.to_string()), "0"),
             );
         }
     }
@@ -2406,8 +2445,8 @@ fn import_completions<'a, 'bump>(
 
 enum Recv<'a, 'bump> {
     Value(HirType<'a, 'bump>),
-    Type(usize, usize),
-    Module(usize),
+    Type(ItemKey),
+    Module(ModuleId),
 }
 
 fn peel_type<'a, 'bump>(mut ty: HirType<'a, 'bump>) -> (HirType<'a, 'bump>, bool) {
@@ -2447,7 +2486,7 @@ fn field_type<'a, 'bump>(
 fn member_items<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     checker: &TypeChecker<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     source: &str,
     position: lsp_types::Position,
     segs: &[&str],
@@ -2468,33 +2507,22 @@ fn member_items<'a, 'bump>(
         .max_by_key(|o| (o.span.line, o.span.column));
 
     let mut recv: Option<Recv> = match occ.map(|o| (o.symbol, o.ty)) {
-        Some((
-            SymbolId::Item {
-                module_idx: m,
-                item_idx,
-                tag: "type" | "interface",
-            },
-            _,
-        )) => Some(Recv::Type(m, item_idx)),
-        Some((
-            SymbolId::Item {
-                tag: "func_sig" | "func_body",
-                ..
-            },
-            _,
-        ))
-        | Some((SymbolId::Method { .. }, _)) => None,
+        Some((SymbolId::Item(k), _)) if matches!(k.role, ItemRole::Type | ItemRole::Interface) => {
+            Some(Recv::Type(k))
+        }
+        Some((SymbolId::Item(k), _)) if k.role.is_function() => None,
+        Some((SymbolId::Method(_), _)) => None,
         Some((_, ty)) => Some(Recv::Value(ty)),
         None => None,
     };
     if recv.is_none() {
         if let Some(m) = module_for_alias(state, ctx, module_idx, first) {
             recv = Some(Recv::Module(m));
-        } else if let Some((m, idx, tag)) =
+        } else if let Some(key) =
             resolve_visible_item(state, module_idx, StrId(ctx.string_pool.intern(first)))
         {
-            if matches!(tag, "type" | "interface") {
-                recv = Some(Recv::Type(m, idx));
+            if matches!(key.role, ItemRole::Type | ItemRole::Interface) {
+                recv = Some(Recv::Type(key));
             }
         }
     }
@@ -2509,9 +2537,9 @@ fn member_items<'a, 'bump>(
             Recv::Module(m) => {
                 let id = StrId(ctx.string_pool.intern(seg));
                 let dep = state.compiler.dep_graph_ref().borrow();
-                match dep.resolve_item_in_module(m, id) {
-                    Some((dm, idx, tag)) if matches!(tag, "type" | "interface") => {
-                        Recv::Type(dm, idx)
+                match dep.get_graph().resolve_any_item_in_module(m, id) {
+                    Some(key) if matches!(key.role, ItemRole::Type | ItemRole::Interface) => {
+                        Recv::Type(key)
                     }
                     _ => return vec![],
                 }
@@ -2521,8 +2549,8 @@ fn member_items<'a, 'bump>(
     }
 
     match cur {
-        Recv::Module(m) => module_items(state, ctx, m, module_idx),
-        Recv::Type(m, idx) => static_items(state, ctx, m, idx, module_idx),
+        Recv::Module(m) => module_items(state, ctx, m, Some(module_idx)),
+        Recv::Type(key) => static_items(state, ctx, key, module_idx),
         Recv::Value(ty) => instance_items(ctx, module_idx, ty),
     }
 }
@@ -2531,7 +2559,7 @@ fn method_items<'a, 'bump>(
     ctx: &TypeContext<'a, 'bump>,
     target: StrId,
     want_this: bool,
-    from: usize,
+    from: ModuleId,
     items: &mut Vec<CompletionItem>,
     seen: &mut HashSet<String>,
 ) {
@@ -2628,7 +2656,7 @@ fn primitive_keys<'a, 'bump>(ctx: &TypeContext<'a, 'bump>, ty: HirType<'a, 'bump
 
 fn instance_items<'a, 'bump>(
     ctx: &TypeContext<'a, 'bump>,
-    from: usize,
+    from: ModuleId,
     ty: HirType<'a, 'bump>,
 ) -> Vec<CompletionItem> {
     let mut items = Vec::new();
@@ -2645,7 +2673,7 @@ fn instance_items<'a, 'bump>(
                     push(
                         &mut items,
                         &mut seen,
-                        mk(
+                        make_completion_item(
                             f.name.as_str(),
                             K::FIELD,
                             Some(f.field_type.to_string()),
@@ -2680,18 +2708,18 @@ fn instance_items<'a, 'bump>(
             push(
                 &mut items,
                 &mut seen,
-                mk("len", K::FIELD, Some("usize".into()), "0"),
+                make_completion_item("len", K::FIELD, Some("usize".into()), "0"),
             );
             push(
                 &mut items,
                 &mut seen,
-                mk("ptr", K::FIELD, Some("[*]T".into()), "0"),
+                make_completion_item("ptr", K::FIELD, Some("[*]T".into()), "0"),
             );
             if owned_slice {
                 push(
                     &mut items,
                     &mut seen,
-                    mk("cap", K::FIELD, Some("usize".into()), "0"),
+                    make_completion_item("cap", K::FIELD, Some("usize".into()), "0"),
                 );
             }
         }
@@ -2706,13 +2734,12 @@ fn instance_items<'a, 'bump>(
 fn static_items<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &TypeContext<'a, 'bump>,
-    m: usize,
-    idx: usize,
-    from: usize,
+    item_key: ItemKey,
+    from: ModuleId,
 ) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     let mut seen = HashSet::default();
-    let Some(key) = decl_hir_key(state, ctx, m, idx) else {
+    let Some(key) = decl_hir_key(state, ctx, item_key) else {
         return items;
     };
     if let Some(e) = ctx.enums.get(key.as_str()) {
@@ -2726,7 +2753,7 @@ fn static_items<'a, 'bump>(
             push(
                 &mut items,
                 &mut seen,
-                mk(
+                make_completion_item(
                     v.name.as_str(),
                     K::ENUM_MEMBER,
                     Some(format!("{}{}", e.unmangled_name, payload)),
@@ -2742,7 +2769,7 @@ fn static_items<'a, 'bump>(
 fn struct_init_items<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     checker: &TypeChecker<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     source: &str,
     position: lsp_types::Position,
     typed_len: usize,
@@ -2810,11 +2837,11 @@ fn struct_init_items<'a, 'bump>(
         return None;
     }
 
-    let (m, idx, tag) = resolve_visible_item(state, module_idx, StrId(ctx.string_pool.intern(id)))?;
-    if tag != "type" {
+    let item_key = resolve_visible_item(state, module_idx, StrId(ctx.string_pool.intern(id)))?;
+    if item_key.role != ItemRole::Type {
         return None;
     }
-    let key = decl_hir_key(state, ctx, m, idx)?;
+    let key = decl_hir_key(state, ctx, item_key)?;
     let def = ctx.structs.get(key.as_str())?;
     let done: HashSet<&str> = trimmed[open + 1..]
         .split(',')
@@ -2825,7 +2852,7 @@ fn struct_init_items<'a, 'bump>(
             .iter()
             .filter(|f| !done.contains(f.name.as_str()))
             .map(|f| {
-                let mut it = mk(
+                let mut it = make_completion_item(
                     f.name.as_str(),
                     K::FIELD,
                     Some(f.field_type.to_string()),
@@ -2840,19 +2867,23 @@ fn struct_init_items<'a, 'bump>(
 
 pub fn resolve_visible_item<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     name: StrId,
-) -> Option<(usize, usize, &'static str)> {
+) -> Option<ItemKey> {
     let dep = state.compiler.dep_graph_ref().borrow();
-    let usable = |h: &(usize, usize, &'static str)| !matches!(h.2, "module" | "impl");
+    let g = dep.get_graph();
+    let usable = |h: &ItemKey| !matches!(h.role, ItemRole::Module | ItemRole::Impl);
 
-    if let Some(hit) = dep.resolve_item_in_module(module_idx, name).filter(usable) {
+    if let Some(hit) = g
+        .resolve_any_item_in_module(module_idx, name)
+        .filter(usable)
+    {
         return Some(hit);
     }
-    let mut hits = dep
-        .get_module_imports(module_idx)
+    let mut hits = g
+        .find_module_imports(module_idx)
         .into_iter()
-        .filter_map(|m| dep.resolve_item_in_module(m, name))
+        .filter_map(|m| g.resolve_any_item_in_module(m, name))
         .filter(usable);
     let first = hits.next()?;
     if hits.any(|h| h != first) {
@@ -2865,34 +2896,27 @@ pub fn resolve_visible_item<'a, 'bump>(
 fn decl_hir_key<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     ctx: &sentinel_typechecker::TypeContext<'a, 'bump>,
-    m: usize,
-    item_idx: usize,
+    item_key: ItemKey,
 ) -> Option<StrId> {
-    let stmts = &state.compiler.module_with_arena(m)?.parse_result.statements;
-    let (_, stmt) = stmts.get(item_idx)?.peel();
-    let name = match stmt {
-        Stmt::StructDecl(s) => s.name,
-        Stmt::EnumDecl(e) => e.name,
-        Stmt::InterfaceDecl(i) => i.name,
-        _ => return None,
-    };
     let dep = state.compiler.dep_graph_ref().borrow();
-    Some(dep.mangle_type_name(m, name, &ctx.string_pool))
+    let g = dep.get_graph();
+    let facts = g.get_item_facts(item_key)?;
+    Some(g.mangle_type_name_id(item_key.module, facts.key.name, &ctx.string_pool))
 }
 
 fn local_items<'a, 'bump>(
     state: &ServerState<'a, 'bump>,
     checker: &TypeChecker<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     line: usize,
     column: usize,
 ) -> Vec<CompletionItem> {
-    let Some(arena) = state.compiler.module_with_arena(module_idx) else {
+    let Some(stmts) = state.compiler.module_stmts(module_idx) else {
         return vec![];
     };
-    // enclosing function = nearest function/method starting at or before the cursor line
+
     let mut starts: Vec<usize> = Vec::new();
-    for s in arena.parse_result.statements.iter() {
+    for s in stmts.iter() {
         match s.peel().1 {
             Stmt::FuncDecl(f) => starts.push(f.span.line),
             Stmt::ImplDecl(i) => {
@@ -2931,14 +2955,14 @@ fn local_items<'a, 'bump>(
         }
     }
     best.into_iter()
-        .map(|(n, (_, _, ty))| mk(&n, K::VARIABLE, Some(ty), "0"))
+        .map(|(n, (_, _, ty))| make_completion_item(&n, K::VARIABLE, Some(ty), "0"))
         .collect()
 }
 
 fn global_items<'a, 'bump>(
     state: &mut ServerState<'a, 'bump>,
     checker: &TypeChecker<'a, 'bump>,
-    module_idx: usize,
+    module_idx: ModuleId,
     line: usize,
     column: usize,
     auto_import: Option<&str>,
@@ -2950,7 +2974,7 @@ fn global_items<'a, 'bump>(
     for it in local_items(state, checker, module_idx, line, column) {
         push(&mut items, &mut seen, it);
     }
-    for it in module_items(state, ctx, module_idx, module_idx) {
+    for it in module_items(state, ctx, module_idx, Some(module_idx)) {
         push(&mut items, &mut seen, it);
     }
     for it in import_items(state, ctx, module_idx) {
@@ -2961,13 +2985,15 @@ fn global_items<'a, 'bump>(
         .compiler
         .dep_graph_ref()
         .borrow()
-        .auto_import_packages();
+        .get_graph()
+        .get_auto_import_packages();
     for segs in autos {
         let Some(&last) = segs.last() else { continue };
         let target = state
             .compiler
             .dep_graph_ref()
             .borrow()
+            .get_graph()
             .resolve_module_path(&segs);
         let Some(target) = target else { continue };
         if target == module_idx {
@@ -2976,9 +3002,9 @@ fn global_items<'a, 'bump>(
         push(
             &mut items,
             &mut seen,
-            mk(last.as_str(), K::MODULE, None, "1"),
+            make_completion_item(last.as_str(), K::MODULE, None, "1"),
         );
-        for it in module_items(state, ctx, target, module_idx) {
+        for it in module_items(state, ctx, target, Some(module_idx)) {
             push(&mut items, &mut seen, it);
         }
     }
@@ -2988,10 +3014,62 @@ fn global_items<'a, 'bump>(
     }
 
     for p in PRIMITIVES {
-        push(&mut items, &mut seen, mk(p, K::KEYWORD, None, "3"));
+        push(
+            &mut items,
+            &mut seen,
+            make_completion_item(p, K::KEYWORD, None, "3"),
+        );
     }
     for k in KEYWORDS {
-        push(&mut items, &mut seen, mk(k, K::KEYWORD, None, "4"));
+        push(
+            &mut items,
+            &mut seen,
+            make_completion_item(k, K::KEYWORD, None, "4"),
+        );
     }
     items
+}
+
+fn find_entry(source: &Path) -> Option<PathBuf> {
+    if source.is_file() {
+        return Some(source.to_path_buf());
+    }
+    ["main.zeta", "input.zeta"]
+        .iter()
+        .map(|n| source.join(n))
+        .find(|p| p.is_file())
+}
+
+fn auto_import_seeds(stdlib: &Path) -> Vec<PathBuf> {
+    let mut seeds = Vec::new();
+    for name in AUTO_IMPORTED {
+        let file = stdlib.join("zeta").join(format!("{name}.zeta"));
+        if file.is_file() {
+            seeds.push(file);
+        }
+        collect_zeta(&stdlib.join("zeta").join(name), &mut seeds);
+    }
+    seeds
+}
+
+fn collect_zeta(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_zeta(&p, out);
+        } else if p.extension().is_some_and(|x| x == "zeta") {
+            out.push(p);
+        }
+    }
+}
+
+fn resolve_stdlib_path(lib_override: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(custom) = lib_override {
+        Ok(custom)
+    } else {
+        compiler_lib_path().map_err(|e| e.to_string())
+    }
 }

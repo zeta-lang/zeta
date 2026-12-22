@@ -2,6 +2,7 @@ use ir::{
     hir::{HirExpr, StrId},
     ir_conversion::lower_type_hir,
     layout::TargetInfo,
+    span::SourceSpan,
     ssa_ir::{BinOp, Instruction, Operand, SsaType, Value},
 };
 
@@ -14,12 +15,13 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         start: &HirExpr<'a, 'bump>,
         end: &HirExpr<'a, 'bump>,
         inclusive: bool,
+        span: SourceSpan<'a>,
     ) -> Value {
-        let base = self.lower_expr(object);
-        let is_str = self.value_type(base).map_or(false, Self::is_str_ty);
+        let base = self.lower_expr(object, span);
+        let is_str = self.value_type(base).is_some_and(Self::is_str_ty);
         let (base_addr, elem_ty, len) = self.split_indexable(base);
-        let start_v = self.lower_expr(start);
-        let end_v = self.lower_expr(end);
+        let start_v = self.lower_expr(start, span);
+        let end_v = self.lower_expr(end, span);
 
         // Fold `inclusive` into `end_v` up front so bound-checking and length
         // computation both just work in exclusive-end terms afterward.
@@ -142,8 +144,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     pub(super) fn lower_index_base_len(
         &mut self,
         object: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> (Value, SsaType, Option<Operand>) {
-        let base = self.lower_expr(object);
+        let base = self.lower_expr(object, span);
         self.split_indexable(base)
     }
 
@@ -437,9 +440,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         object: &HirExpr<'a, 'bump>,
         index: &HirExpr<'a, 'bump>,
+        span: SourceSpan<'a>,
     ) -> (Value, SsaType) {
-        let idx = self.lower_expr(index);
-        let (base_ptr, elem_ty, len) = self.lower_index_base_len(object);
+        let idx = self.lower_expr(index, span);
+        let (base_ptr, elem_ty, len) = self.lower_index_base_len(object, span);
 
         if let Some(len_operand) = len {
             self.emit_bounds_check(Operand::Value(idx), len_operand, false);
@@ -503,12 +507,13 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         object: &HirExpr<'a, 'bump>,
         obj_val: Value,
         args: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
     ) -> Value {
         let (base_ptr, elem_ty, _len) = self.split_indexable(obj_val);
 
         match prim {
             SlicePrimitive::GetUnchecked => {
-                let idx = self.lower_expr_expected(&args[0], &SsaType::Usize);
+                let idx = self.lower_expr_expected(&args[0], &SsaType::Usize, span);
                 let addr = self.emit_elem_addr(base_ptr, idx, &elem_ty);
                 let dest = self.current_block_data.fresh_value();
                 self.emit(Instruction::Load {
@@ -523,8 +528,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 if Self::is_move_by_value(&elem_ty) {
                     self.record_move_if_any(&args[1]);
                 }
-                let idx = self.lower_expr_expected(&args[0], &SsaType::Usize);
-                let val = self.lower_expr_expected(&args[1], &elem_ty);
+                let idx = self.lower_expr_expected(&args[0], &SsaType::Usize, span);
+                let val = self.lower_expr_expected(&args[1], &elem_ty, span);
                 let addr = self.emit_elem_addr(base_ptr, idx, &elem_ty);
                 self.emit(Instruction::Store {
                     ptr: Operand::Value(addr),
@@ -537,7 +542,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             }
 
             SlicePrimitive::WriteUninitAll => {
-                let src_val = self.lower_expr(&args[0]);
+                let src_val = self.lower_expr(&args[0], span);
                 let (src_ptr, _src_elem, src_len) = self.split_indexable(src_val);
                 let len_op = src_len.expect("write_uninit_all: source has no length");
 

@@ -173,7 +173,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             HirExpr::Ident(name, _) => self.context.get_function(name).map(|f| (f, false)),
             HirExpr::ModuleAccess(access) => {
                 let cur = self.context.current_module_idx;
-                let aliased: Option<usize> = if access.path.len() == 1 {
+                let aliased: Option<ir::graph_ids::ModuleId> = if access.path.len() == 1 {
                     self.imports_by_module.get(&cur).and_then(|imp| {
                         imp.named
                             .get(&access.path[0])
@@ -189,6 +189,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         .context
                         .dep_graph
                         .borrow()
+                        .get_graph()
                         .resolve_module_path(access.path)?,
                 };
                 self.context
@@ -243,7 +244,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let templates = self.analyze_read_templates(&func);
         templates
             .get(arg_idx)
-            .map_or(true, Self::read_template_touches_contents)
+            .is_none_or(Self::read_template_touches_contents)
     }
 
     /// An expression walker that first tries to read `expr` as a parameter path (`p`, `p.f`, `p[i]`, `*p`)
@@ -347,6 +348,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             }
             HirExpr::Deref { expr, .. }
             | HirExpr::Cast { expr, .. }
+            | HirExpr::Coerce { expr, .. }
             | HirExpr::Ref { expr, .. } => {
                 self.collect_param_reads_expr(expr, param_index, has_this, templates);
             }

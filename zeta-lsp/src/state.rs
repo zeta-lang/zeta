@@ -1,4 +1,5 @@
 use ir::ast::Visibility;
+use ir::graph_ids::ModuleId;
 use ir::hir::StrId;
 use ir::ir_hasher::HashMap;
 use lsp_types::{CompletionItem, Uri};
@@ -20,21 +21,21 @@ pub struct ModuleCandidates {
 
 #[derive(Default)]
 pub struct CompletionCache {
-    /// Number of module slots (indices are dense), so completion needn't walk every occurrence.
-    pub module_count: Option<usize>,
-    pub modules: HashMap<usize, ModuleCandidates>,
+    /// Cached module IDs, so completion needn't rescan the graph each time.
+    pub module_ids: Option<Vec<ModuleId>>,
+    pub modules: HashMap<ModuleId, ModuleCandidates>,
 }
 
 impl CompletionCache {
-    pub fn invalidate_module(&mut self, m: usize) {
+    pub fn invalidate_module(&mut self, m: ModuleId) {
         self.modules.remove(&m);
     }
     /// A module may have appeared or disappeared.
     pub fn invalidate_structure(&mut self) {
-        self.module_count = None;
+        self.module_ids = None;
     }
     pub fn invalidate_all(&mut self) {
-        self.module_count = None;
+        self.module_ids = None;
         self.modules.clear();
     }
 }

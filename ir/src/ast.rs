@@ -1,8 +1,11 @@
+use serde::{Deserialize, Serialize};
+
 use crate::hir::StrId;
 use crate::ir_hasher::{FpHasher, HashCtx, StableHash};
 use crate::span::SourceSpan;
 use std::fmt;
 use std::fmt::{Display, Formatter};
+use std::hash::Hash;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, StableHash, Hash)]
@@ -167,6 +170,9 @@ impl<'a, 'bump> Display for Path<'a, 'bump> {
                 write!(f, "::")?;
             }
         }
+        if let Some(member) = self.member {
+            write!(f, ".{}", member)?;
+        }
         Ok(())
     }
 }
@@ -245,6 +251,7 @@ where
     pub generics: Option<&'bump [Generic<'a, 'bump>]>,
     pub name_span: SourceSpan<'a>,
     pub span: SourceSpan<'a>,
+    pub is_unsafe: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, StableHash, Eq, Hash)]
@@ -840,6 +847,219 @@ where
     ComptimeBlock(&'bump Block<'a, 'bump>),
 }
 
+fn fmt_expr_list<T: std::fmt::Display>(
+    f: &mut std::fmt::Formatter<'_>,
+    items: &[T],
+) -> std::fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{item}")?;
+    }
+    Ok(())
+}
+
+fn fmt_debug_list<T: std::fmt::Debug>(
+    f: &mut std::fmt::Formatter<'_>,
+    items: &[T],
+) -> std::fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{item:?}")?;
+    }
+    Ok(())
+}
+
+fn fmt_generic_args<'a, 'bump>(
+    f: &mut std::fmt::Formatter<'_>,
+    args: &[Type<'a, 'bump>],
+) -> std::fmt::Result
+where
+    'bump: 'a,
+{
+    if args.is_empty() {
+        return Ok(());
+    }
+    f.write_str("<")?;
+    fmt_expr_list(f, args)?;
+    f.write_str(">")
+}
+
+impl<'a, 'bump> std::fmt::Display for Expr<'a, 'bump>
+where
+    'bump: 'a,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Expr::OrElse { value, .. } => write!(f, "{value} orelse {{ ... }}"),
+
+            Expr::Attributed { attrs, expr, .. } => {
+                for attr in attrs.iter() {
+                    write!(f, "{attr:?} ")?;
+                }
+                write!(f, "{expr}")
+            }
+
+            Expr::Intrinsic {
+                name,
+                generic_args,
+                arguments,
+                ..
+            } => {
+                write!(f, "${name}")?;
+                fmt_generic_args(f, generic_args)?;
+                f.write_str("(")?;
+                fmt_expr_list(f, arguments)?;
+                f.write_str(")")
+            }
+
+            Expr::Null { .. } => f.write_str("null"),
+            Expr::Cast {
+                expr, target_type, ..
+            } => write!(f, "({expr} as {target_type})"),
+            Expr::Number { value, .. } => write!(f, "{value}"),
+            Expr::Decimal { value, .. } => write!(f, "{:?}", value.get()),
+            Expr::String { value, .. } => write!(f, "{:?}", value.as_str()),
+            Expr::Ident { name, .. } => write!(f, "{name}"),
+            Expr::GenericIdent {
+                name, generic_args, ..
+            } => {
+                write!(f, "{name}")?;
+                fmt_generic_args(f, generic_args)
+            }
+            Expr::Boolean { value, .. } => write!(f, "{value}"),
+            Expr::Char { value, .. } => write!(f, "{value:?}"),
+
+            Expr::Comparison { lhs, op, rhs, .. } => write!(f, "({lhs} {op} {rhs})"),
+            Expr::Binary {
+                left, op, right, ..
+            } => write!(f, "({left} {op} {right})"),
+
+            Expr::StructInit {
+                callee,
+                arguments,
+                type_args,
+                ..
+            } => {
+                write!(f, "{callee}")?;
+                fmt_generic_args(f, type_args)?;
+                f.write_str(" { ")?;
+                fmt_debug_list(f, arguments)?;
+                f.write_str(" }")
+            }
+
+            Expr::FieldAccess { object, field, .. } | Expr::Get { object, field, .. } => {
+                write!(f, "{object}.{field}")
+            }
+
+            Expr::Call {
+                callee,
+                generic_args,
+                arguments,
+                ..
+            } => {
+                write!(f, "{callee}")?;
+                fmt_generic_args(f, generic_args)?;
+                f.write_str("(")?;
+                fmt_expr_list(f, arguments)?;
+                f.write_str(")")
+            }
+
+            Expr::If { .. } => f.write_str("if ... { ... }"),
+            Expr::Match { .. } => f.write_str("match ... { ... }"),
+
+            Expr::Assignment { lhs, op, rhs, .. } => write!(f, "{lhs} {op} {rhs}"),
+
+            Expr::ExprList { expressions, .. } => fmt_expr_list(f, expressions),
+
+            Expr::Unary { op, operand, .. } => write!(f, "{op}{operand}"),
+
+            Expr::ArrayIndex { expr, index, .. } => write!(f, "{expr}[{index}]"),
+
+            Expr::Deref { expr, .. } => write!(f, "*{expr}"),
+
+            Expr::This { .. } => f.write_str("this"),
+
+            Expr::Ref { expr, ref_kind, .. } => match ref_kind {
+                RefKind::Shared => write!(f, "&{expr}"),
+                RefKind::Alias => write!(f, "&alias {expr}"),
+                RefKind::Unique => write!(f, "&mut {expr}"),
+            },
+
+            Expr::Lambda {
+                is_move,
+                modifiers,
+                params,
+                return_type,
+                ensures,
+                ..
+            } => {
+                if *is_move {
+                    f.write_str("move ")?;
+                }
+                if let Some(modifier) = modifiers {
+                    write!(f, "{modifier:?} ")?;
+                }
+                f.write_str("func(")?;
+                fmt_debug_list(f, params)?;
+                f.write_str(")")?;
+                if let Some(ret) = return_type {
+                    write!(f, ": {ret}")?;
+                }
+                if !ensures.is_empty() {
+                    f.write_str(" ensures ")?;
+                    fmt_debug_list(f, ensures)?;
+                }
+                f.write_str(" { ... }")
+            }
+
+            Expr::Tuple { values, .. } => {
+                f.write_str("(")?;
+                fmt_expr_list(f, values)?;
+                if values.len() == 1 {
+                    f.write_str(",")?;
+                }
+                f.write_str(")")
+            }
+
+            Expr::ModulePath { segments, .. } => {
+                for (i, seg) in segments.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("::")?;
+                    }
+                    write!(f, "{seg}")?;
+                }
+                Ok(())
+            }
+
+            Expr::ModuleAccess {
+                segments, member, ..
+            } => {
+                for seg in segments.iter() {
+                    write!(f, "{seg}::")?;
+                }
+                write!(f, "{member}")
+            }
+
+            Expr::ArrayLiteral { elements, .. } => {
+                f.write_str("[")?;
+                fmt_expr_list(f, elements)?;
+                f.write_str("]")
+            }
+
+            Expr::Undefined { .. } => f.write_str("undefined"),
+            Expr::Uninit { .. } => f.write_str("uninit"),
+
+            Expr::Block(_) => f.write_str("{ ... }"),
+            Expr::UnsafeBlock(_) => f.write_str("unsafe { ... }"),
+            Expr::ComptimeBlock(_) => f.write_str("comptime { ... }"),
+        }
+    }
+}
+
 /// A closure/anonymous-function parameter. Unlike `NormalParam`, the type
 /// annotation is optional since closures can omit param types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, StableHash)]
@@ -885,7 +1105,7 @@ where
     pub span: SourceSpan<'a>,
 }
 
-#[derive(Debug, Clone, Copy, StableHash, Hash, Eq)]
+#[derive(Debug, Clone, Copy, StableHash, Eq)]
 pub struct Type<'a, 'bump>
 where
     'bump: 'a,
@@ -893,6 +1113,13 @@ where
     pub kind: TypeKind<'a, 'bump>,
     pub nullable: bool,
     pub span: SourceSpan<'a>,
+}
+
+impl<'a, 'bump> Hash for Type<'a, 'bump> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.kind.hash(state);
+        self.nullable.hash(state);
+    }
 }
 
 impl<'a, 'bump> PartialEq for Type<'a, 'bump> {
@@ -921,7 +1148,10 @@ impl<'a, 'bump> Type<'a, 'bump> {
 pub enum ProvenanceRoot {
     Var(StrId),
     ThisRoot,
-    Global { module_idx: usize, name: StrId },
+    Global {
+        module_idx: crate::graph_ids::ModuleId,
+        name: StrId,
+    },
     ImplicitParam(u32),
     Static,
 }
@@ -1183,7 +1413,21 @@ pub enum MutabilityState {
     Const,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Hash, Default, Eq, StableHash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Hash,
+    Default,
+    Eq,
+    StableHash,
+    Serialize,
+    Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum Visibility {
     Public,
     #[default]
@@ -1242,6 +1486,49 @@ pub enum Op {
     Deref,
     Ref,
     RefMut,
+}
+
+impl Display for Op {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Op::Add => "+",
+            Op::Sub => "-",
+            Op::Mul => "*",
+            Op::Div => "/",
+            Op::Mod => "%",
+            Op::BitAnd => "&",
+            Op::BitOr => "|",
+            Op::BitXor => "^",
+            Op::Shl => "<<",
+            Op::Shr => ">>",
+            Op::Assign => "=",
+            Op::AddAssign => "+=",
+            Op::SubAssign => "-=",
+            Op::MulAssign => "*=",
+            Op::DivAssign => "/=",
+            Op::ModAssign => "%=",
+            Op::BitAndAssign => "&=",
+            Op::BitOrAssign => "|=",
+            Op::BitXorAssign => "^=",
+            Op::ShlAssign => "<<=",
+            Op::ShrAssign => ">>=",
+            Op::BitNot => "~",
+            Op::LogicalNot => "!",
+            Op::LogicalOr => "||",
+            Op::LogicalAnd => "&&",
+            Op::Eq => "==",
+            Op::Neq => "!=",
+            Op::Gt => ">",
+            Op::Lt => "<",
+            Op::Gte => ">=",
+            Op::Lte => "<=",
+            Op::Deref => "*",
+            Op::Ref => "&",
+            Op::RefMut => "&mut",
+            Op::Range => "..=",
+            Op::RangeExcl => "..<",
+        })
+    }
 }
 
 impl Op {
@@ -1621,7 +1908,7 @@ impl<'a, 'bump> Display for Type<'a, 'bump> {
                 inner,
                 mutability_state,
             } => write!(f, "[*]{} {}", mutability_state, inner),
-            TypeKind::Array { inner, length } => write!(f, "[]{}", inner),
+            TypeKind::Array { inner, length } => write!(f, "[{}]{}", length, inner),
             TypeKind::Slice { inner } => write!(f, "[]{}", inner),
             TypeKind::Dyn { bounds } => {
                 write!(f, "dyn ")?;
@@ -1698,7 +1985,18 @@ pub enum EffectSegment<'a, 'bump> {
     Index(&'bump Expr<'a, 'bump>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, StableHash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    StableHash,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum RefKind {
     Shared, // &
     Alias,  // &alias

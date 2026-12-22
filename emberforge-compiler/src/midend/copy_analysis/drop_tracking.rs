@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
 use ir::{
-    hir::{DropKind, HirExpr, HirStmt, StrId},
+    hir::{DropKind, HirCoercionKind, HirExpr, HirStmt, StrId},
     ir_hasher::HashMap,
 };
 
@@ -151,19 +151,20 @@ impl<'a, 'bump> DropMoveState<'a, 'bump> {
         }
     }
 
-    /// Path itself or an ancestor moved. `Maybe` counts as moved (leak, never double-free).
+    /// Path itself or an ancestor moved.
     pub fn is_path_moved(&self, name: StrId, path: &[StrId]) -> bool {
         self.locals
             .get(&name)
-            .map_or(false, |l| l.path_status(path) != Tri::No)
+            .is_some_and(|l| l.path_status(path) != Tri::No)
     }
 
     /// Some strict descendant of `path` is moved => `path` needs a partial drop.
-    /// `path = []` means "any field of the local".
+    ///
+    /// Give `path = []` so that we check for "any field of the local".
     pub fn has_moved_below(&self, name: StrId, path: &[StrId]) -> bool {
         self.locals
             .get(&name)
-            .map_or(false, |l| l.has_moved_below(path))
+            .is_some_and(|l| l.has_moved_below(path))
     }
 
     pub fn mark_field_moved(&mut self, n: StrId, f: StrId) {
@@ -183,15 +184,12 @@ impl<'a, 'bump> DropMoveState<'a, 'bump> {
         self.mark_field_moved(name, field);
     }
 
-    // Whole/field queries: `Maybe` counts as moved. That leaks on one path
-    // instead of double-freeing; it becomes exact once these get drop flags.
     pub fn is_whole_moved(&self, name: StrId) -> bool {
         self.locals
             .get(&name)
-            .map_or(false, |l| l.moved_whole != Tri::No)
+            .is_some_and(|l| l.moved_whole != Tri::No)
     }
 
-    // Arrays: exact tri-state.
     pub fn mark_index_initialized(&mut self, name: StrId, index: i64) {
         self.locals
             .entry(name)
@@ -208,7 +206,6 @@ impl<'a, 'bump> DropMoveState<'a, 'bump> {
         self.index_status(name, index) == Tri::No
     }
 
-    /// Loop headers: the body may initialise anything not already `Yes`.
     pub fn havoc_indices(&mut self, name: StrId) {
         let s = self.locals.entry(name).or_default();
         let h = |t: Tri| if t == Tri::Yes { Tri::Yes } else { Tri::Maybe };
@@ -252,14 +249,18 @@ pub(crate) fn local_is_droppable<'a, 'bump>(
         })
 }
 
-pub fn peel_or_else<'e, 'a, 'b>(e: &'e HirExpr<'a, 'b>) -> &'e HirExpr<'a, 'b> {
-    match e {
+pub fn peel_or_else<'e, 'a, 'b>(expr: &'e HirExpr<'a, 'b>) -> &'e HirExpr<'a, 'b> {
+    match expr {
         HirExpr::OrElse { value, .. } => peel_or_else(value),
-        _ => e,
+        HirExpr::Coerce {
+            expr,
+            kind: HirCoercionKind::ToNullable,
+            ..
+        } => peel_or_else(expr),
+        _ => expr,
     }
 }
 
-/// `a.b.c` => (a, [b, c]); `this.x` => (this, [x]); bare `a` => (a, []).
 pub fn move_path_of(expr: &HirExpr) -> Option<(StrId, Vec<StrId>)> {
     let mut path = Vec::new();
     let mut cur = expr;

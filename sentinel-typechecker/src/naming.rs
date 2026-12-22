@@ -70,14 +70,14 @@ pub fn type_to_string(ty: &HirType, pool: &StringPool) -> StrId {
             ..
         } => {
             if type_args.is_empty() {
-                StrId(intern_fmt!(pool, "struct {}", name))
+                StrId(intern_fmt!(pool, "{}", name))
             } else {
                 let args: String = type_args
                     .iter()
                     .map(|t| type_to_string(t, pool))
                     .collect::<Vec<_>>()
                     .join(", ");
-                StrId(intern_fmt!(pool, "struct {}<{}>", name, args))
+                StrId(intern_fmt!(pool, "{}<{}>", name, args))
             }
         }
         HirTypeKind::DynInterface {
@@ -183,8 +183,9 @@ pub fn type_to_string(ty: &HirType, pool: &StringPool) -> StrId {
             type_to_string(elem, pool),
             if inclusive { " (inclusive)" } else { "" }
         )),
-        HirTypeKind::AnonStruct { fields } => todo!(),
-        HirTypeKind::AnonEnum { variants } => todo!(),
+        HirTypeKind::AnonStruct { .. } | HirTypeKind::AnonEnum { .. } => {
+            StrId(intern_fmt!(pool, "{}", ty))
+        }
         HirTypeKind::Type => todo!(),
     }
 }

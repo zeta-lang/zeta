@@ -32,7 +32,7 @@ impl LocalBitSet {
         let bit_idx = idx % 64;
         self.words
             .get(word_idx)
-            .map_or(false, |&w| (w & (1 << bit_idx)) != 0)
+            .is_some_and(|&w| (w & (1 << bit_idx)) != 0)
     }
 
     #[inline(always)]

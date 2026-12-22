@@ -16,7 +16,7 @@ pub fn stack_alloc(
         return builder.ins().iconst(ptr_ty, ZST_SENTINEL_ADDR);
     }
 
-    let aligned_size = size_bytes.div_ceil(8);
+    let aligned_size = size_bytes.next_multiple_of(8);
     let slot = builder.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
         aligned_size as u32,

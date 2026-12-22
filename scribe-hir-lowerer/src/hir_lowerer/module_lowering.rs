@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use ir::graph_ids::ModuleId;
 use ir::registry::global_registry::TypeAliasEntry;
 
 use super::context::HirLowerer;
@@ -85,7 +86,13 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             let stmt = &stmt;
             if let Stmt::Import(import_stmt) = stmt {
                 let segments = import_stmt.path.path;
-                match self.ctx.dep_graph.borrow().resolve_module_path(segments) {
+                match self
+                    .ctx
+                    .dep_graph
+                    .borrow()
+                    .get_graph()
+                    .resolve_module_path(segments)
+                {
                     Some(target_idx) => match import_stmt.path.member {
                         None => {
                             if let Some(&local_name) = segments.last() {
@@ -102,7 +109,9 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                                 .ctx
                                 .dep_graph
                                 .borrow()
-                                .canonical_member_module(target_idx, member);
+                                .get_graph()
+                                .canonical_member_module(target_idx, member)
+                                .unwrap_or(target_idx);
                             self.ctx.named_imports.borrow_mut().insert(member, real_idx);
                         }
                     },
@@ -127,7 +136,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         }
     }
 
-    pub fn lower_module_types(&mut self, stmts: &Vec<Stmt<'a, 'bump>>, module_idx: usize) {
+    pub fn lower_module_types(&mut self, stmts: &Vec<Stmt<'a, 'bump>>, module_idx: ModuleId) {
         self.ctx.module_idx = module_idx;
         self.resolve_imports(stmts);
         self.register_auto_import_aliases(module_idx);
@@ -135,7 +144,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         self.collect_const_declarations(stmts);
     }
 
-    pub fn lower_module_prototypes(&mut self, stmts: &Vec<Stmt<'a, 'bump>>, module_idx: usize) {
+    pub fn lower_module_prototypes(&mut self, stmts: &[Stmt<'a, 'bump>], module_idx: ModuleId) {
         self.ctx.module_idx = module_idx;
         self.resolve_imports(stmts);
         self.register_auto_import_aliases(module_idx);
@@ -148,10 +157,15 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             let stmt = &stmt;
             if let Stmt::Const(const_stmt) = stmt {
                 let value = self.lower_expr(&const_stmt.value);
-                self.ctx.consts.borrow_mut().insert(const_stmt.ident, value);
+                self.ctx
+                    .consts
+                    .write()
+                    .unwrap()
+                    .insert(const_stmt.ident, value);
                 self.ctx
                     .module_consts
-                    .borrow_mut()
+                    .write()
+                    .unwrap()
                     .insert((self.ctx.module_idx, const_stmt.ident), value);
             }
             if let Stmt::Module(module_decl) = stmt {
@@ -162,8 +176,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
 
     pub fn lower_module_bodies(
         &mut self,
-        stmts: &Vec<Stmt<'a, 'bump>>,
-        module_idx: usize,
+        stmts: &[Stmt<'a, 'bump>],
+        module_idx: ModuleId,
     ) -> HirModule<'a, 'bump> {
         self.ctx.module_idx = module_idx;
         self.resolve_imports(stmts);
@@ -181,7 +195,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
     pub fn lower_module(
         &mut self,
         stmts: &Vec<Stmt<'a, 'bump>>,
-        module_idx: usize,
+        module_idx: ModuleId,
     ) -> HirModule<'a, 'bump> {
         self.lower_module_prototypes(stmts, module_idx);
         self.lower_module_bodies(stmts, module_idx)
@@ -189,17 +203,23 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
 
     pub fn lower_all_modules(
         &mut self,
-        module_stmts: &FxHashMap<usize, Vec<Stmt<'a, 'bump>>>,
-        compile_order: &[usize],
-    ) -> FxHashMap<usize, HirModule<'a, 'bump>> {
-        let mut seen: HashSet<usize> = HashSet::default();
-        let mut groups: Vec<Vec<usize>> = Vec::new();
+        module_stmts: &FxHashMap<ModuleId, Vec<Stmt<'a, 'bump>>>,
+        compile_order: &[ModuleId],
+    ) -> FxHashMap<ModuleId, HirModule<'a, 'bump>> {
+        let mut seen: HashSet<ModuleId> = HashSet::default();
+        let mut groups: Vec<Vec<ModuleId>> = Vec::new();
 
         for &module_idx in compile_order {
             if !seen.insert(module_idx) {
                 continue;
             }
-            let scc = self.ctx.dep_graph.borrow().modules_in_same_scc(module_idx);
+            let scc = self
+                .ctx
+                .dep_graph
+                .borrow()
+                .get_graph()
+                .get_modules_in_same_scc(module_idx)
+                .to_vec();
             for &m in &scc {
                 seen.insert(m);
             }
@@ -241,7 +261,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         result
     }
 
-    fn register_auto_import_aliases(&mut self, module_idx: usize) {
+    fn register_auto_import_aliases(&mut self, module_idx: ModuleId) {
         let static_auto_paths: Vec<Vec<StrId>> = self
             .ctx
             .auto_imports
@@ -253,13 +273,23 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     .collect()
             })
             .collect();
-        let impl_auto_paths = self.ctx.dep_graph.borrow().auto_import_packages();
+        let impl_auto_paths = self
+            .ctx
+            .dep_graph
+            .borrow()
+            .get_graph()
+            .get_auto_import_packages();
 
         for segments in static_auto_paths.into_iter().chain(impl_auto_paths) {
             let Some(&last) = segments.last() else {
                 continue;
             };
-            let Some(target_idx) = self.ctx.dep_graph.borrow().resolve_module_path(&segments)
+            let Some(target_idx) = self
+                .ctx
+                .dep_graph
+                .borrow()
+                .get_graph()
+                .resolve_module_path(&segments)
             else {
                 continue;
             };
@@ -296,12 +326,13 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 );
                 self.ctx
                     .interfaces
-                    .borrow_mut()
+                    .write()
+                    .unwrap()
                     .insert(hir_interface.name, hir_interface);
             }
             if let Stmt::TypeAliasDecl(alias) = stmt {
                 let mangled: StrId = self.ctx.mangle_type_name(alias.name);
-                self.ctx.type_aliases.borrow_mut().insert(
+                self.ctx.type_aliases.write().unwrap().insert(
                     mangled,
                     TypeAliasEntry {
                         generics: alias.generics,
@@ -318,11 +349,13 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 );
                 self.ctx
                     .struct_owner_module
-                    .borrow_mut()
+                    .write()
+                    .unwrap()
                     .insert(ty_struct.name, self.ctx.module_idx);
                 self.ctx
                     .structs
-                    .borrow_mut()
+                    .write()
+                    .unwrap()
                     .insert(ty_struct.name, ty_struct);
             }
             if let Stmt::EnumDecl(enum_decl) = stmt {
@@ -334,9 +367,14 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 );
                 self.ctx
                     .enum_owner_module
-                    .borrow_mut()
+                    .write()
+                    .unwrap()
                     .insert(ty_enum.name, self.ctx.module_idx);
-                self.ctx.enums.borrow_mut().insert(ty_enum.name, ty_enum);
+                self.ctx
+                    .enums
+                    .write()
+                    .unwrap()
+                    .insert(ty_enum.name, ty_enum);
             }
             if let Stmt::Module(module_decl) = stmt {
                 self.collect_type_declarations(module_decl.body);
@@ -353,7 +391,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     let mangled = self.ctx.mangle_type_name(alias.name);
                     self.ctx
                         .type_aliases
-                        .borrow_mut()
+                        .write()
+                        .unwrap()
                         .entry(mangled)
                         .or_insert(TypeAliasEntry {
                             generics: alias.generics,
@@ -364,7 +403,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     let mangled = self.ctx.mangle_type_name(s.name);
                     self.ctx
                         .structs
-                        .borrow_mut()
+                        .write()
+                        .unwrap()
                         .entry(mangled)
                         .or_insert(HirStruct {
                             name: mangled,
@@ -377,14 +417,16 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         });
                     self.ctx
                         .struct_owner_module
-                        .borrow_mut()
+                        .write()
+                        .unwrap()
                         .insert(mangled, self.ctx.module_idx);
                 }
                 Stmt::EnumDecl(e) => {
                     let mangled = self.ctx.mangle_type_name(e.name);
                     self.ctx
                         .enums
-                        .borrow_mut()
+                        .write()
+                        .unwrap()
                         .entry(mangled)
                         .or_insert(HirEnum {
                             name: mangled,
@@ -397,23 +439,23 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         });
                     self.ctx
                         .enum_owner_module
-                        .borrow_mut()
+                        .write()
+                        .unwrap()
                         .insert(mangled, self.ctx.module_idx);
                 }
                 Stmt::InterfaceDecl(i) => {
-                    let is_builtin = matches!(
-                        i.name.as_str(),
-                        "Drop" | "Copy" | "Clone" | "Allocator" | "RawAllocator" | "Send" | "Sync"
-                    );
-                    let mangled =
-                        if is_builtin && !self.ctx.interfaces.borrow().contains_key(&i.name) {
-                            i.name
-                        } else {
-                            self.mangle_with_module_path(i.name)
-                        };
+                    let is_builtin = self.ctx.known_type(i.name).is_some();
+                    let mangled = if is_builtin
+                        && !self.ctx.interfaces.read().unwrap().contains_key(&i.name)
+                    {
+                        i.name
+                    } else {
+                        self.mangle_with_module_path(i.name)
+                    };
                     self.ctx
                         .interfaces
-                        .borrow_mut()
+                        .write()
+                        .unwrap()
                         .entry(mangled)
                         .or_insert(HirInterface {
                             name: mangled,
@@ -421,6 +463,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                             methods: None,
                             generics: None,
                             unmangled_name: i.name,
+                            is_unsafe: i.is_unsafe,
                             span: i.span,
                             name_span: i.name_span,
                             declaring_module_idx: self.ctx.module_idx,
@@ -493,7 +536,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                             .resolve_type_path_name(iface_path, iface_name, impl_decl.span);
                     self.ctx
                         .struct_interfaces
-                        .borrow_mut()
+                        .write()
+                        .unwrap()
                         .entry(target_key)
                         .or_insert_with(Vec::new)
                         .push(iface_key);
@@ -522,7 +566,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     let hir_func = self.lower_func_as_proto(x, Some(target_key));
                     self.ctx
                         .struct_methods
-                        .borrow_mut()
+                        .write()
+                        .unwrap()
                         .entry(target_key)
                         .or_insert_with(FxHashMap::default)
                         .insert(hir_func.unmangled_name, hir_func.name);
@@ -560,6 +605,10 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             proto.name = self.mangle_function_name(self.ctx.module_idx, struct_name, proto.name);
         }
 
+        if let Some(&sig) = self.ctx.decl_sigs.borrow().get(&(f as *const _ as usize)) {
+            self.ctx.func_names.borrow_mut().insert(sig, proto.name);
+        }
+
         let hir_func = HirFunc {
             name: proto.name,
             params: proto.params,
@@ -576,7 +625,11 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             return_binders: &[],
         };
 
-        self.ctx.functions.borrow_mut().insert(proto.name, hir_func);
+        self.ctx
+            .functions
+            .write()
+            .unwrap()
+            .insert(proto.name, hir_func);
         let key = self.known_default_key(struct_name, f.name);
         self.record_attrs(AttrTarget::Func(hir_func.name), key, f.attrs);
         hir_func
@@ -584,23 +637,19 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
 
     pub(super) fn mangle_function_name(
         &self,
-        declaring_module_idx: usize,
+        declaring_module_idx: ModuleId,
         struct_name: Option<StrId>,
         name: StrId,
     ) -> StrId {
+        let db = self.ctx.dep_graph.borrow();
+        let dg = db.get_graph();
         match struct_name {
-            Some(cls) => self.ctx.dep_graph.borrow().mangle_struct_method(
-                declaring_module_idx,
-                cls,
-                name,
-                &self.ctx.context,
-            ),
-            None => self.ctx.dep_graph.borrow().mangle_free_function(
-                declaring_module_idx,
-                name,
-                false,
-                &self.ctx.context,
-            ),
+            Some(cls) => {
+                dg.mangle_struct_method_id(declaring_module_idx, cls, name, &self.ctx.context)
+            }
+            None => {
+                dg.mangle_free_function_id(declaring_module_idx, name, false, &self.ctx.context)
+            }
         }
     }
 
@@ -610,7 +659,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
 
     pub fn lower_function_bodies(
         &mut self,
-        stmts: &Vec<ir::ast::Stmt<'a, 'bump>>,
+        stmts: &[ir::ast::Stmt<'a, 'bump>],
     ) -> (Vec<Path<'a, 'bump>>, Vec<Hir<'a, 'bump>>, Option<StrId>) {
         let mut imports: Vec<Path<'a, 'bump>> = Vec::with_capacity(64);
         let mut items: Vec<Hir<'a, 'bump>> = Vec::with_capacity(64);
@@ -634,77 +683,12 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     for &wrapped_body in module_decl.body {
                         let (_, body_stmt) = wrapped_body.peel();
                         match body_stmt {
-                            Stmt::FuncDecl(f) => {
-                                let generics =
-                                    self.lower_generics_slice(f.generics.unwrap_or_default());
-                                if let Some(gs) = generics {
-                                    for g in gs {
-                                        self.add_generic_param(g.name);
-                                    }
-                                }
-
-                                let lowered_body = f.body.map(|b| self.lower_block(b));
-
-                                if let Some(gs) = generics {
-                                    for g in gs {
-                                        self.remove_generic_param(g.name);
-                                    }
-                                }
-
-                                let is_extern = matches!(
-                                    f.function_metadata.extern_modifier,
-                                    ir::ast::ExternModifier::Abi(_)
-                                );
-                                let is_main = f.name.eq("main");
-                                let lookup_name = if is_extern || is_main {
-                                    f.name
-                                } else {
-                                    self.mangle_with_module_path(f.name)
-                                };
-                                {
-                                    let mut func_binding = self.ctx.functions.borrow_mut();
-                                    let func = func_binding.get_mut(&lookup_name).unwrap();
-                                    func.body = lowered_body;
-                                }
-                                items.push(self.lower_free_func_item(f));
-                            }
+                            Stmt::FuncDecl(f) => items.push(self.lower_free_func_item(f)),
                             other => items.push(self.lower_toplevel(other)),
                         }
                     }
                 }
-                Stmt::FuncDecl(f) => {
-                    let generics = self.lower_generics_slice(f.generics.unwrap_or_default());
-                    if let Some(gs) = generics {
-                        for g in gs {
-                            self.add_generic_param(g.name);
-                        }
-                    }
-
-                    let lowered_body = f.body.map(|b| self.lower_block(b));
-
-                    if let Some(gs) = generics {
-                        for g in gs {
-                            self.remove_generic_param(g.name);
-                        }
-                    }
-
-                    let is_extern = matches!(
-                        f.function_metadata.extern_modifier,
-                        ir::ast::ExternModifier::Abi(_)
-                    );
-                    let is_main = f.name.eq("main");
-                    let lookup_name = if is_extern || is_main {
-                        f.name
-                    } else {
-                        self.mangle_with_module_path(f.name)
-                    };
-                    {
-                        let mut func_binding = self.ctx.functions.borrow_mut();
-                        let func = func_binding.get_mut(&lookup_name).unwrap();
-                        func.body = lowered_body;
-                    }
-                    items.push(self.lower_free_func_item(f));
-                }
+                Stmt::FuncDecl(f) => items.push(self.lower_free_func_item(f)),
                 other => items.push(self.lower_toplevel(*other)),
             }
         }
@@ -770,7 +754,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 }))
             }
             Stmt::FuncDecl(f) => {
-                let func = self.lower_func_body_from_proto(*f, None);
+                let func = self.lower_func_body_from_proto(f, None);
 
                 let is_extern = matches!(
                     f.function_metadata.extern_modifier,
@@ -784,12 +768,16 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     self.mangle_with_module_path(f.name)
                 };
 
-                self.ctx.functions.borrow_mut().insert(lookup_name, func);
+                self.ctx
+                    .functions
+                    .write()
+                    .unwrap()
+                    .insert(lookup_name, func);
 
                 Hir::Func(
                     self.ctx
                         .bump
-                        .alloc_value(self.ctx.functions.borrow()[&lookup_name]),
+                        .alloc_value(self.ctx.functions.read().unwrap()[&lookup_name]),
                 )
             }
             Stmt::StructDecl(c) => {
@@ -885,20 +873,23 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         let unmangled_owner = self
             .ctx
             .structs
-            .borrow()
+            .read()
+            .unwrap()
             .get(&owner)
             .map(|s| s.unmangled_name)
             .or_else(|| {
                 self.ctx
                     .enums
-                    .borrow()
+                    .read()
+                    .unwrap()
                     .get(&owner)
                     .map(|e| e.unmangled_name)
             })
             .or_else(|| {
                 self.ctx
                     .interfaces
-                    .borrow()
+                    .read()
+                    .unwrap()
                     .get(&owner)
                     .map(|i| i.unmangled_name)
             })
@@ -976,7 +967,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     .ctx
                     .registry
                     .known
-                    .borrow_mut()
+                    .write()
+                    .unwrap()
                     .insert((kind, key), target);
                 if let Some(prev) = prev {
                     if prev != target {

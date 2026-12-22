@@ -1,4 +1,5 @@
-use codex_dependency_graph::dep_graph::DepGraph;
+use codex_dependency_graph::incremental::GraphDb;
+use ir::graph_ids::ModuleId;
 use ir::hir::JoinStr;
 use ir::hir::StrId;
 use smallvec::SmallVec;
@@ -42,27 +43,31 @@ pub fn build_module_scoped_name(
 }
 
 pub fn mangle_method_name(
-    dep_graph: &RefCell<DepGraph>,
-    module_idx: usize,
+    dep_graph: &RefCell<GraphDb<'_, '_>>,
+    module_idx: ModuleId,
     struct_name: StrId,
     method_name: StrId,
     context: Arc<StringPool>,
 ) -> StrId {
-    dep_graph
-        .borrow()
-        .mangle_struct_method(module_idx, struct_name, method_name, &context)
+    dep_graph.borrow().get_graph().mangle_struct_method_id(
+        module_idx,
+        struct_name,
+        method_name,
+        &context,
+    )
 }
 
 pub fn mangle_function_name(
-    dep_graph: &DepGraph,
-    module_idx: usize,
+    dep_graph: &GraphDb<'_, '_>,
+    module_idx: ModuleId,
     struct_name: Option<StrId>,
     func_name: StrId,
     is_extern_c: bool,
     context: Arc<StringPool>,
 ) -> StrId {
+    let g = dep_graph.get_graph();
     match struct_name {
-        Some(cls) => dep_graph.mangle_struct_method(module_idx, cls, func_name, &context),
-        None => dep_graph.mangle_free_function(module_idx, func_name, is_extern_c, &context),
+        Some(cls) => g.mangle_struct_method_id(module_idx, cls, func_name, &context),
+        None => g.mangle_free_function_id(module_idx, func_name, is_extern_c, &context),
     }
 }

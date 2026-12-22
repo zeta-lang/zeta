@@ -19,7 +19,7 @@ impl BuildHasher for FxHashBuilder {
     }
 }
 
-static FINGERPRINT_VERSION: LazyLock<u128> = LazyLock::new(|| compiler_identity());
+static FINGERPRINT_VERSION: LazyLock<u128> = LazyLock::new(compiler_identity);
 
 fn compiler_identity() -> u128 {
     let exe = std::env::current_exe().expect("current_exe");
@@ -28,6 +28,12 @@ fn compiler_identity() -> u128 {
 }
 
 pub struct FpHasher(xxhash_rust::xxh3::Xxh3);
+
+impl Default for FpHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl FpHasher {
     pub fn new() -> Self {
@@ -59,6 +65,10 @@ impl FpHasher {
 
     pub fn finish(self) -> u128 {
         self.0.digest128()
+    }
+
+    pub fn finish_u64(self) -> u64 {
+        self.0.digest()
     }
 }
 

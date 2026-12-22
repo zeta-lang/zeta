@@ -125,11 +125,7 @@ impl<'a> ErrorReporter<'a> {
                 self.print_diagnostic(&diagnostic);
             }
             CompilerError::ParserError(pe) => {
-                if self.use_colors {
-                    eprintln!("{}", pe.pretty());
-                } else {
-                    eprintln!("{}", pe.pretty());
-                }
+                eprintln!("{}", pe.pretty());
                 if let Some(source) = self.source_files.get(pe.span.file_name) {
                     self.print_source_snippet_raw(&pe.span, source);
                 }

@@ -1,25 +1,7 @@
-use ir::hir::StrId;
-use scribe_parser::parser::ParseResult;
 use std::error::Error;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use zetaruntime::bump::GrowableBump;
-
-#[derive(Debug)]
-pub struct ModuleWithArena<'a, 'bump> {
-    pub name: StrId,
-    pub path: PathBuf,
-    pub parse_result: ParseResult<'a, 'bump>,
-    pub source: String,
-    pub bump: &'bump GrowableBump,
-}
-
-impl<'a, 'bump> ModuleWithArena<'a, 'bump> {
-    pub fn bump_ref(&self) -> &'bump GrowableBump {
-        self.bump
-    }
-}
 
 #[derive(Debug)]
 pub enum CompilerError<'a> {
@@ -31,7 +13,7 @@ pub enum CompilerError<'a> {
     InvalidFileName(Vec<u8>),
     ParserError(Vec<&'a str>),
     TypeCheckError,
-    FinishError(Box<dyn std::error::Error>),
+    FinishError(Box<dyn std::error::Error + Send + Sync>),
     LinkFailed,
     InvalidModuleStructure {
         package_mismatches: usize,

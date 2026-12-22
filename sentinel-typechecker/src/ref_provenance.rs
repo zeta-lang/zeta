@@ -49,15 +49,10 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             HirExpr::Index { object, .. } => self.infer_provenance_root(object, segments),
 
             HirExpr::ModuleAccess(access) => {
-                let module_idx = self
-                    .context
-                    .dep_graph
-                    .borrow()
-                    .resolve_module_path(access.path)?;
-                self.context
-                    .dep_graph
-                    .borrow()
-                    .resolve_global_const(module_idx, access.member)?;
+                let db = self.context.dep_graph.borrow();
+                let dg = db.get_graph();
+                let module_idx = dg.resolve_module_path(access.path)?;
+                dg.resolve_global_const(module_idx, access.member)?;
                 Some(ProvenanceRoot::Global {
                     module_idx,
                     name: access.member,
@@ -140,18 +135,18 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
     }
 
-    fn peel_unsafe_block<'e>(e: &'e HirExpr<'a, 'bump>) -> &'e HirExpr<'a, 'bump> {
+    fn peel_unsafe_block<'e>(expr: &'e HirExpr<'a, 'bump>) -> &'e HirExpr<'a, 'bump> {
         if let HirExpr::Block {
             body,
             is_unsafe: true,
             ..
-        } = e
+        } = expr
+            && let [HirStmt::Expr(inner)] = body
         {
-            if let [HirStmt::Expr(inner)] = body {
-                return Self::peel_unsafe_block(inner);
-            }
+            return Self::peel_unsafe_block(inner);
         }
-        e
+
+        expr
     }
 
     pub fn build_ref_template(func: &HirFunc<'a, 'bump>) -> RefTemplate {
@@ -373,7 +368,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let mut s = String::new();
         for seg in path {
             s.push('.');
-            s.push_str(&seg.to_string());
+            s.push_str(seg.as_ref());
         }
         if let Some(idx) = range {
             match idx {

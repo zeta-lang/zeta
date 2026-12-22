@@ -5,7 +5,7 @@ use ir::hir::{
     InterpolationPart, StrId,
 };
 use ir::ir_hasher::FxHashMap;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
 
 pub struct DceConfig {
@@ -32,8 +32,8 @@ impl DceConfig {
         Self {
             entry_points: vec![intern("main")],
             root_names: vec![
-                intern("zeta_sys_args_init"),
-                intern("zeta_debug_debug_panic"),
+                intern("_Z_zetaF4zeta3sys4args4init"),
+                intern("_Z_zetaF4zeta5debug11debug_panic"),
             ],
             implicit_methods: vec![intern("drop")],
             allocator_interfaces: vec![intern("Allocator"), intern("RawAllocator")],
@@ -95,7 +95,7 @@ enum Work {
 
 pub struct DeadCodeEliminator<'a, 'bump, 'cfg> {
     cfg: &'cfg DceConfig,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 
     funcs: Vec<FuncEntry<'a, 'bump>>,
     types: Vec<TypeEntry<'a, 'bump>>,
@@ -140,7 +140,7 @@ impl<'a, 'bump, 'cfg> DeadCodeEliminator<'a, 'bump, 'cfg>
 where
     'bump: 'a,
 {
-    pub fn new(cfg: &'cfg DceConfig, bump: &'bump GrowableBump) -> Self {
+    pub fn new(cfg: &'cfg DceConfig, bump: &'bump GrowableAtomicBump<'bump>) -> Self {
         Self {
             cfg,
             bump,
@@ -250,9 +250,9 @@ where
             }
 
             let cfg = self.cfg;
-            let iface_is_alloc = imp.interface.map_or(false, |iface| {
+            let iface_is_alloc = imp.interface.is_some_and(|iface| {
                 cfg.allocator_interfaces.contains(&iface)
-                    || self.type_by_name.get(&iface).map_or(false, |ids| {
+                    || self.type_by_name.get(&iface).is_some_and(|ids| {
                         ids.iter().any(|&t| {
                             let (a, b) = self.type_names(t);
                             cfg.allocator_interfaces.contains(&a)
@@ -269,7 +269,7 @@ where
 
         let keep: Vec<bool> = modules
             .iter()
-            .map(|m| self.cfg.keep_module.map_or(false, |f| f(m)))
+            .map(|m| self.cfg.keep_module.is_some_and(|f| f(m)))
             .collect();
 
         for i in 0..self.funcs.len() {
@@ -796,6 +796,9 @@ where
                 self.visit_exprs(args);
             }
             HirExpr::Cast {
+                expr, target_type, ..
+            }
+            | HirExpr::Coerce {
                 expr, target_type, ..
             } => {
                 self.visit_expr(expr);

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use ir::ast::{ExternModifier, FuncSafety, InlineModifier, Visibility};
+use ir::graph_ids::ModuleId;
 use ir::hir::{
     CaptureMode, ClosureKind, ClosureLowering, EffectIndexKey, FuncModifiers, Hir,
     HirEffectSegment, HirExpr, HirField, HirFieldInit, HirFunc, HirLambdaParam, HirModule,
@@ -8,11 +9,11 @@ use ir::hir::{
 };
 use ir::ir_hasher::FxHashMap;
 use ir::span::SourceSpan;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
 
 pub struct LambdaHoister<'a, 'bump> {
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
     context: Arc<StringPool>,
     counter: usize,
     module_name: StrId,
@@ -20,16 +21,16 @@ pub struct LambdaHoister<'a, 'bump> {
     closures: FxHashMap<usize, ClosureLowering<'a, 'bump>>,
     capture_frames: Vec<FxHashMap<(StrId, Vec<HirEffectSegment<'bump>>), HirExpr<'a, 'bump>>>,
     env_to_fn: FxHashMap<StrId, StrId>,
-    module_idx: usize,
+    module_idx: ModuleId,
 }
 
 impl<'a, 'bump> LambdaHoister<'a, 'bump> {
     pub fn new(
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
         context: Arc<StringPool>,
         module_name: StrId,
         closures: FxHashMap<usize, ClosureLowering<'a, 'bump>>,
-        module_idx: usize,
+        module_idx: ModuleId,
     ) -> Self {
         Self {
             bump,
@@ -389,6 +390,20 @@ impl<'a, 'bump> LambdaHoister<'a, 'bump> {
                     span,
                 }
             }
+            HirExpr::Coerce {
+                expr,
+                kind,
+                target_type,
+                span,
+            } => {
+                let new_expr = self.rewrite_expr(*expr);
+                HirExpr::Coerce {
+                    expr: self.bump.alloc_value(new_expr),
+                    kind,
+                    target_type,
+                    span,
+                }
+            }
             HirExpr::Intrinsic {
                 kind,
                 type_args,
@@ -540,15 +555,18 @@ impl<'a, 'bump> LambdaHoister<'a, 'bump> {
                 args,
                 interface,
                 span,
+                self_ty,
             } => {
                 let new_callee = self.rewrite_expr(*callee);
                 let new_args: Vec<HirExpr<'a, 'bump>> =
                     args.iter().map(|a| self.rewrite_expr(*a)).collect();
+
                 HirExpr::InterfaceCall {
                     callee: self.bump.alloc_value(new_callee),
                     args: self.bump.alloc_slice(&new_args),
                     interface,
                     span,
+                    self_ty,
                 }
             }
             HirExpr::Assignment {

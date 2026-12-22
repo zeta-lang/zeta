@@ -1,21 +1,19 @@
-use crate::main_structs::{CompilerError, ModuleWithArena};
-use codex_dependency_graph::dep_graph::DepGraph;
+use crate::main_structs::CompilerError;
+
+use codex_dependency_graph::incremental::GraphDb;
 use emberforge_compiler::midend::copy_analysis::drop_glue::DropGlueRegistry;
 use emberforge_compiler::midend::ir::module_lowerer::MirModuleLowerer;
-use engraver_assembly_emit::backend::Backend;
-use engraver_assembly_emit::cranelift::cranelift_backend::CraneliftBackend;
+use ir::graph_ids::ModuleId;
 use ir::hir::{HirModule, StrId};
-use ir::ir_hasher::HashSet;
+use ir::ir_hasher::{HashMap, HashSet};
 use ir::registry::global_registry::GlobalRegistry;
 use ir::ssa_ir::Module;
-use scribe_parser::parser::ParseResult;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 use walkdir::WalkDir;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
 
 pub fn compiler_lib_path<'a>() -> Result<PathBuf, CompilerError<'a>> {
@@ -73,81 +71,23 @@ pub fn collect_extern_c_names<'a, 'bump>(
     externs
 }
 
-pub fn parse_single_file_from_source<'a, 'bump>(
-    pool: Arc<StringPool>,
-    name: PathBuf,
-    source: String,
-    bump: &'bump GrowableBump,
-) -> Result<ModuleWithArena<'a, 'bump>, CompilerError<'a>>
-where
-    'a: 'bump,
-    'bump: 'a,
-{
-    parse_single_module(pool, name, source, bump)
-}
-
-fn parse_single_module<'a, 'bump>(
-    pool: Arc<StringPool>,
-    path: PathBuf,
-    contents: String,
-    bump: &'bump GrowableBump,
-) -> Result<ModuleWithArena<'a, 'bump>, CompilerError<'a>>
-where
-    'a: 'bump,
-    'bump: 'a,
-{
-    let file_name_str = path
-        .to_str()
-        .ok_or_else(|| CompilerError::InvalidFileName(Vec::new()))?;
-
-    let name = StrId(pool.intern(file_name_str));
-
-    if contents.is_empty() {
-        return Ok(ModuleWithArena {
-            name,
-            path,
-            parse_result: ParseResult {
-                statements: Vec::new(),
-                diagnostics: scribe_parser::parser::ParserDiagnostics::new(),
-            },
-            source: String::new(),
-            bump,
-        });
-    }
-
-    let parse_result: ParseResult<'a, 'bump> =
-        scribe_parser::parser::parse_program(contents.as_str(), name.as_str(), pool.clone(), bump);
-
-    Ok(ModuleWithArena {
-        name,
-        path,
-        parse_result,
-        source: contents,
-        bump,
-    })
-}
-
-pub(crate) fn emit_all<'a, 'bump>(
-    hir_modules: &[HirModule<'a, 'bump>],
-    compilation_order: &[usize],
+pub(crate) fn lower_mir<'a, 'bump>(
+    hir_modules: &HashMap<ModuleId, HirModule<'a, 'bump>>,
+    compilation_order: &[ModuleId],
     pool: Arc<StringPool>,
     extern_c_names: Rc<HashSet<StrId>>,
-    dep_graph: &'a RefCell<DepGraph<'a>>,
+    dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
     registry: GlobalRegistry<'a, 'bump>,
-    optimize: bool,
-    verbose: bool,
-    bump: &'bump GrowableBump,
-) -> (Instant, CraneliftBackend)
+    bump: &'bump GrowableAtomicBump<'bump>,
+) -> Module<'a, 'bump>
 where
     'bump: 'a,
 {
-    let codegen_start = Instant::now();
-
     let glue_registry = DropGlueRegistry::new(registry.clone(), pool.clone());
 
-    let mir_module: Module = MirModuleLowerer::new(
-        pool.clone(),
-        extern_c_names.clone(),
+    MirModuleLowerer::new(
+        pool,
+        extern_c_names,
         dep_graph,
         glue_registry,
         registry.instantiated_functions.clone(),
@@ -155,10 +95,5 @@ where
         registry.clone(),
         bump,
     )
-    .lower_all_modules(hir_modules, compilation_order);
-
-    let mut backend: CraneliftBackend = CraneliftBackend::new(pool.clone(), optimize, verbose);
-
-    CraneliftBackend::emit_module(&mut backend, &mir_module);
-    (codegen_start, backend)
+    .lower_all_modules(hir_modules, compilation_order)
 }

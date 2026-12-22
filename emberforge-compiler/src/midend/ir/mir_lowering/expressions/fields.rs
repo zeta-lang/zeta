@@ -21,8 +21,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             }
         }
 
-        let tp = self.begin_temp_place(object, field, true);
-        let obj_val = self.lower_expr_as_receiver(object);
+        let tp = self.begin_temp_place(object, field, true, span);
+        let obj_val = self.lower_expr_as_receiver(object, span);
         let r = self.field_access_from_value(obj_val, field, span);
         if let Some(tp) = tp {
             let moved = self.temp_field_moves_out(&tp);
@@ -146,7 +146,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             return dest;
         }
 
-        let obj_val = self.lower_expr_as_receiver(object);
+        let obj_val = self.lower_expr_as_receiver(object, span);
 
         if let Some(obj_ty) = self.current_block_data.value_types.get(&obj_val).cloned() {
             if let Some((offset, field_ty)) = self.resolve_slice_pseudo_field(&obj_ty, field) {
@@ -229,7 +229,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         };
                         if let Some(owned_ty) = nullable_owned {
                             let is_uninit =
-                                owner.map_or(false, |o| self.drop_state.is_field_moved(o, field));
+                                owner.is_some_and(|o| self.drop_state.is_field_moved(o, field));
                             if !is_uninit {
                                 let field_addr = self.current_block_data.fresh_value();
                                 self.emit(Instruction::FieldAddr {
@@ -362,8 +362,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         } else {
             let field_ssa = self.struct_field_ssa_type(obj_val, field);
             match field_ssa {
-                Some(ty @ SsaType::Nullable(_)) if matches!(op, AssignmentOperator::Assign) => {
-                    self.store_field_value(obj_val, field_offset, &ty, new_value);
+                Some(ty @ SsaType::Interface(..)) | Some(ty @ SsaType::Nullable(_))
+                    if matches!(op, AssignmentOperator::Assign) =>
+                {
+                    self.store_field_value(obj_val, field_offset, &ty, new_value, span);
                 }
                 _ => {
                     self.emit(Instruction::StoreField {

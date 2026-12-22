@@ -4,7 +4,6 @@ use crate::bump::align_up;
 use std::alloc::AllocError;
 use std::alloc::Allocator;
 use std::alloc::Layout;
-use std::hint::likely;
 use std::marker::PhantomData;
 use std::mem::align_of;
 use std::mem::size_of;
@@ -152,7 +151,7 @@ impl<'bump> GrowableAtomicBump<'bump> {
         }
 
         let allocation: &mut [u8] = self.try_alloc_in_head_aligned(size, align);
-        if likely(!allocation.is_empty()) {
+        if !allocation.is_empty() {
             return allocation;
         }
 
@@ -191,6 +190,7 @@ impl<'bump> GrowableAtomicBump<'bump> {
         }
     }
 
+    #[allow(clippy::mut_from_ref)]
     pub fn alloc_bytes(&self, size: usize) -> &mut [u8] {
         if size == 0 {
             return &mut [];
@@ -204,7 +204,7 @@ impl<'bump> GrowableAtomicBump<'bump> {
         }
 
         let allocation: &mut [u8] = self.try_alloc_in_head(size);
-        if likely(!allocation.is_empty()) {
+        if !allocation.is_empty() {
             return allocation;
         }
 
@@ -216,7 +216,7 @@ impl<'bump> GrowableAtomicBump<'bump> {
         let needed = size.saturating_add(align);
         loop {
             let a = self.try_alloc_in_head_aligned(size, align);
-            if likely(!a.is_empty()) {
+            if !a.is_empty() {
                 return a;
             }
             self.push_chunk_with_min_capacity(needed);
@@ -266,6 +266,8 @@ impl<'bump> GrowableAtomicBump<'bump> {
         }
     }
 
+    /// Guess which language would NOT need to hack a &mut from a & :) I just wish I was some sort of compiler engineer.. you know?
+    #[allow(clippy::mut_from_ref)]
     pub fn alloc_value<T>(&self, val: T) -> &'bump mut T {
         let size = size_of::<T>();
         let align = align_of::<T>();
@@ -288,7 +290,11 @@ impl<'bump> GrowableAtomicBump<'bump> {
         }
     }
 
-    pub fn alloc_slice<T: Copy>(&self, data: &[T]) -> &'bump mut [T] {
+    pub fn alloc_slice<T>(&self, data: &[T]) -> &'bump [T] {
+        self.alloc_slice_immutable(data)
+    }
+
+    pub fn alloc_slice_mut<T: Copy>(&self, data: &[T]) -> &'bump mut [T] {
         if data.is_empty() {
             return &mut [];
         }
@@ -335,6 +341,10 @@ impl<'bump> GrowableAtomicBump<'bump> {
         }
     }
 
+    pub fn alloc_slice_copy<T: Copy>(&self, data: &[T]) -> &'bump [T] {
+        self.alloc_slice_immutable(data)
+    }
+
     pub fn alloc_many(&self, data: &[u8]) -> Option<&mut [u8]> {
         let size = data.len();
         let p: &mut [u8] = self.alloc_bytes(size);
@@ -356,7 +366,7 @@ impl<'bump> GrowableAtomicBump<'bump> {
     }
 
     pub fn is_empty(&self) -> bool {
-        return self.len() == 0;
+        self.len() == 0
     }
 
     pub fn head_used(&self) -> usize {
@@ -477,6 +487,14 @@ impl<'bump> GrowableAtomicBump<'bump> {
         }
 
         None
+    }
+
+    /// # Safety
+    /// The caller must make sure that the provided bytes are valid UTF-8
+    pub unsafe fn alloc_bytes_to_str_copy_unchecked(&self, src: &[u8]) -> &'bump str {
+        let dst = self.alloc_slice_immutable(src);
+        // SAFETY: caller must uphold guarantees
+        unsafe { str::from_utf8_unchecked(dst) }
     }
 }
 

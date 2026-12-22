@@ -51,7 +51,7 @@ pub fn type_suffix_with_pool(pool: Arc<StringPool>, ty: &HirType) -> StrId {
             }
         }
         HirTypeKind::Generic(name) => unreachable!(
-            "[type_suffix_with_pool] unresolved generic parameter `{}` reached name mangling",
+            "[type_suffix_with_pool] {ty:?} unresolved generic parameter `{}` reached name mangling",
             name
         ),
         HirTypeKind::Void => VmString::from_static("void"),
@@ -127,19 +127,17 @@ pub fn type_suffix_with_pool(pool: Arc<StringPool>, ty: &HirType) -> StrId {
             pool.intern_bytes(buf.as_slice())
         }
 
-        HirTypeKind::This => unreachable!(
-            "[type_suffix_with_pool] `this` type reached name mangling unresolved, \
-             should have been substituted with the concrete receiver type first"
-        ),
+        HirTypeKind::This => {
+            unreachable!("[type_suffix_with_pool] {ty:?} type reached name mangling.")
+        }
 
         HirTypeKind::Null => VmString::from_static("null"),
 
         HirTypeKind::Char => VmString::from_static("char"),
 
-        HirTypeKind::Unknown => unreachable!(
-            "[type_suffix_with_pool] HirType::Unknown reached name mangling, \
-             type checking should have rejected this before monomorphization"
-        ),
+        HirTypeKind::Unknown => {
+            unreachable!("[type_suffix_with_pool] {ty:?} reached name mangling.")
+        }
 
         HirTypeKind::Nullable(inner) => {
             let inner_suf = type_suffix_with_pool(pool.clone(), inner);

@@ -32,8 +32,7 @@ impl AliasReasoner {
         self.place_not_equal.clear();
     }
 
-    /// True if some ancestor-or-self of `lhs` is recorded as not-equal to some
-    /// ancestor-or-self of `rhs`.
+    /// True if some ancestor-or-self of `lhs` is recorded as not-equal to some ancestor-or-self of `rhs`.
     #[inline]
     fn check_not_equal_chains(&self, places: &[Place], lhs: PlaceId, rhs: PlaceId) -> bool {
         let mut l = Some(lhs);

@@ -1,8 +1,5 @@
-#![allow(unused)]
-
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::ControlFlow,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::Arc,
 };
@@ -17,36 +14,42 @@ use ir::{
     hir::{StrId, Visibility},
     ir_hasher::{FpHasher, HashCtx, StableHash},
     span::SourceSpan,
-    tokens::Tokens,
 };
 use zetaruntime::string_pool::StringPool;
 
 use crate::{
-    dep_graph::AstModule,
+    graph_resolver::ItemDeclKind,
+    impl_head::{ImplHead, classify_target},
     nodes::{
         BodyRule, EdgeKind, ExecutionMode, Fingerprint, ImplFacts, ImportFacts, ItemFacts, ItemIdx,
-        ItemKey, ItemRole, ModuleFacts, ModuleId, ModuleIdx, PackageFacts, ParamHow, ParamUse,
-        RefFacts, RefTarget, ResolvedItem, ScanDiag, ScanKey, SymbolKind, SymbolName, ViaArg,
+        ItemRefFacts, ItemRole, ModuleFacts, PackageFacts, ScanDiag, ScanItemKey, ScanKey,
+        ScanParamHow, ScanParamUse, ScanRefTarget, ScanViaArg, SymbolKind, TypeDeclKind,
     },
+    program::{is_known, lang_name},
 };
 
 const TAG_PACKAGE: u8 = 1;
 const TAG_IMPORTS: u8 = 2;
 const TAG_ITEMS: u8 = 3;
 const TAG_COMPTIME_BODY: u8 = 4;
+const TAG_KNOWN: u8 = 5;
 
-const VALUE_KINDS: [SymbolKind; 4] = [
-    SymbolKind::Const,
-    SymbolKind::Static,
-    SymbolKind::Function,
-    SymbolKind::Type,
-];
+pub struct ScannerFrame {
+    current_key: Option<ScanKey>,
+    param_uses: Vec<ScanParamUse>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct ScannerOrdinal {
+    name: StrId,
+    role: ItemRole,
+}
 
 pub struct Scanner<'p, 'a, 'bump> {
     pool: &'p StringPool,
     cx: HashCtx<'p>,
     items: Vec<ItemFacts<'a>>,
-    refs: Vec<RefFacts<'a>>,
+    refs: Vec<ItemRefFacts<'a>>,
     impls: Vec<ImplFacts<'a>>,
     imports: Vec<ImportFacts<'a, 'bump>>,
     package: Option<PackageFacts<'a, 'bump>>,
@@ -54,32 +57,28 @@ pub struct Scanner<'p, 'a, 'bump> {
     iface_digests: Vec<u128>,
     body_digests: Vec<u128>,
     cur: Option<ScanKey>,
-    /// `(cur, param_uses)` of the enclosing items,
-    /// so items nested in an `impl`/`interface` don't clobber the outer item's state.
-    frames: Vec<(Option<ScanKey>, Vec<ParamUse>)>,
+    frames: Vec<ScannerFrame>,
     scopes: Vec<BTreeSet<StrId>>,
     self_type: Option<StrId>,
     next_item: usize,
-    module_idx: ModuleIdx,
     import_digests: Vec<u128>,
     package_digest: Option<u128>,
-
-    /// How many items with a given `(name, role)` have been seen so far
-    ordinals: BTreeMap<(StrId, ItemRole), u64>,
-    /// Declared generic parameter names in scope, outermost first
+    ordinals: BTreeMap<ScannerOrdinal, u64>,
     type_params: Vec<StrId>,
-    /// Generic-argument positions we are currently inside, by value
-    via_stack: Vec<ViaArg>,
-    /// `ParamUse`s found for the item currently being scanned
-    param_uses: Vec<ParamUse>,
+    via_stack: Vec<ScanViaArg>,
+    param_uses: Vec<ScanParamUse>,
+    self_path: Option<Vec<StrId>>,
+    body_depth: usize,
+    decl_kinds: BTreeMap<ItemIdx, TypeDeclKind>,
+    lang_items: HashMap<ItemIdx, StrId>,
+    known_items: BTreeSet<ItemIdx>,
 }
 
 impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
-    pub fn new(pool: &'p StringPool, module_idx: ModuleIdx) -> Self {
+    pub fn new(pool: &'p StringPool) -> Self {
         Self {
             pool,
             cx: HashCtx { pool },
-            module_idx,
             next_item: 0,
             items: Vec::new(),
             refs: Vec::new(),
@@ -99,63 +98,60 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             via_stack: Vec::new(),
             param_uses: Vec::new(),
             type_params: Vec::new(),
+            self_path: None,
+            body_depth: 0,
+            decl_kinds: BTreeMap::default(),
+            lang_items: HashMap::default(),
+            known_items: BTreeSet::new(),
         }
     }
 
     fn begin_item(&mut self, name: StrId, role: ItemRole) -> ScanKey {
-        let ord = self.ordinals.entry((name, role)).or_insert(0);
+        let ord = self
+            .ordinals
+            .entry(ScannerOrdinal { name, role })
+            .or_insert(0);
         let ordinal = *ord;
         *ord += 1;
+        self.begin_item_at(name, role, ordinal)
+    }
 
+    fn mark_type_decl(&mut self, key: ScanKey, kind: TypeDeclKind, ih: &mut FpHasher) {
+        debug_assert_eq!(key.item_key.role, ItemRole::Type);
+        self.decl_kinds.insert(key.item_key.item, kind);
+        ih.u8(kind as u8);
+    }
+
+    fn begin_item_at(&mut self, name: StrId, role: ItemRole, ordinal: u64) -> ScanKey {
         let item = ItemIdx(self.next_item);
         self.next_item += 1;
 
         let key = ScanKey {
             name,
-            item_key: ItemKey {
-                module: self.module_idx,
-                item,
-                role,
-            },
+            item_key: ScanItemKey { item, role },
             ordinal,
         };
-        self.frames
-            .push((self.cur, std::mem::take(&mut self.param_uses)));
+        self.frames.push(ScannerFrame {
+            current_key: self.cur,
+            param_uses: std::mem::take(&mut self.param_uses),
+        });
         self.cur = Some(key);
         key
     }
 
-    /// Undoes `begin_item` for an item that is dropped without being recorded.
-    fn abort_item(&mut self, key: ScanKey) {
-        debug_assert_eq!(self.cur, Some(key), "abort_item out of order");
-        debug_assert_eq!(
-            key.item_key.item.0 + 1,
-            self.next_item,
-            "can only abort the most recently started item"
-        );
-        self.next_item -= 1;
-        if let Some(n) = self.ordinals.get_mut(&(key.name, key.item_key.role)) {
-            *n = n.saturating_sub(1);
-        }
-        let (prev_cur, prev_uses) = self.frames.pop().expect("abort_item without begin_item");
-        self.cur = prev_cur;
-        self.param_uses = prev_uses;
-        self.via_stack.clear();
-    }
-
-    fn emit(&mut self, target: RefTarget, kind: EdgeKind, span: SourceSpan<'a>) {
+    fn emit(&mut self, target: ScanRefTarget, kind: EdgeKind, span: SourceSpan<'a>) {
         self.emit_via(target, kind, Vec::new(), span);
     }
 
     fn emit_via(
         &mut self,
-        target: RefTarget,
+        target: ScanRefTarget,
         kind: EdgeKind,
-        via: Vec<ViaArg>,
+        via: Vec<ScanViaArg>,
         span: SourceSpan<'a>,
     ) {
         let from = self.cur.expect("emit outside an item");
-        self.refs.push(RefFacts {
+        self.refs.push(ItemRefFacts {
             from,
             target,
             edge_kind: kind,
@@ -186,11 +182,11 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
 
     fn record_param_use(&mut self, param: u32) {
         let how = if self.via_stack.is_empty() {
-            ParamHow::Direct
+            ScanParamHow::Direct
         } else {
-            ParamHow::Through(self.via_stack.clone())
+            ScanParamHow::Through(self.via_stack.clone())
         };
-        let u = ParamUse { param, how };
+        let u = ScanParamUse { param, how };
         if !self.param_uses.contains(&u) {
             self.param_uses.push(u);
         }
@@ -202,28 +198,64 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         vis: Visibility,
         mode: ExecutionMode,
         span: SourceSpan<'a>,
-        iface: FpHasher,
+        mut iface: FpHasher,
         body: FpHasher,
     ) {
+        let lang = self.lang_items.remove(&key.item_key.item);
+        if let Some(name) = lang {
+            name.stable_hash(&self.cx, &mut iface);
+        }
+
+        let known = self.known_items.remove(&key.item_key.item);
+        if known {
+            iface.u8(TAG_KNOWN);
+        }
+
         let (i, b) = (Fingerprint(iface.finish()), Fingerprint(body.finish()));
-        self.iface_digests.push(self.digest(key, i));
-        self.body_digests.push(self.digest(key, b));
+        let (di, db) = (self.digest(key, i), self.digest(key, b));
+        if self.body_depth > 0 {
+            self.body_digests.push(di);
+            self.body_digests.push(db);
+        } else {
+            self.iface_digests.push(di);
+            self.body_digests.push(db);
+        }
 
         debug_assert!(
             self.via_stack.is_empty(),
             "unbalanced generic-argument stack"
         );
-        let (prev_cur, prev_uses) = self.frames.pop().expect("finish_item without begin_item");
+        let ScannerFrame {
+            current_key: prev_cur,
+            param_uses: prev_uses,
+        } = self.frames.pop().expect("finish_item without begin_item");
         let param_uses = std::mem::replace(&mut self.param_uses, prev_uses);
+
+        let parent = prev_cur.map(|k| k.item_key);
+
+        let decl_kind: Option<TypeDeclKind> = self.decl_kinds.remove(&key.item_key.item);
+
+        debug_assert_eq!(
+            decl_kind.is_some(),
+            key.item_key.role == ItemRole::Type,
+            "every `Type` item must declare its kind (and no other role may)"
+        );
 
         self.items.push(ItemFacts {
             key,
+            parent,
             visibility: vis,
             execution_mode: mode,
             span,
             iface_fp: i,
             body_fp: b,
             param_uses,
+            decl_kind: match decl_kind {
+                Some(kind) => ItemDeclKind::TypeAlias(kind),
+                None => ItemDeclKind::Direct,
+            },
+            lang,
+            known,
         });
 
         debug_assert_eq!(self.cur, Some(key), "finish_item out of order");
@@ -274,14 +306,31 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             }
 
             Stmt::Const(c) => self.scan_const_decl(c),
-            Stmt::FuncDecl(f) => self.scan_func_decl(f, body_rule),
+            Stmt::FuncDecl(f) => {
+                let _ = self.scan_func_decl(f, body_rule);
+            }
             Stmt::StructDecl(s) => self.scan_struct_decl(s),
             Stmt::InterfaceDecl(i) => self.scan_interface_decl(i),
             Stmt::ImplDecl(i) => self.scan_impl_decl(i),
             Stmt::EnumDecl(e) => self.scan_enum_decl(e),
-            Stmt::Module(m) => self.scan_top(m.body),
+            Stmt::Module(m) => self.scan_module_decl(m.name, m.visibility, m.span, m.body),
             Stmt::TypeAliasDecl(a) => self.scan_type_alias_decl(a),
-            Stmt::Attributed(stmt) => self.scan_stmt(&stmt.inner, body_rule),
+            Stmt::Attributed(stmt) => {
+                let first = self.next_item;
+                let lang = lang_name(stmt.attrs);
+                let known = is_known(stmt.attrs);
+                if let Some(name) = lang {
+                    self.lang_items.insert(ItemIdx(first), name);
+                }
+                if known {
+                    self.known_items.insert(ItemIdx(first));
+                }
+                self.scan_stmt(&stmt.inner, body_rule);
+                if self.next_item == first {
+                    self.lang_items.remove(&ItemIdx(first));
+                    self.known_items.remove(&ItemIdx(first));
+                }
+            }
             Stmt::Let(l) => self.scan_static_decl(l),
             Stmt::Import(s) => self.scan_import_stmt(s),
             Stmt::Package(s) => self.scan_package_stmt(s),
@@ -295,6 +344,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         } else {
             0
         };
+        self.walk_generics(c.generics);
 
         let mut ih = FpHasher::new();
         c.stable_hash(&self.cx, &mut ih);
@@ -315,6 +365,25 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         );
     }
 
+    fn scan_module_decl(
+        &mut self,
+        name: StrId,
+        vis: Visibility,
+        span: SourceSpan<'a>,
+        body: &[Stmt<'a, 'bump>],
+    ) {
+        let key = self.begin_item(name, ItemRole::Module);
+        self.scan_top(body);
+        self.finish_item(
+            key,
+            vis,
+            ExecutionMode::Runtime,
+            span,
+            FpHasher::new(),
+            FpHasher::new(),
+        );
+    }
+
     fn scan_type_alias_decl(&mut self, a: &TypeAliasDecl<'a, 'bump>) {
         let key = self.begin_item(a.name, ItemRole::Type);
         let depth = if let Some(generics) = a.generics {
@@ -322,12 +391,19 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         } else {
             0
         };
+        self.walk_generics(a.generics);
 
         let mut ih = FpHasher::new();
+        self.mark_type_decl(key, TypeDeclKind::Alias, &mut ih);
         a.stable_hash(&self.cx, &mut ih);
 
-        // The alias *is* its target, so the target is referenced by value.
+        let first_ref = self.refs.len();
         self.walk_type(&a.ty);
+        for r in &mut self.refs[first_ref..] {
+            if r.from == key && r.edge_kind == EdgeKind::TypeByValue {
+                r.edge_kind = EdgeKind::Alias;
+            }
+        }
 
         self.exit_generics(depth);
         self.finish_item(
@@ -361,6 +437,41 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         }
     }
 
+    fn nominal_target(&self, ty: &Type<'a, 'bump>, kind: SymbolKind) -> Option<ScanRefTarget> {
+        let TypeKind::Struct {
+            name,
+            path,
+            generics,
+        } = &ty.kind
+        else {
+            return None;
+        };
+        if self.param_index(*name, path, generics.len()).is_some() {
+            return None;
+        }
+        Some(if path.is_empty() {
+            ScanRefTarget::Name { name: *name, kind }
+        } else {
+            let mut p = path.to_vec();
+            p.push(*name);
+            ScanRefTarget::Path(p)
+        })
+    }
+
+    fn walk_interface_ref(&mut self, ty: &Type<'a, 'bump>) {
+        match self.nominal_target(ty, SymbolKind::Interface) {
+            Some(target) => {
+                self.emit(target, EdgeKind::TypeIndirect, ty.span);
+                if let TypeKind::Struct { generics, .. } = &ty.kind {
+                    for g in generics.iter() {
+                        self.walk_indirectly_referenced_type(g);
+                    }
+                }
+            }
+            None => self.walk_indirectly_referenced_type(ty),
+        }
+    }
+
     fn scan_impl_decl(&mut self, i: &ImplDecl<'a, 'bump>) {
         let name = self.impl_item_name(&i.target);
         let key = self.begin_item(name, ItemRole::Impl);
@@ -369,18 +480,47 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         } else {
             0
         };
+        self.walk_generics(i.generics);
 
         let mut ih = FpHasher::new();
         i.stable_hash(&self.cx, &mut ih);
 
+        let head = classify_target(
+            &i.target,
+            |t| self.nominal_target(t, SymbolKind::Type),
+            |t| self.is_type_param(t),
+        );
+        let interface_type = match &i.interface {
+            Some(t) => self.nominal_target(t, SymbolKind::Interface).map(Some),
+            None => Some(None),
+        };
+
+        let nominal = head.as_ref().and_then(ImplHead::nominal).cloned();
+        let prev_this = std::mem::replace(
+            &mut self.self_type,
+            match (&nominal, &i.target.kind) {
+                (Some(_), TypeKind::Struct { name, .. }) => Some(*name),
+                _ => None,
+            },
+        );
+        let this_path = match nominal {
+            Some(ScanRefTarget::Name { name, .. }) => Some(vec![name]),
+            Some(ScanRefTarget::Path(p)) => Some(p),
+            _ => None,
+        };
+        let prev_this_path = std::mem::replace(&mut self.self_path, this_path);
+
         self.walk_indirectly_referenced_type(&i.target);
         if let Some(interface) = &i.interface {
-            self.walk_indirectly_referenced_type(interface);
+            self.walk_interface_ref(interface);
         }
 
-        if let Some(methods) = i.methods {
-            for method in methods {
-                self.scan_func_decl(method, BodyRule::Optional);
+        let mut methods = Vec::new();
+        if let Some(ms) = i.methods {
+            for method in ms {
+                if let Some(k) = self.scan_func_decl(method, BodyRule::Required) {
+                    methods.push(k.item_key);
+                }
             }
         }
 
@@ -390,17 +530,36 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             }
         }
 
+        self.self_type = prev_this;
+        self.self_path = prev_this_path;
         self.exit_generics(depth);
 
-        let bh = FpHasher::new();
+        if let (Some(head), Some(interface_type)) = (head, interface_type) {
+            self.impls.push(ImplFacts {
+                item: key.item_key,
+                head,
+                interface_type,
+                methods,
+                span: i.span,
+            });
+        }
+
         self.finish_item(
             key,
             Visibility::Public,
             ExecutionMode::Runtime,
             i.span,
             ih,
-            bh,
+            FpHasher::new(),
         );
+    }
+
+    fn is_type_param(&self, ty: &Type<'a, 'bump>) -> bool {
+        matches!(
+            &ty.kind,
+            TypeKind::Struct { name, path, generics }
+                if self.param_index(*name, path, generics.len()).is_some()
+        )
     }
 
     fn scan_interface_decl(&mut self, i: &InterfaceDecl<'a, 'bump>) {
@@ -410,6 +569,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         } else {
             0
         };
+        self.walk_generics(i.generics);
 
         let mut ih = FpHasher::new();
         i.stable_hash(&self.cx, &mut ih);
@@ -439,8 +599,10 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         } else {
             0
         };
+        self.walk_generics(e.generics);
 
         let mut ih = FpHasher::new();
+        self.mark_type_decl(key, TypeDeclKind::Enum, &mut ih);
         e.stable_hash(&self.cx, &mut ih);
 
         for variant in e.variants.iter() {
@@ -460,6 +622,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             path: s.path,
             alias: None,
             span: s.span,
+            scope: None,
         });
         let mut eh = FpHasher::new();
         s.stable_hash(&self.cx, &mut eh);
@@ -490,8 +653,10 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         } else {
             0
         };
+        self.walk_generics(s.generics);
 
         let mut ih = FpHasher::new();
+        self.mark_type_decl(key, TypeDeclKind::Struct, &mut ih);
         s.stable_hash(&self.cx, &mut ih);
 
         if let Some(fields) = s.params {
@@ -512,10 +677,11 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         self.exit_generics(depth);
 
         let bh = FpHasher::new();
+
         self.finish_item(key, s.visibility, ExecutionMode::Runtime, s.span, ih, bh);
     }
 
-    fn scan_func_decl(&mut self, f: &FuncDecl<'a, 'bump>, body_rule: BodyRule) {
+    fn scan_func_decl(&mut self, f: &FuncDecl<'a, 'bump>, body_rule: BodyRule) -> Option<ScanKey> {
         let meta = f.function_metadata;
         let exec_mode = lower_execution_mode(meta.execution_mode);
 
@@ -525,50 +691,104 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         } else {
             0
         };
-        // a "defer self.exit_generics(depth);" would be nice here :)
-        // If only I was making my own language that fixes this... wait
+        self.walk_generics(f.generics);
 
         let mut ih = FpHasher::new();
         f.stable_hash_signature(&self.cx, &mut ih);
 
         let is_extern = !matches!(meta.extern_modifier, ExternModifier::None);
 
-        let bh = match f.body {
-            Some(body) => {
-                if exec_mode == ExecutionMode::Comptime {
-                    ih.u8(TAG_COMPTIME_BODY);
-                    f.stable_hash_body(&self.cx, &mut ih);
-                }
-
-                let mut bh = FpHasher::new();
-                f.stable_hash_body(&self.cx, &mut bh);
-                bh
-            }
-            None if matches!(body_rule, BodyRule::Required) && !is_extern => {
-                self.diags
-                    .push(ScanDiag::RequiredBodyAbsent { span: f.name_span });
-                self.exit_generics(depth);
-                self.abort_item(key);
-                return;
-            }
-            None => FpHasher::new(),
-        };
+        if exec_mode == ExecutionMode::Comptime {
+            ih.u8(TAG_COMPTIME_BODY);
+            f.stable_hash_body(&self.cx, &mut ih);
+        }
+        let mut body_hash = FpHasher::new();
+        f.stable_hash_body(&self.cx, &mut body_hash);
 
         if let Some(params) = f.params {
             for param in params.iter() {
-                // `this` receivers name the enclosing type, there is nothing to walk there
                 if let ast::Param::Normal(param) = *param {
                     self.walk_type(&param.type_annotation);
                 }
             }
         }
-
         if let Some(ret) = &f.return_type {
             self.walk_type(ret);
         }
 
         self.exit_generics(depth);
-        self.finish_item(key, meta.visibility, exec_mode, f.span, ih, bh);
+        self.finish_item(key, meta.visibility, exec_mode, f.span, ih, FpHasher::new());
+
+        match f.body {
+            Some(body) => self.scan_func_body(f, body, key, exec_mode, body_hash),
+            None if body_rule == BodyRule::Required && !is_extern => {
+                self.diags
+                    .push(ScanDiag::MissingFunctionBody { span: f.span });
+            }
+            None => {}
+        }
+        Some(key)
+    }
+
+    fn scan_nested(&mut self, f: impl FnOnce(&mut Self)) {
+        let scopes = std::mem::take(&mut self.scopes);
+        let type_params = std::mem::take(&mut self.type_params);
+        let self_type = self.self_type.take();
+        let self_path = self.self_path.take();
+        f(self);
+        self.scopes = scopes;
+        self.type_params = type_params;
+        self.self_type = self_type;
+        self.self_path = self_path;
+    }
+
+    fn scan_local_import(&mut self, s: &ast::ImportStmt<'a, 'bump>) {
+        self.imports.push(ImportFacts {
+            path: s.path,
+            alias: None,
+            span: s.span,
+            scope: self.cur.map(|k| k.item_key),
+        });
+    }
+
+    fn scan_func_body(
+        &mut self,
+        f: &FuncDecl<'a, 'bump>,
+        body: &Block<'a, 'bump>,
+        sig: ScanKey,
+        mode: ExecutionMode,
+        body_hash: FpHasher,
+    ) {
+        let key = self.begin_item_at(f.name, ItemRole::FuncBody, sig.ordinal);
+        let depth = if let Some(generics) = f.generics {
+            self.enter_generics(generics.iter().map(|g| g.type_name))
+        } else {
+            0
+        };
+        self.walk_generics(f.generics);
+
+        self.body_depth += 1;
+        self.push_scope();
+        if let Some(params) = f.params {
+            for param in params.iter() {
+                if let ast::Param::Normal(param) = *param {
+                    self.declare_local(param.name);
+                }
+            }
+        }
+        self.walk_block(body, EdgeKind::Use);
+        self.pop_scope();
+        self.body_depth -= 1;
+
+        self.exit_generics(depth);
+        self.finish_item(
+            key,
+            f.function_metadata.visibility,
+            mode,
+            f.span,
+            FpHasher::new(),
+            body_hash,
+        );
     }
 
     fn walk_type(&mut self, ty: &Type<'a, 'bump>) {
@@ -599,11 +819,8 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
 
             TypeKind::SafePointer { inner, .. }
             | TypeKind::UnsafePointer { inner, .. }
-            | TypeKind::Ref { inner, .. } => self.walk_indirectly_referenced_type(inner),
-
-            TypeKind::OwnedPointer { inner, allocator } => {
-                self.walk_indirectly_referenced_type(inner);
-            }
+            | TypeKind::Ref { inner, .. }
+            | TypeKind::OwnedPointer { inner, .. } => self.walk_indirectly_referenced_type(inner),
 
             TypeKind::Array { inner, length } => {
                 self.walk_type(inner);
@@ -645,7 +862,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
                 self.emit_via(target.clone(), EdgeKind::TypeByValue, via, span);
 
                 for (i, g) in generics.iter().enumerate() {
-                    self.via_stack.push(ViaArg {
+                    self.via_stack.push(ScanViaArg {
                         generic: target.clone(),
                         index: i as u32,
                     });
@@ -658,7 +875,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
                 if let Some(name) = self.this_name() {
                     let span = ty.span;
                     self.emit(
-                        RefTarget::Name {
+                        ScanRefTarget::Name {
                             name,
                             kind: SymbolKind::Type,
                         },
@@ -673,7 +890,6 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
                 self.diags.push(ScanDiag::ByValueDyn { span });
             }
 
-            // An anonymous struct/enum holds its fields by value
             TypeKind::AnonStruct { fields } => {
                 for field in fields.iter() {
                     self.walk_type(&field.field_type);
@@ -721,11 +937,8 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             TypeKind::SafePointer { inner, .. }
             | TypeKind::UnsafePointer { inner, .. }
             | TypeKind::Ref { inner, .. }
-            | TypeKind::Slice { inner } => self.walk_indirectly_referenced_type(inner),
-
-            TypeKind::OwnedPointer { inner, allocator } => {
-                self.walk_indirectly_referenced_type(inner);
-            }
+            | TypeKind::Slice { inner }
+            | TypeKind::OwnedPointer { inner, .. } => self.walk_indirectly_referenced_type(inner),
 
             TypeKind::Array { inner, .. } => self.walk_indirectly_referenced_type(inner),
             TypeKind::Tuple { values } => {
@@ -765,7 +978,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
                 if let Some(name) = self.this_name() {
                     let span = ty.span;
                     self.emit(
-                        RefTarget::Name {
+                        ScanRefTarget::Name {
                             name,
                             kind: SymbolKind::Type,
                         },
@@ -817,9 +1030,9 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         self.scopes.iter().any(|s| s.contains(&name))
     }
 
-    /// The target of an unqualified value name (`B` in `A :: B * 2`).
-    fn value_target(&self, name: StrId) -> RefTarget {
-        RefTarget::ValueName(name)
+    /// The target of an unqualified value name `B` in `A :: B * 2`.
+    fn value_target(&self, name: StrId) -> ScanRefTarget {
+        ScanRefTarget::ValueName(name)
     }
 
     fn walk_name(&mut self, name: StrId, span: SourceSpan<'a>, edge_kind: EdgeKind) {
@@ -833,6 +1046,68 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         }
         let target = self.value_target(name);
         self.emit(target, edge_kind, span);
+    }
+
+    fn this_method_target(
+        &self,
+        callee: &Expr<'a, 'bump>,
+    ) -> Option<(ScanRefTarget, SourceSpan<'a>)> {
+        let (Expr::FieldAccess {
+            object,
+            field,
+            span,
+        }
+        | Expr::Get {
+            object,
+            field,
+            span,
+        }) = callee
+        else {
+            return None;
+        };
+        if !matches!(**object, Expr::This { .. }) {
+            return None;
+        }
+        let owner = self.self_path.clone()?;
+        Some((
+            ScanRefTarget::TypeMethod {
+                owner,
+                name: *field,
+            },
+            *span,
+        ))
+    }
+
+    fn dotted_callee_path(&self, callee: &Expr<'a, 'bump>) -> Option<(Vec<StrId>, SourceSpan<'a>)> {
+        let mut fields: Vec<StrId> = Vec::new();
+        let mut outer_span = None;
+        let mut cur = callee;
+        let root = loop {
+            match cur {
+                Expr::FieldAccess {
+                    object,
+                    field,
+                    span,
+                }
+                | Expr::Get {
+                    object,
+                    field,
+                    span,
+                } => {
+                    outer_span.get_or_insert(*span);
+                    fields.push(*field);
+                    cur = &**object;
+                }
+                Expr::Ident { name, .. } => break *name,
+                _ => return None,
+            }
+        };
+        if fields.is_empty() || self.is_local(root) || self.param_index(root, &[], 0).is_some() {
+            return None;
+        }
+        let mut path = vec![root];
+        path.extend(fields.into_iter().rev());
+        Some((path, outer_span?))
     }
 
     fn walk_expr(&mut self, expr: &Expr<'a, 'bump>, edge_kind: EdgeKind) {
@@ -849,7 +1124,6 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
 
             Expr::Ident { name, span } => self.walk_name(*name, *span, edge_kind),
 
-            // `Y<Z>`: a generic function or a type, either way `Y` is referenced and `Z` is a type.
             Expr::GenericIdent {
                 name,
                 generic_args,
@@ -862,7 +1136,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             }
 
             Expr::ModulePath { segments, span } => {
-                self.emit(RefTarget::Path(segments.to_vec()), edge_kind, *span);
+                self.emit(ScanRefTarget::Path(segments.to_vec()), edge_kind, *span);
             }
 
             Expr::ModuleAccess {
@@ -872,7 +1146,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             } => {
                 let mut path = segments.to_vec();
                 path.push(*member);
-                self.emit(RefTarget::Path(path), edge_kind, *span);
+                self.emit(ScanRefTarget::Path(path), edge_kind, *span);
             }
 
             Expr::Intrinsic {
@@ -940,7 +1214,23 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
                 arguments,
                 ..
             } => {
-                self.walk_expr(callee, edge_kind);
+                if let Some((target, span)) = self.this_method_target(callee) {
+                    self.emit(target, EdgeKind::MethodCall, span);
+                } else if let Some((path, span)) = self.dotted_callee_path(callee) {
+                    let callee_kind = if edge_kind == EdgeKind::Use {
+                        EdgeKind::Call
+                    } else {
+                        edge_kind
+                    };
+                    self.emit(ScanRefTarget::Path(path), callee_kind, span);
+                } else {
+                    let callee_kind = if edge_kind == EdgeKind::Use {
+                        EdgeKind::Call
+                    } else {
+                        edge_kind
+                    };
+                    self.walk_expr(callee, callee_kind);
+                }
                 for g in generic_args.iter() {
                     self.walk_type(g);
                 }
@@ -1026,7 +1316,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             }
             Expr::ModulePath { segments, span } => {
                 self.emit(
-                    RefTarget::Path(segments.to_vec()),
+                    ScanRefTarget::Path(segments.to_vec()),
                     EdgeKind::TypeByValue,
                     *span,
                 );
@@ -1137,7 +1427,6 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         self.declare_local(l.ident);
     }
 
-    /// A statement inside a `comptime { .. }` block or a lambda body.
     fn walk_body_stmt(&mut self, stmt: &Stmt<'a, 'bump>, edge_kind: EdgeKind) {
         match stmt {
             Stmt::Let(l) => self.walk_let(l, edge_kind),
@@ -1199,42 +1488,34 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             Stmt::Continue(_) => {}
             Stmt::Attributed(a) => self.walk_body_stmt(&a.inner, edge_kind),
 
-            Stmt::Import(_)
-            | Stmt::Package(_)
-            | Stmt::Module(_)
-            | Stmt::FuncDecl(_)
-            | Stmt::StructDecl(_)
-            | Stmt::InterfaceDecl(_)
-            | Stmt::ImplDecl(_)
-            | Stmt::EnumDecl(_)
-            | Stmt::TypeAliasDecl(_) => {
-                self.unsupported(stmt, "declaration inside an expression body");
-            }
+            Stmt::FuncDecl(f) => self.scan_nested(|sc| {
+                sc.scan_func_decl(f, BodyRule::Required);
+            }),
+            Stmt::StructDecl(s) => self.scan_nested(|sc| sc.scan_struct_decl(s)),
+            Stmt::EnumDecl(e) => self.scan_nested(|sc| sc.scan_enum_decl(e)),
+            Stmt::InterfaceDecl(i) => self.scan_nested(|sc| sc.scan_interface_decl(i)),
+            Stmt::TypeAliasDecl(a) => self.scan_nested(|sc| sc.scan_type_alias_decl(a)),
+            Stmt::ImplDecl(i) => self.scan_nested(|sc| sc.scan_impl_decl(i)),
+            Stmt::Import(s) => self.scan_local_import(s),
+            Stmt::Package(_) | Stmt::Module(_) => {}
         }
     }
 
-    fn check_type_target(&self, name: StrId, path: &[StrId]) -> RefTarget {
+    fn check_type_target(&self, name: StrId, path: &[StrId]) -> ScanRefTarget {
         if path.is_empty() {
-            RefTarget::Name {
+            ScanRefTarget::Name {
                 name,
                 kind: SymbolKind::Type,
             }
         } else {
             let mut p = path.to_vec();
             p.push(name);
-            RefTarget::Path(p)
+            ScanRefTarget::Path(p)
         }
     }
 
     fn this_name(&self) -> Option<StrId> {
         self.self_type.or_else(|| self.cur.map(|k| k.name))
-    }
-
-    fn unsupported(&mut self, stmt: &Stmt<'a, 'bump>, what: &'static str) {
-        self.diags.push(ScanDiag::Unsupported {
-            span: stmt.get_span(),
-            what,
-        });
     }
 
     pub fn finish(mut self, path: PathBuf) -> ModuleFacts<'a, 'bump> {
@@ -1269,7 +1550,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         ModuleFacts {
             path,
             package_facts: self.package,
-            refs: self.refs,
+            item_refs: self.refs,
             imports: self.imports,
             items: self.items,
             impls: self.impls,
@@ -1278,18 +1559,29 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             body_fp: Fingerprint(bh.finish()),
         }
     }
+
+    fn walk_generics(&mut self, generics: Option<&[ast::Generic<'a, 'bump>]>) {
+        let Some(generics) = generics else { return };
+        for g in generics.iter() {
+            for c in g.constraints.iter() {
+                self.walk_interface_ref(c);
+            }
+            if let Some(d) = &g.default_type {
+                self.walk_indirectly_referenced_type(d);
+            }
+        }
+    }
 }
 
 impl<'a, 'bump> ModuleFacts<'a, 'bump> {
     pub fn scan(
-        ast: &AstModule<'a, 'bump>,
-        tokens: &Tokens<'a>,
+        stmts: Vec<Stmt<'a, 'bump>>,
+        path: PathBuf,
         pool: Arc<StringPool>,
-        module_idx: ModuleIdx,
-    ) -> ModuleFacts<'a, 'bump> {
-        let mut scanner = Scanner::new(&pool, module_idx);
-        scanner.scan_top(ast.stmts);
-        scanner.finish(ast.path.clone())
+    ) -> (Vec<Stmt<'a, 'bump>>, ModuleFacts<'a, 'bump>) {
+        let mut scanner = Scanner::new(&pool);
+        scanner.scan_top(&stmts);
+        (stmts, scanner.finish(path))
     }
 }
 
@@ -1317,8 +1609,8 @@ where
     fold_unordered(digests, h);
 }
 
-const fn lower_execution_mode(e: AstExecutionMode) -> ExecutionMode {
-    match e {
+const fn lower_execution_mode(execution_mode: AstExecutionMode) -> ExecutionMode {
+    match execution_mode {
         AstExecutionMode::Runtime => ExecutionMode::Runtime,
         AstExecutionMode::Comptime => ExecutionMode::Comptime,
     }

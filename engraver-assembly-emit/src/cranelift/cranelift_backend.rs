@@ -1,5 +1,5 @@
 use crate::backend::Backend;
-use crate::cranelift::{clif_type, cranelift_intrinsics};
+use crate::cranelift::{BackendError, clif_type, cranelift_intrinsics};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::AbiParam;
 use cranelift_codegen::ir::Block as ClifBlock;
@@ -35,14 +35,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fmt, io};
 use zetaruntime::string_pool::{StringPool, VmString};
+use zetaruntime::target::spec::Target;
 
 type ValueMap = HashMap<Value, ClifValue, FxHashBuilder>;
 type BlockMap = HashMap<BlockId, ClifBlock, FxHashBuilder>;
 type BlockIdx = HashMap<BlockId, usize, FxHashBuilder>;
 type PhiMap = HashMap<(BlockId, Value), usize, FxHashBuilder>;
 
-/// Resolves `__zeta_atomic_<op>_<suffix>` to a `&'static str` for a given suffix.
-macro_rules! atomic_sym {
+macro_rules! atomic_symbol {
     ($op:literal, $suffix:expr) => {
         match $suffix {
             "u8" => concat!("__zeta_atomic_", $op, "_u8"),
@@ -62,11 +62,8 @@ pub struct CraneliftBackend {
     func_param_types: HashMap<StrId, Vec<Type>, FxHashBuilder>,
     context: Arc<StringPool>,
     target: TargetInfo,
-    emit_asm: bool,
     main_emitted: bool,
     func_ret_types: HashMap<StrId, SsaType, FxHashBuilder>,
-    /// The hidden sret pointer of the function currently being emitted
-    /// (an entry-block parameter, so it dominates everything).
     current_sret_ptr: Option<ClifValue>,
     cpu_relax_func: FuncId,
     global_data: HashMap<StrId, DataId, FxHashBuilder>,
@@ -80,56 +77,72 @@ pub struct CraneliftBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ZetaDataId(DataId);
 
+/// The part of a program that goes into one object file.
+pub struct ObjectUnit<'u> {
+    /// Defined here.
+    pub functions: &'u [StrId],
+    /// Called from here, defined elsewhere.
+    pub imports: &'u [StrId],
+    /// Vtables used here; each object gets its own private copy.
+    pub vtables: &'u [StrId],
+    /// Statics used here and defined elsewhere.
+    pub statics: &'u [StrId],
+    /// Exactly one object of a program defines all statics.
+    pub define_statics: bool,
+}
+
 impl CraneliftBackend {
-    pub fn new(context: Arc<StringPool>, optimize: bool, verbose: bool) -> Self {
-        let mut cranelift_builder: cranelift_codegen::settings::Builder =
-            cranelift_codegen::settings::builder();
+    pub fn new(
+        context: Arc<StringPool>,
+        optimize: bool,
+        verbose: bool,
+        target: &Target,
+    ) -> Result<Self, BackendError> {
+        let mut cranelift_builder = cranelift_codegen::settings::builder();
 
-        cranelift_builder
-            .set(
-                "opt_level",
-                if optimize { "speed_and_size" } else { "none" },
-            )
-            .unwrap();
+        let (opt_level, regalloc_algorithm) = if optimize {
+            ("speed_and_size", "backtracking")
+        } else {
+            ("none", "single_pass")
+        };
 
-        cranelift_builder.set("is_pic", "true").unwrap();
+        cranelift_builder.set("opt_level", opt_level)?;
+        cranelift_builder.set("is_pic", "true")?;
 
-        let verify = cfg!(debug_assertions) || std::env::var_os("ZETA_VERIFY_CLIF").is_some();
-        cranelift_builder
-            .set("enable_verifier", if verify { "true" } else { "false" })
-            .unwrap();
+        let verify = cfg!(debug_assertions);
+        cranelift_builder.set("enable_verifier", if verify { "true" } else { "false" })?;
 
-        // saves around 40% compile time on 7K LOC
-        cranelift_builder
-            .set("regalloc_algorithm", "single_pass")
-            .unwrap();
+        cranelift_builder.set("regalloc_algorithm", regalloc_algorithm)?;
 
         let flags = cranelift_codegen::settings::Flags::new(cranelift_builder);
+
         if verbose {
             flags.regalloc_verbose_logs();
         }
-        let isa = isa::lookup_by_name("x86_64").unwrap().finish(flags);
-        let builder = ObjectBuilder::new(
-            isa.unwrap(),
-            "zetamir",
-            cranelift_module::default_libcall_names(),
-        )
-        .unwrap();
+
+        let isa_builder =
+            isa::lookup(target.triple.clone()).map_err(BackendError::UnsupportedTarget)?;
+
+        let isa = isa_builder.finish(flags).map_err(BackendError::Isa)?;
+
+        let builder =
+            ObjectBuilder::new(isa, "zetamir", cranelift_module::default_libcall_names())?;
+
         let mut module = ObjectModule::new(builder);
 
         let sig_cpu_relax = Signature::new(module.isa().default_call_conv());
-        let cpu_relax_func = module
-            .declare_function("__zeta_cpu_relax", Linkage::Import, &sig_cpu_relax)
-            .unwrap();
+        let cpu_relax_func =
+            module.declare_function("__zeta_cpu_relax", Linkage::Import, &sig_cpu_relax)?;
 
-        CraneliftBackend {
+        Ok(CraneliftBackend {
             module,
             string_data: HashMap::with_hasher(FxHashBuilder),
             func_ids: HashMap::with_hasher(FxHashBuilder),
             func_param_types: HashMap::with_hasher(FxHashBuilder),
             context,
-            target: TargetInfo { ptr_bytes: 8 },
-            emit_asm: false,
+            target: TargetInfo {
+                ptr_bytes: (target.pointer_width / 8) as u64,
+            },
             main_emitted: false,
             func_ret_types: HashMap::with_hasher(FxHashBuilder),
             current_sret_ptr: None,
@@ -139,10 +152,10 @@ impl CraneliftBackend {
             string_bytes: HashMap::with_hasher(FxHashBuilder),
             clif_ctx: None,
             fb_ctx: None,
-        }
+        })
     }
 
-    fn declare_statics(&mut self, module: &Module) {
+    fn declare_statics(&mut self, module: &Module, linkage: Linkage) {
         for (name, def) in &module.statics {
             if self.static_data.contains_key(name) {
                 continue;
@@ -152,7 +165,7 @@ impl CraneliftBackend {
                 .unwrap_or_else(|e| panic!("static `{}`: no layout: {:?}", sym, e));
             let id = self
                 .module
-                .declare_data(&sym, Linkage::Local, true, false)
+                .declare_data(&sym, linkage, true, false)
                 .unwrap_or_else(|e| panic!("declare static {}: {:?}", sym, e));
             let mut d = DataDescription::new();
             let size = l.size.max(1);
@@ -227,8 +240,7 @@ impl CraneliftBackend {
         fid
     }
 
-    /// Declares (if needed) and calls one of the C atomic helpers, returning its
-    /// first result, if any.
+    /// Declares (if needed) and calls one of the C atomic helpers, returning its first result, if any.
     fn call_c_helper(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -238,13 +250,13 @@ impl CraneliftBackend {
         call_args: &[ClifValue],
     ) -> Option<ClifValue> {
         let fid = self.declare_c_import(symbol, params, ret);
-        let fref = self.module.declare_func_in_func(fid, &mut builder.func);
+        let fref = self.module.declare_func_in_func(fid, builder.func);
         let call = builder.ins().call(fref, call_args);
         builder.inst_results(call).first().copied()
     }
 
     fn panic_func(&mut self) -> FuncId {
-        let name = StrId::from_static("zeta_debug_debug_panic");
+        let name = StrId::from_static("_Z_zetaF4zeta5debug11debug_panic");
         if let Some(f) = self.func_ids.get(&name) {
             return *f;
         }
@@ -252,8 +264,13 @@ impl CraneliftBackend {
         sig.params.push(AbiParam::new(types::I64));
         let fid = self
             .module
-            .declare_function("zeta_debug_debug_panic", Linkage::Import, &sig)
-            .unwrap_or_else(|e| panic!("failed to declare zeta_debug_debug_panic: {:?}", e));
+            .declare_function("_Z_zetaF4zeta5debug11debug_panic", Linkage::Import, &sig)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to declare _Z_zetaF4zeta5debug11debug_panic: {:?}",
+                    e
+                )
+            });
         self.func_ids.insert(name, fid);
         fid
     }
@@ -297,10 +314,10 @@ impl CraneliftBackend {
 
         builder.switch_to_block(fail);
         let did = self.get_or_create_string(&StrId(self.context.intern(msg)));
-        let gv = self.module.declare_data_in_func(did, &mut builder.func);
+        let gv = self.module.declare_data_in_func(did, builder.func);
         let msg_ptr = builder.ins().global_value(types::I64, gv);
         let pf = self.panic_func();
-        let fref = self.module.declare_func_in_func(pf, &mut builder.func);
+        let fref = self.module.declare_func_in_func(pf, builder.func);
         builder.ins().call(fref, &[msg_ptr]);
         self.emit_zero_return(builder, func);
 
@@ -436,6 +453,7 @@ impl CraneliftBackend {
             | SsaType::Tuple(_)
             | SsaType::Enum { .. }
             | SsaType::Slice(_)
+            | SsaType::Interface(..)
             | SsaType::String => true,
             SsaType::Owned(inner) => matches!(inner.as_ref(), SsaType::Slice(_)),
             SsaType::Nullable(_) => ty.is_tagged_nullable(),
@@ -484,8 +502,8 @@ impl CraneliftBackend {
         }
     }
 
-    /// Collects the block arguments a branch from `curr_bb` to `target` must pass
-    /// for the phis at the top of `target`.
+    /// Collects the block arguments a branch from `curr_bb` to `target` which must pass for the phis at the top of `target`.
+    #[allow(clippy::too_many_arguments)]
     fn phi_args(
         &self,
         builder: &mut FunctionBuilder,
@@ -576,6 +594,7 @@ impl CraneliftBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_basic_inst(
         &mut self,
         inst: &Instruction,
@@ -622,7 +641,7 @@ impl CraneliftBackend {
                     }
                     Operand::ConstString(s) => {
                         let did = self.get_or_create_string(s);
-                        let gv = self.module.declare_data_in_func(did, &mut builder.func);
+                        let gv = self.module.declare_data_in_func(did, builder.func);
                         builder.ins().global_value(types::I64, gv)
                     }
                     Operand::Value(v) => get_val(var_map, v, "Const operand"),
@@ -637,13 +656,13 @@ impl CraneliftBackend {
                     }
                     Operand::FunctionRef(str_id) => {
                         let func_id = self.get_or_declare_func_ref(*str_id);
-                        let funcref = self.module.declare_func_in_func(func_id, &mut builder.func);
+                        let funcref = self.module.declare_func_in_func(func_id, builder.func);
                         let addr_ty = self.addr_type();
                         builder.ins().func_addr(addr_ty, funcref)
                     }
                     Operand::GlobalRef(str_id) => {
                         let data_id = self.get_or_create_global_data(*str_id);
-                        let gv = self.module.declare_data_in_func(data_id, &mut builder.func);
+                        let gv = self.module.declare_data_in_func(data_id, builder.func);
                         let addr_ty = self.addr_type();
                         builder.ins().global_value(addr_ty, gv)
                     }
@@ -705,7 +724,7 @@ impl CraneliftBackend {
                 let lt = builder.func.dfg.value_type(l);
                 let rt = builder.func.dfg.value_type(r);
 
-                let signed_of = |o: &Operand| ssa_of(o).map_or(true, |t| t.is_signed_integer());
+                let signed_of = |o: &Operand| ssa_of(o).is_none_or(|t| t.is_signed_integer());
 
                 let (l, r) = if lt.is_float() && rt.is_int() {
                     (l, builder.ins().fcvt_from_sint(lt, r))
@@ -818,8 +837,9 @@ impl CraneliftBackend {
                 let res_ty = builder.func.dfg.value_type(res);
 
                 // Binary instructions can temporarily lack an entry in func.value_types
-                // (notably comparison results produced by lowering). The Cranelift result
-                // already carries the authoritative machine type, so use it as a fallback
+                // (notably comparison results produced by lowering).
+                //
+                // The Cranelift result already carries the authoritative machine type, so use it as a fallback
                 // instead of crashing after successfully emitting the instruction.
                 let clif_ty = match func.value_types.get(dest) {
                     Some(ty) => clif_type(ty),
@@ -993,7 +1013,7 @@ impl CraneliftBackend {
 
                 let size_bytes = elem_size * (*count).max(1);
 
-                let ptr = cranelift_intrinsics::stack_alloc(builder, &mut self.module, size_bytes);
+                let ptr = cranelift_intrinsics::stack_alloc(builder, &self.module, size_bytes);
 
                 let ptr = self.coerce_addr(builder, ptr, "StackAlloc");
                 var_map.insert(*dest, ptr);
@@ -1036,7 +1056,7 @@ impl CraneliftBackend {
                     Operand::Value(v) => func.value_types.get(v),
                     _ => None,
                 };
-                if value_ssa_ty.map_or(false, |t| self.is_zst(t)) {
+                if value_ssa_ty.is_some_and(|t| self.is_zst(t)) {
                     return;
                 }
 
@@ -1045,7 +1065,7 @@ impl CraneliftBackend {
                     _ => panic!("StoreField base must be a Value"),
                 };
 
-                let is_aggregate = value_ssa_ty.map_or(false, Self::is_aggregate_ty);
+                let is_aggregate = value_ssa_ty.is_some_and(Self::is_aggregate_ty);
 
                 if is_aggregate {
                     let src_addr = match value {
@@ -1089,9 +1109,15 @@ impl CraneliftBackend {
                     ),
                 };
 
-                let fn_ptr = get_val(var_map, fn_val, "Call: function pointer");
+                let func_ptr = get_val(var_map, fn_val, "Call: function pointer");
+
+                let ret_is_aggregate = Self::is_aggregate_ty(&ret_ty);
 
                 let mut sig = self.module.make_signature();
+
+                if ret_is_aggregate {
+                    sig.params.push(AbiParam::new(types::I64));
+                }
                 for pty in &param_tys {
                     sig.params.push(AbiParam::new(clif_type(pty)));
                 }
@@ -1102,6 +1128,15 @@ impl CraneliftBackend {
                 let sig_ref = builder.func.import_signature(sig);
 
                 let mut arg_vals = Vec::with_capacity(args.len());
+                if ret_is_aggregate {
+                    let size = sizeof_ssa(&ret_ty, self.target)
+                        .expect("indirect call: aggregate return has unknown size");
+                    arg_vals.push(cranelift_intrinsics::stack_alloc(
+                        builder,
+                        &self.module,
+                        size,
+                    ));
+                }
                 for (i, a) in args.iter().enumerate() {
                     let raw_val = match a {
                         Operand::Value(v) => get_val(var_map, v, "indirect call arg"),
@@ -1112,7 +1147,7 @@ impl CraneliftBackend {
                     arg_vals.push(Self::coerce_int_arg(builder, raw_val, expected_ty, false));
                 }
 
-                let call_inst = builder.ins().call_indirect(sig_ref, fn_ptr, &arg_vals);
+                let call_inst = builder.ins().call_indirect(sig_ref, func_ptr, &arg_vals);
                 let res0 = builder.inst_results(call_inst).first().copied();
 
                 if let Some(d) = dest {
@@ -1161,8 +1196,7 @@ impl CraneliftBackend {
                 let mut arg_vals: Vec<ClifValue> = Vec::with_capacity(args.len() + 1);
 
                 let sret_alloc = if ret_is_aggregate {
-                    let addr =
-                        cranelift_intrinsics::stack_alloc(builder, &mut self.module, ret_size);
+                    let addr = cranelift_intrinsics::stack_alloc(builder, &self.module, ret_size);
                     arg_vals.push(addr);
                     Some(addr)
                 } else {
@@ -1183,7 +1217,7 @@ impl CraneliftBackend {
                         Operand::Value(v) => func
                             .value_types
                             .get(v)
-                            .map_or(true, |t| t.is_signed_integer()),
+                            .is_none_or(|t| t.is_signed_integer()),
                         _ => true,
                     };
                     arg_vals.push(Self::coerce_int_arg(
@@ -1222,7 +1256,7 @@ impl CraneliftBackend {
                     fid
                 };
 
-                let callee = self.module.declare_func_in_func(func_id, &mut builder.func);
+                let callee = self.module.declare_func_in_func(func_id, builder.func);
                 let call_inst = builder.ins().call(callee, &arg_vals);
                 let res0 = builder.inst_results(call_inst).first().copied();
 
@@ -1370,7 +1404,7 @@ impl CraneliftBackend {
                     Operand::Value(v) => func.value_types.get(v),
                     _ => None,
                 };
-                if value_ssa_ty.map_or(false, |t| self.is_zst(t)) {
+                if value_ssa_ty.is_some_and(|t| self.is_zst(t)) {
                     return;
                 }
 
@@ -1380,7 +1414,7 @@ impl CraneliftBackend {
                     _ => panic!("Store: invalid pointer operand"),
                 };
 
-                let is_aggregate = value_ssa_ty.map_or(false, Self::is_aggregate_ty);
+                let is_aggregate = value_ssa_ty.is_some_and(Self::is_aggregate_ty);
 
                 if is_aggregate {
                     let src_addr = match value {
@@ -1430,9 +1464,9 @@ impl CraneliftBackend {
                 // fnptr = load vtable_ptr[method_slot * PTR_SIZE]
                 let slot_index = *method_slot as i64;
                 let slot_offset = slot_index * ptr_size;
-                let fnptr_idx = builder.ins().iadd_imm(vtable_ptr, slot_offset);
-                let fnptr_addr = builder.ins().load(types::I64, flags, fnptr_idx, 0);
-                let fn_ptr = builder.ins().load(types::I64, flags, fnptr_addr, 0);
+
+                let slot_addr = builder.ins().iadd_imm(vtable_ptr, slot_offset);
+                let func_ptr = builder.ins().load(types::I64, flags, slot_addr, 0);
 
                 let mut call_args = Vec::with_capacity(args.len() + 1);
                 call_args.push(data_ptr);
@@ -1465,7 +1499,7 @@ impl CraneliftBackend {
                 let sig_ref = builder.func.import_signature(sig);
 
                 // call_indirect fnptr(data_ptr, args...)
-                let call = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+                let call = builder.ins().call_indirect(sig_ref, func_ptr, &call_args);
 
                 if let Some(d) = dest {
                     let res = builder.inst_results(call).first().copied();
@@ -1520,7 +1554,7 @@ impl CraneliftBackend {
                         let name = format!("{}", ty);
                         let interned = self.context.intern(&name);
                         let did = self.get_or_create_string(&StrId(interned));
-                        let gv = self.module.declare_data_in_func(did, &mut builder.func);
+                        let gv = self.module.declare_data_in_func(did, builder.func);
                         let val = builder.ins().global_value(types::I64, gv);
                         if let Some(d) = dest {
                             var_map.insert(*d, val);
@@ -1542,7 +1576,7 @@ impl CraneliftBackend {
 
                         let atomic_ty = atomic_type_from_ssa(result_ssa_ty, "AtomicLoad");
                         let ptr = self.ptr_operand(builder, var_map, &args[0], "AtomicLoad");
-                        let symbol = atomic_sym!("load", atomic_suffix(atomic_ty));
+                        let symbol = atomic_symbol!("load", atomic_suffix(atomic_ty));
                         let order = self.atomic_ordering_value(builder, *ordering);
                         let addr_ty = self.addr_type();
 
@@ -1574,7 +1608,7 @@ impl CraneliftBackend {
                             atomic_ty,
                             "AtomicStore",
                         );
-                        let symbol = atomic_sym!("store", atomic_suffix(atomic_ty));
+                        let symbol = atomic_symbol!("store", atomic_suffix(atomic_ty));
                         let order = self.atomic_ordering_value(builder, *ordering);
                         let addr_ty = self.addr_type();
 
@@ -1609,7 +1643,7 @@ impl CraneliftBackend {
                             atomic_ty,
                             "AtomicSwap",
                         );
-                        let symbol = atomic_sym!("swap", atomic_suffix(atomic_ty));
+                        let symbol = atomic_symbol!("swap", atomic_suffix(atomic_ty));
                         let order = self.atomic_ordering_value(builder, *ordering);
                         let addr_ty = self.addr_type();
 
@@ -1655,7 +1689,7 @@ impl CraneliftBackend {
                             atomic_ty,
                             "AtomicCas(new)",
                         );
-                        let symbol = atomic_sym!("cas", atomic_suffix(atomic_ty));
+                        let symbol = atomic_symbol!("cas", atomic_suffix(atomic_ty));
                         let success_order = self.atomic_ordering_value(builder, *success);
                         let failure_order = self.atomic_ordering_value(builder, *failure);
                         let addr_ty = self.addr_type();
@@ -1702,11 +1736,11 @@ impl CraneliftBackend {
 
                         let suffix = atomic_suffix(atomic_ty);
                         let symbol = match op {
-                            IntrinsicOp::AtomicFetchAdd { .. } => atomic_sym!("add", suffix),
-                            IntrinsicOp::AtomicFetchSub { .. } => atomic_sym!("sub", suffix),
-                            IntrinsicOp::AtomicFetchAnd { .. } => atomic_sym!("and", suffix),
-                            IntrinsicOp::AtomicFetchOr { .. } => atomic_sym!("or", suffix),
-                            IntrinsicOp::AtomicFetchXor { .. } => atomic_sym!("xor", suffix),
+                            IntrinsicOp::AtomicFetchAdd { .. } => atomic_symbol!("add", suffix),
+                            IntrinsicOp::AtomicFetchSub { .. } => atomic_symbol!("sub", suffix),
+                            IntrinsicOp::AtomicFetchAnd { .. } => atomic_symbol!("and", suffix),
+                            IntrinsicOp::AtomicFetchOr { .. } => atomic_symbol!("or", suffix),
+                            IntrinsicOp::AtomicFetchXor { .. } => atomic_symbol!("xor", suffix),
                             _ => unreachable!(),
                         };
 
@@ -1748,7 +1782,7 @@ impl CraneliftBackend {
                     IntrinsicOp::CpuRelax => {
                         let relax_ref = self
                             .module
-                            .declare_func_in_func(self.cpu_relax_func, &mut builder.func);
+                            .declare_func_in_func(self.cpu_relax_func, builder.func);
                         builder.ins().call(relax_ref, &[]);
                     }
                 }
@@ -1758,7 +1792,7 @@ impl CraneliftBackend {
                     .static_data
                     .get(name)
                     .unwrap_or_else(|| panic!("GlobalAddr: undeclared static {:?}", name));
-                let gv = self.module.declare_data_in_func(id, &mut builder.func);
+                let gv = self.module.declare_data_in_func(id, builder.func);
                 let addr = builder.ins().global_value(self.addr_type(), gv);
                 let addr = self.coerce_addr(builder, addr, "GlobalAddr");
                 var_map.insert(*dest, addr);
@@ -1848,16 +1882,16 @@ impl CraneliftBackend {
 
         let argc_usize = builder.ins().uextend(self.addr_type(), argc);
 
-        // Call zeta::sys::args::init(argc, argv)
+        // zeta::sys::args::init(argc, argv)
         let init_ref = self
             .module
-            .declare_func_in_func(args_init_fid, &mut builder.func);
+            .declare_func_in_func(args_init_fid, builder.func);
 
         builder.ins().call(init_ref, &[argc_usize, argv]);
 
         let zeta_main_ref = self
             .module
-            .declare_func_in_func(zeta_main_fid, &mut builder.func);
+            .declare_func_in_func(zeta_main_fid, builder.func);
 
         let call = builder.ins().call(zeta_main_ref, &[]);
 
@@ -1942,6 +1976,41 @@ impl CraneliftBackend {
         sizeof_ssa(ty, self.target).map(|s| s == 0).unwrap_or(false)
     }
 
+    fn define_vtables(&mut self, module: &Module, only: Option<&[StrId]>) {
+        let mut vtables: Vec<_> = module
+            .vtables
+            .iter()
+            .filter(|(name, _)| only.is_none_or(|used| used.contains(*name)))
+            .collect();
+        vtables.sort_by_key(|(name, _)| name.as_str());
+
+        for (name, methods) in vtables {
+            if methods.is_empty() {
+                continue;
+            }
+
+            let id = self
+                .module
+                .declare_data(name.as_str(), Linkage::Local, false, false)
+                .unwrap_or_else(|e| panic!("declare vtable {}: {:?}", name, e));
+
+            let mut data = DataDescription::new();
+            data.define(vec![0u8; methods.len() * 8].into_boxed_slice());
+            data.set_align(8);
+
+            for (slot, method) in methods.iter().enumerate() {
+                let fid = *self.func_ids.get(method).unwrap_or_else(|| {
+                    panic!("vtable {}: method {} was not declared", name, method)
+                });
+                let func_ref = self.module.declare_func_in_data(fid, &mut data);
+                data.write_function_addr((slot * 8) as u32, func_ref);
+            }
+
+            self.module.define_data(id, &data).unwrap();
+            self.global_data.insert(*name, id);
+        }
+    }
+
     fn resolve_atomic_operand(
         &self,
         builder: &mut FunctionBuilder,
@@ -1972,9 +2041,114 @@ impl CraneliftBackend {
     }
 }
 
+impl CraneliftBackend {
+    pub fn emit_partition(&mut self, module: &Module, unit: &ObjectUnit) {
+        if unit.define_statics {
+            self.declare_statics(module, Linkage::Hidden);
+        } else {
+            for name in unit.statics {
+                let sym = format!("__zeta_static_{}", name);
+                let id = self
+                    .module
+                    .declare_data(&sym, Linkage::Import, true, false)
+                    .unwrap_or_else(|e| panic!("declare static {}: {:?}", sym, e));
+                self.static_data.insert(*name, id);
+            }
+        }
+
+        for name in unit.functions {
+            self.declare_mir_function(*name, &module.functions[name], true);
+        }
+        for name in unit.imports {
+            self.declare_mir_function(*name, &module.functions[name], false);
+        }
+
+        self.define_vtables(module, Some(unit.vtables));
+
+        let mut main_func = None;
+        for name in unit.functions {
+            let func = &module.functions[name];
+            if func.name.eq("main") {
+                main_func = Some(func);
+            } else {
+                self.emit_function(func);
+            }
+        }
+
+        if let Some(main_func) = main_func {
+            self.emit_function(main_func);
+            let args_init = StrId::from_static("_Z_zetaF4zeta3sys4args4init");
+            let args_init_fid = *self
+                .func_ids
+                .get(&args_init)
+                .expect("_Z_zetaF4zeta3sys4args4init was not declared");
+            let zeta_main_fid = self.func_ids[&main_func.name];
+            self.emit_main_wrapper(zeta_main_fid, args_init_fid);
+        }
+    }
+
+    fn declare_mir_function(&mut self, name: StrId, func: &Function, defined_here: bool) {
+        let mut sig = Signature::new(self.module.isa().default_call_conv());
+        let ret_is_aggregate =
+            func.ret_type != SsaType::Void && Self::is_aggregate_ty(&func.ret_type);
+        if ret_is_aggregate {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        for param in &func.params {
+            sig.params.push(AbiParam::new(clif_type(&param.1)));
+        }
+        if func.ret_type != SsaType::Void {
+            sig.returns.push(AbiParam::new(if ret_is_aggregate {
+                types::I64
+            } else {
+                clif_type(&func.ret_type)
+            }));
+        }
+
+        let has_body = !func.blocks.is_empty()
+            && !(func.blocks.len() == 1 && func.blocks[0].instructions.is_empty());
+        let is_extern_abi = matches!(
+            func.function_metadata.extern_modifier,
+            ExternModifier::Abi(_)
+        );
+        let (symbol, linkage) = if name.eq("main") && defined_here {
+            // Only the C wrapper, in this same object, calls it.
+            ("_zeta_main", Linkage::Local)
+        } else {
+            let linkage = match (defined_here, is_extern_abi) {
+                (false, _) => Linkage::Import,
+                (true, true) if has_body => Linkage::Export,
+                (true, _) => Linkage::Hidden,
+            };
+            (name.as_str(), linkage)
+        };
+
+        let fid = self
+            .module
+            .declare_function(symbol, linkage, &sig)
+            .unwrap_or_else(|e| panic!("failed to declare function {} due to {}", symbol, e));
+        self.func_ids.insert(name, fid);
+        self.func_param_types.insert(
+            name,
+            func.params.iter().map(|(_, ty)| clif_type(ty)).collect(),
+        );
+        self.func_ret_types.insert(name, func.ret_type.clone());
+    }
+
+    /// Writes the object file to exactly `path`.
+    pub fn finish_object(self, path: &Path) -> Result<(), EmitError> {
+        let obj: ObjectProduct = self.module.finish();
+        let data: Vec<u8> = obj.emit().map_err(EmitError::Emit)?;
+        File::create(path)
+            .and_then(|mut file| file.write_all(&data))
+            .map_err(EmitError::Io)
+    }
+}
+
 impl Backend for CraneliftBackend {
     fn emit_module(&mut self, module: &Module) {
-        self.declare_statics(module);
+        self.declare_statics(module, Linkage::Local);
+
         let mut zeta_main_fid = None;
 
         for (name, func) in &module.functions {
@@ -2010,7 +2184,7 @@ impl Backend for CraneliftBackend {
             };
 
             let (actual_name, linkage) = if name == "main" && !self.main_emitted {
-                zeta_main_fid = Some(name.clone());
+                zeta_main_fid = Some(name);
                 ("_zeta_main", Linkage::Local)
             } else if name == "main" && self.main_emitted {
                 continue;
@@ -2024,14 +2198,15 @@ impl Backend for CraneliftBackend {
                 .unwrap_or_else(|e| {
                     panic!("failed to declare function {} due to {}", actual_name, e)
                 });
-            self.func_ids.insert(name.clone(), fid);
+            self.func_ids.insert(*name, fid);
             self.func_param_types.insert(
-                name.clone(),
+                *name,
                 func.params.iter().map(|(_, ty)| clif_type(ty)).collect(),
             );
-            self.func_ret_types
-                .insert(name.clone(), func.ret_type.clone());
+            self.func_ret_types.insert(*name, func.ret_type.clone());
         }
+
+        self.define_vtables(module, None);
 
         for func in module.functions.values() {
             if func.name.eq("main") && !self.func_ids.contains_key(&func.name) {
@@ -2050,25 +2225,25 @@ impl Backend for CraneliftBackend {
             }
         }
 
-        if let Some(zeta_main_name) = zeta_main_fid {
-            if !self.main_emitted {
-                let main_func = module
-                    .functions
-                    .values()
-                    .find(|f| f.name.eq("main"))
-                    .expect("main function missing from module");
-                self.emit_function(main_func);
+        if let Some(zeta_main_name) = zeta_main_fid
+            && !self.main_emitted
+        {
+            let main_func = module
+                .functions
+                .values()
+                .find(|f| f.name.eq("main"))
+                .expect("main function missing from module");
+            self.emit_function(main_func);
 
-                let args_init_name = StrId::from_static("zeta_sys_args_init");
-                let args_init_fid = *self
-                    .func_ids
-                    .get(&args_init_name)
-                    .expect("zeta_sys_args_init was not declared");
+            let args_init_name = StrId::from_static("_Z_zetaF4zeta3sys4args4init");
+            let args_init_fid = *self
+                .func_ids
+                .get(&args_init_name)
+                .expect("_Z_zetaF4zeta3sys4args4init was not declared");
 
-                let fid = self.func_ids[&zeta_main_name];
-                self.emit_main_wrapper(fid, args_init_fid);
-                self.main_emitted = true;
-            }
+            let fid = self.func_ids[zeta_main_name];
+            self.emit_main_wrapper(fid, args_init_fid);
+            self.main_emitted = true;
         }
     }
 
@@ -2106,10 +2281,7 @@ impl Backend for CraneliftBackend {
             // Cranelift hint for noinline
         }
 
-        let mut fbctx = self
-            .fb_ctx
-            .take()
-            .unwrap_or_else(FunctionBuilderContext::new);
+        let mut fbctx = self.fb_ctx.take().unwrap_or_default();
 
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2154,8 +2326,7 @@ impl Backend for CraneliftBackend {
             let mut var_map: ValueMap =
                 HashMap::with_capacity_and_hasher(inst_count + func.params.len(), FxHashBuilder);
 
-            // Bind the IR parameters (and the sret pointer) directly to the entry
-            // block parameters. They dominate every other block.
+            // Bind the IR parameters (and the sret pointer) directly to the entry block parameters.
             self.current_sret_ptr = None;
             let param_offset = if ret_is_aggregate {
                 self.current_sret_ptr = Some(builder.block_params(entry)[0]);
@@ -2184,10 +2355,7 @@ impl Backend for CraneliftBackend {
                     );
                 }
 
-                let last_was_terminator = bb
-                    .instructions
-                    .last()
-                    .map_or(false, |i| inst_is_terminator(i));
+                let last_was_terminator = bb.instructions.last().is_some_and(inst_is_terminator);
                 if !last_was_terminator {
                     self.emit_zero_return(&mut builder, func);
                 }
@@ -2207,14 +2375,6 @@ impl Backend for CraneliftBackend {
             panic!("define_function failed for `{}`", func.name);
         }
         self.current_sret_ptr = None;
-
-        if self.emit_asm {
-            println!("==========================");
-            println!("Assembly for function `{}`:", &func.name);
-            println!("==========================");
-            println!("--- Cranelift IR ---");
-            println!("{}", ctx.func.display());
-        }
 
         self.module.clear_context(&mut ctx);
         self.clif_ctx = Some(ctx);
@@ -2237,18 +2397,9 @@ impl Backend for CraneliftBackend {
     }
 
     fn finish(self, out_dir: &Path) -> Result<PathBuf, EmitError> {
-        let obj: ObjectProduct = self.module.finish();
-
-        let data: Vec<u8> = obj.emit().map_err(|e| EmitError::Emit(e))?;
-
-        std::fs::create_dir_all(&out_dir).map_err(|e| EmitError::Io(e))?;
-
+        std::fs::create_dir_all(out_dir).map_err(EmitError::Io)?;
         let out_path = out_dir.join("out.o");
-
-        File::create(&out_path)
-            .and_then(|mut file| file.write_all(&data))
-            .map_err(|e| EmitError::Io(e))?;
-
+        self.finish_object(&out_path)?;
         Ok(out_path)
     }
 }
@@ -2270,7 +2421,6 @@ impl fmt::Display for EmitError {
 
 impl Error for EmitError {}
 
-/// Looks up the Cranelift value that defines an IR value.
 #[inline]
 fn get_val(var_map: &ValueMap, v: &Value, what: &str) -> ClifValue {
     match var_map.get(v) {
@@ -2283,8 +2433,6 @@ fn get_val(var_map: &ValueMap, v: &Value, what: &str) -> ClifValue {
     }
 }
 
-/// Records the Cranelift value that defines an IR value, warning if the Cranelift
-/// type disagrees with the type predicted from `func.value_types`.
 #[inline]
 fn define(
     var_map: &mut ValueMap,

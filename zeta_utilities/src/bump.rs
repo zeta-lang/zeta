@@ -60,6 +60,15 @@ pub struct GrowableBump {
     align: usize,
 }
 
+impl Default for GrowableBump {
+    fn default() -> Self {
+        Self {
+            chunks: Default::default(),
+            align: 8,
+        }
+    }
+}
+
 impl Clone for GrowableBump {
     fn clone(&self) -> Self {
         let chunks = unsafe { &*self.chunks.get() };
@@ -89,9 +98,10 @@ impl GrowableBump {
         len
     }
 
+    #[allow(clippy::mut_from_ref)]
     pub fn alloc_value<T>(&self, val: T) -> &mut T {
         let layout = Layout::new::<T>();
-        let ptr: NonNull<T> = self.allocate(layout).unwrap().as_non_null_ptr().cast::<T>();
+        let ptr: NonNull<T> = self.allocate_as_ptr(layout).unwrap().cast();
         unsafe {
             ptr.as_ptr().write(val);
             &mut *ptr.as_ptr()
@@ -100,13 +110,14 @@ impl GrowableBump {
 
     pub fn alloc_value_immutable<T>(&self, val: T) -> &T {
         let layout = Layout::new::<T>();
-        let ptr: NonNull<T> = self.allocate(layout).unwrap().as_non_null_ptr().cast::<T>();
+        let ptr: NonNull<T> = self.allocate_as_ptr(layout).unwrap().cast();
         unsafe {
             ptr.as_ptr().write(val);
             &*ptr.as_ptr()
         }
     }
 
+    #[allow(clippy::mut_from_ref)]
     pub fn alloc_bytes(&self, len: usize) -> &mut [u8] {
         if len == 0 {
             return &mut [];
@@ -114,18 +125,27 @@ impl GrowableBump {
 
         let layout = Layout::array::<u8>(len).expect("invalid layout for bytes");
         let ptr = self
-            .allocate(layout)
+            .allocate_as_ptr(layout)
             .unwrap_or_else(|_| panic!("bump allocator out of memory for {len} bytes"))
-            .as_non_null_ptr()
             .cast::<u8>();
 
         unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) }
     }
 
+    #[allow(clippy::mut_from_ref)]
     pub fn alloc_bytes_copy(&self, src: &[u8]) -> &mut [u8] {
         let dst = self.alloc_bytes(src.len());
         dst.copy_from_slice(src);
         dst
+    }
+
+    /// # Safety
+    /// The caller must make sure that the provided bytes are valid UTF-8
+    pub unsafe fn alloc_bytes_to_str_copy_unchecked(&self, src: &[u8]) -> &str {
+        let dst = self.alloc_bytes(src.len());
+        dst.copy_from_slice(src);
+        // SAFETY: caller must uphold guarantees
+        unsafe { str::from_utf8_unchecked(dst) }
     }
 
     pub fn reset(&mut self) {
@@ -206,6 +226,41 @@ impl GrowableBump {
         let ptr = last.try_alloc(layout).ok_or(AllocError)?; // must succeed after growing
 
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
+    }
+
+    #[cold]
+    fn grow_allocator_as_ptr(
+        &self,
+        layout: Layout,
+        chunks: *mut Vec<Chunk>,
+    ) -> Result<NonNull<u8>, AllocError> {
+        let new_cap = unsafe { &mut *chunks }
+            .last()
+            .map(|c| c.capacity.max(layout.size()) * 2)
+            .unwrap_or(layout.size().max(1024));
+
+        unsafe { &mut *chunks }.push(Chunk::new(new_cap, self.align));
+        let last = unsafe { &mut *chunks }.last_mut().unwrap();
+        let ptr: NonNull<u8> = last.try_alloc(layout).ok_or(AllocError)?; // must succeed after growing
+
+        Ok(ptr)
+    }
+
+    fn allocate_as_ptr(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+        if layout.size() == 0 {
+            let dangling = NonNull::new(layout.align() as *mut u8).ok_or(AllocError)?;
+            return Ok(dangling);
+        }
+
+        let chunks = self.chunks.get();
+
+        if let Some(last) = unsafe { &mut *chunks }.last_mut()
+            && let Some(ptr) = last.try_alloc(layout)
+        {
+            return Ok(ptr);
+        }
+
+        self.grow_allocator_as_ptr(layout, chunks)
     }
 }
 

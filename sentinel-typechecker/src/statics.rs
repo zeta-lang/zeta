@@ -6,7 +6,7 @@ use ir::{
     span::SourceSpan,
 };
 
-use crate::{auto_traits::AutoTrait, naming::type_to_string};
+use crate::{auto_interfaces::AutoInterface, naming::type_to_string};
 
 use super::*;
 
@@ -16,7 +16,7 @@ pub struct StaticDecl<'a, 'bump> {
     pub const_init: bool,
     pub visibility: Visibility,
     pub name: StrId,
-    pub declaring_module_idx: usize,
+    pub declaring_module_idx: ir::graph_ids::ModuleId,
 }
 
 #[derive(Default, Clone)]
@@ -29,7 +29,7 @@ pub struct StaticSummary {
 impl<'a, 'bump> TypeChecker<'a, 'bump> {
     pub(crate) fn register_static(
         &mut self,
-        module_idx: usize,
+        module_idx: ir::graph_ids::ModuleId,
         name: StrId,
         ty: HirType<'a, 'bump>,
         value: &HirExpr<'a, 'bump>,
@@ -68,7 +68,11 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         );
     }
 
-    fn is_const_initializer(&self, module_idx: usize, e: &HirExpr<'a, 'bump>) -> bool {
+    fn is_const_initializer(
+        &self,
+        module_idx: ir::graph_ids::ModuleId,
+        e: &HirExpr<'a, 'bump>,
+    ) -> bool {
         match e {
             HirExpr::Number(..)
             | HirExpr::Decimal(..)
@@ -81,7 +85,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             HirExpr::ArrayLiteral { elements, .. } => elements
                 .iter()
                 .all(|x| self.is_const_initializer(module_idx, x)),
-            HirExpr::Cast { expr, .. } => self.is_const_initializer(module_idx, expr),
+            HirExpr::Cast { expr, .. } | HirExpr::Coerce { expr, .. } => {
+                self.is_const_initializer(module_idx, expr)
+            }
             HirExpr::Binary { left, right, .. } => {
                 self.is_const_initializer(module_idx, left)
                     && self.is_const_initializer(module_idx, right)
@@ -136,7 +142,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
     }
 
     pub fn is_whole_init(&self, name: StrId) -> bool {
-        self.init_node(name).map_or(true, |n| n.is_fully_init())
+        self.init_node(name).is_none_or(|n| n.is_fully_init())
     }
 
     pub(crate) fn note_static_use(&mut self, name: StrId, mutating: bool) {
@@ -166,22 +172,23 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         target: &HirExpr<'a, 'bump>,
         op: &AssignmentOperator,
     ) {
-        if let Some(root) = Self::static_root(target) {
-            if self.is_static_ident(root) {
-                self.note_static_use(root, true);
-            }
+        if let Some(root) = Self::static_root(target)
+            && self.is_static_ident(root)
+        {
+            self.note_static_use(root, true);
         }
-        if let HirExpr::Ident(n, _) = target {
-            if self.is_static_ident(*n) && Self::plain_assign(op) {
-                self.static_whole_target = Some(*n);
-                // MIR needs to know whether the old value must be dropped.
-                self.static_assign_backfill.insert(
-                    Self::expr_key(target),
-                    StaticAssignInfo {
-                        drop_old: self.is_whole_init(*n),
-                    },
-                );
-            }
+        if let HirExpr::Ident(n, _) = target
+            && self.is_static_ident(*n)
+            && Self::plain_assign(op)
+        {
+            self.static_whole_target = Some(*n);
+            // MIR needs to know whether the old value must be dropped.
+            self.static_assign_backfill.insert(
+                Self::expr_key(target),
+                StaticAssignInfo {
+                    drop_old: self.is_whole_init(*n),
+                },
+            );
         }
     }
 
@@ -253,14 +260,14 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             let Some((_, ty)) = self.context.get_variable(name) else {
                 continue;
             };
-            if !self.implements_auto(&ty, AutoTrait::Send) {
+            if !self.implements_auto(&ty, AutoInterface::Send) {
                 self.record(TypeErrorKind::Generic(format!(
                     "static `{}` of type `{}` is used across a thread boundary but is not `Send`",
                     name,
                     type_to_string(&ty, &self.context.string_pool)
                 )));
             }
-            if mutated && !self.implements_auto(&ty, AutoTrait::Sync) {
+            if mutated && !self.implements_auto(&ty, AutoInterface::Sync) {
                 self.record(TypeErrorKind::Generic(format!(
                     "static `{}` of type `{}` is mutated or aliased across a thread boundary \
                      but is not `Sync`",

@@ -14,7 +14,7 @@ use crate::midend::{
 impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     pub(super) fn handle_block_stmt(&mut self, body: &[HirStmt<'a, 'bump>], span: SourceSpan<'a>) {
         self.scope_stack.push(DropScope::default());
-        self.lower_stmt_seq(body);
+        self.lower_stmt_seq(body, span);
         let scope = self.scope_stack.pop().unwrap();
         if !self.block_terminated() {
             self.emit_scope_drops(&scope, span);
@@ -33,14 +33,14 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ) {
         self.record_move_if_any(value);
         let expected_ssa = lower_type_hir(ty, self.enums, self.structs);
-        let mut val = self.lower_expr_expected(value, &expected_ssa);
+        let mut val = self.lower_expr_expected(value, &expected_ssa, span);
         val = self.copy_if_place_alias(value, val, &expected_ssa);
 
         if let Some(pat) = catch_pattern {
-            self.lower_catch(val, pat);
+            self.lower_catch(val, pat, span);
         }
 
-        self.var_map.insert(name.clone(), val);
+        self.var_map.insert(*name, val);
         self.drop_state.reset_local(*name);
         self.array_flags.remove(name);
 
@@ -94,7 +94,10 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             return val;
         }
         let inline_agg = match expected {
-            SsaType::User(..) | SsaType::Enum { .. } | SsaType::Tuple(_) => true,
+            SsaType::User(..)
+            | SsaType::Enum { .. }
+            | SsaType::Tuple(_)
+            | SsaType::Interface(..) => true,
             t @ SsaType::Nullable(_) => t.is_tagged_nullable(),
             _ => false,
         };

@@ -1,12 +1,17 @@
-use codex_dependency_graph::dep_graph::DepGraph;
-use ir::hir::JoinStr;
+use codex_dependency_graph::incremental::GraphDb;
+use ir::attributes::{AttrTarget, KnownKind};
+use ir::graph_ids::ModuleId;
 use ir::{
     hir::{HirEnum, HirFunc, HirInterface, HirStruct, HirType, StrId},
     ir_hasher::FxHashMap,
 };
 use smallvec::SmallVec;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
-use zetaruntime::{bump::GrowableBump, string_pool::StringPool};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, RwLock},
+};
+use zetaruntime::{arena::GrowableAtomicBump, string_pool::StringPool};
 
 use crate::type_checker::{ImplCondition, SymbolId};
 
@@ -442,15 +447,15 @@ impl<'a, 'bump> ScopeShim<'a, 'bump> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Globals<'a, 'bump> {
     pub structs: ItemTable<HirStruct<'a, 'bump>>,
-    pub struct_owner_module: ItemTable<usize>,
+    pub struct_owner_module: ItemTable<ModuleId>,
     pub enums: ItemTable<HirEnum<'a, 'bump>>,
-    pub enum_owner_module: ItemTable<usize>,
+    pub enum_owner_module: ItemTable<ModuleId>,
     pub interfaces: ItemTable<HirInterface<'a, 'bump>>,
-    pub interface_owner_module: ItemTable<usize>,
-    pub module_functions: FxHashMap<usize, ItemTable<HirFunc<'a, 'bump>>>,
+    pub interface_owner_module: ItemTable<ModuleId>,
+    pub module_functions: FxHashMap<ModuleId, ItemTable<HirFunc<'a, 'bump>>>,
     pub type_methods: FxHashMap<StrId, TypeMethodTable<'a, 'bump>>,
     pub struct_interfaces: StructInterfacesMap,
     pub conditional_impls: FxHashMap<(StrId, StrId), Vec<ImplCondition<'a, 'bump>>>,
@@ -462,20 +467,20 @@ pub struct Globals<'a, 'bump> {
             &'bump [(StrId, &'bump [HirType<'a, 'bump>])],
         )>,
     >,
-    pub dep_graph: &'a RefCell<DepGraph<'a>>,
-    pub bump: &'bump GrowableBump,
+    pub dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
+    pub bump: &'bump GrowableAtomicBump<'bump>,
     pub string_pool: Arc<StringPool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GlobalsBuilder<'a, 'bump> {
     pub structs: ItemTable<HirStruct<'a, 'bump>>,
-    pub struct_owner_module: ItemTable<usize>,
+    pub struct_owner_module: ItemTable<ModuleId>,
     pub enums: ItemTable<HirEnum<'a, 'bump>>,
-    pub enum_owner_module: ItemTable<usize>,
+    pub enum_owner_module: ItemTable<ModuleId>,
     pub interfaces: ItemTable<HirInterface<'a, 'bump>>,
-    pub interface_owner_module: ItemTable<usize>,
-    pub module_functions: FxHashMap<usize, ItemTable<HirFunc<'a, 'bump>>>,
+    pub interface_owner_module: ItemTable<ModuleId>,
+    pub module_functions: FxHashMap<ModuleId, ItemTable<HirFunc<'a, 'bump>>>,
     pub type_methods: FxHashMap<StrId, TypeMethodTable<'a, 'bump>>,
     pub struct_interfaces: StructInterfacesMap,
     pub conditional_impls: FxHashMap<(StrId, StrId), Vec<ImplCondition<'a, 'bump>>>,
@@ -487,15 +492,15 @@ pub struct GlobalsBuilder<'a, 'bump> {
             &'bump [(StrId, &'bump [HirType<'a, 'bump>])],
         )>,
     >,
-    pub dep_graph: &'a RefCell<DepGraph<'a>>,
-    pub bump: &'bump GrowableBump,
+    pub dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
+    pub bump: &'bump GrowableAtomicBump<'bump>,
     pub string_pool: Arc<StringPool>,
 }
 
 impl<'a, 'bump> GlobalsBuilder<'a, 'bump> {
     pub fn new(
-        dep_graph: &'a RefCell<DepGraph<'a>>,
-        bump: &'bump GrowableBump,
+        dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
         string_pool: Arc<StringPool>,
     ) -> Self {
         Self {
@@ -557,19 +562,24 @@ impl<'a, 'bump> GlobalsBuilder<'a, 'bump> {
         })
     }
 
-    pub fn add_struct(&mut self, module_idx: usize, name: StrId, struct_def: HirStruct<'a, 'bump>) {
+    pub fn add_struct(
+        &mut self,
+        module_idx: ModuleId,
+        name: StrId,
+        struct_def: HirStruct<'a, 'bump>,
+    ) {
         self.struct_owner_module.insert(name, module_idx);
         self.structs.insert(name, struct_def);
     }
 
-    pub fn add_enum(&mut self, module_idx: usize, name: StrId, enum_def: HirEnum<'a, 'bump>) {
+    pub fn add_enum(&mut self, module_idx: ModuleId, name: StrId, enum_def: HirEnum<'a, 'bump>) {
         self.enum_owner_module.insert(name, module_idx);
         self.enums.insert(name, enum_def);
     }
 
     pub fn add_interface(
         &mut self,
-        module_idx: usize,
+        module_idx: ModuleId,
         name: StrId,
         iface: HirInterface<'a, 'bump>,
     ) {
@@ -577,7 +587,7 @@ impl<'a, 'bump> GlobalsBuilder<'a, 'bump> {
         self.interfaces.insert(name, iface);
     }
 
-    pub fn add_function(&mut self, module_idx: usize, name: StrId, func: HirFunc<'a, 'bump>) {
+    pub fn add_function(&mut self, module_idx: ModuleId, name: StrId, func: HirFunc<'a, 'bump>) {
         self.module_functions
             .entry(module_idx)
             .or_default()
@@ -609,8 +619,8 @@ impl<'a, 'bump> GlobalsBuilder<'a, 'bump> {
 
 impl<'a, 'bump> Globals<'a, 'bump> {
     pub fn new(
-        dep_graph: &'a RefCell<DepGraph<'a>>,
-        bump: &'bump GrowableBump,
+        dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
         string_pool: Arc<StringPool>,
     ) -> Self {
         GlobalsBuilder::new(dep_graph, bump, string_pool).freeze_direct()
@@ -623,7 +633,7 @@ impl<'a, 'bump> Globals<'a, 'bump> {
     }
 
     #[inline]
-    pub fn struct_owner(&self, name: impl AsStrId) -> Option<usize> {
+    pub fn struct_owner(&self, name: impl AsStrId) -> Option<ModuleId> {
         let id = name.to_str_id(&self.string_pool);
         self.struct_owner_module.get(id).copied()
     }
@@ -635,7 +645,7 @@ impl<'a, 'bump> Globals<'a, 'bump> {
     }
 
     #[inline]
-    pub fn enum_owner(&self, name: impl AsStrId) -> Option<usize> {
+    pub fn enum_owner(&self, name: impl AsStrId) -> Option<ModuleId> {
         let id = name.to_str_id(&self.string_pool);
         self.enum_owner_module.get(id).copied()
     }
@@ -647,7 +657,7 @@ impl<'a, 'bump> Globals<'a, 'bump> {
     }
 
     #[inline]
-    pub fn interface_owner(&self, name: impl AsStrId) -> Option<usize> {
+    pub fn interface_owner(&self, name: impl AsStrId) -> Option<ModuleId> {
         let id = name.to_str_id(&self.string_pool);
         self.interface_owner_module.get(id).copied()
     }
@@ -655,7 +665,7 @@ impl<'a, 'bump> Globals<'a, 'bump> {
     #[inline]
     pub fn get_module_function(
         &self,
-        module_idx: usize,
+        module_idx: ModuleId,
         name: impl AsStrId,
     ) -> Option<HirFunc<'a, 'bump>> {
         let id = name.to_str_id(&self.string_pool);
@@ -777,14 +787,15 @@ impl<'a, 'bump> GlobalsBuilder<'a, 'bump> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TypeContext<'a, 'bump> {
     pub globals: Arc<Globals<'a, 'bump>>,
     pub scope: Scope<'a, 'bump>,
     pub variables: ScopeShim<'a, 'bump>,
     pub current_return_type: Option<HirType<'a, 'bump>>,
     pub in_loop: bool,
-    pub current_module_idx: usize,
+    pub current_module_idx: ModuleId,
+    pub(crate) known: Arc<RwLock<FxHashMap<(KnownKind, StrId), AttrTarget>>>,
 }
 
 impl<'a, 'bump> std::ops::Deref for TypeContext<'a, 'bump> {
@@ -797,9 +808,10 @@ impl<'a, 'bump> std::ops::Deref for TypeContext<'a, 'bump> {
 
 impl<'a, 'bump> TypeContext<'a, 'bump> {
     pub fn new(
-        dep_graph: &'a RefCell<DepGraph<'a>>,
-        bump: &'bump GrowableBump,
+        dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
         string_pool: Arc<StringPool>,
+        known: Arc<RwLock<FxHashMap<(KnownKind, StrId), AttrTarget>>>,
     ) -> Self {
         let globals = Arc::new(Globals::new(dep_graph, bump, string_pool.clone()));
         Self {
@@ -811,11 +823,15 @@ impl<'a, 'bump> TypeContext<'a, 'bump> {
             },
             current_return_type: None,
             in_loop: false,
-            current_module_idx: usize::MAX,
+            current_module_idx: ModuleId(u32::MAX),
+            known,
         }
     }
 
-    pub fn with_globals(globals: Arc<Globals<'a, 'bump>>) -> Self {
+    pub fn with_globals(
+        globals: Arc<Globals<'a, 'bump>>,
+        known: Arc<RwLock<FxHashMap<(KnownKind, StrId), AttrTarget>>>,
+    ) -> Self {
         let pool = globals.string_pool.clone();
         Self {
             globals,
@@ -826,7 +842,8 @@ impl<'a, 'bump> TypeContext<'a, 'bump> {
             },
             current_return_type: None,
             in_loop: false,
-            current_module_idx: usize::MAX,
+            current_module_idx: ModuleId(u32::MAX),
+            known,
         }
     }
 
@@ -869,7 +886,7 @@ impl<'a, 'bump> TypeContext<'a, 'bump> {
     #[inline]
     pub fn add_function(
         &mut self,
-        module_idx: usize,
+        module_idx: ModuleId,
         name: impl AsStrId,
         func: HirFunc<'a, 'bump>,
     ) {
@@ -885,7 +902,7 @@ impl<'a, 'bump> TypeContext<'a, 'bump> {
     #[inline]
     pub fn add_struct(
         &mut self,
-        module_idx: usize,
+        module_idx: ModuleId,
         name: impl AsStrId,
         struct_def: HirStruct<'a, 'bump>,
     ) {
@@ -898,7 +915,7 @@ impl<'a, 'bump> TypeContext<'a, 'bump> {
     #[inline]
     pub fn add_enum(
         &mut self,
-        module_idx: usize,
+        module_idx: ModuleId,
         name: impl AsStrId,
         enum_def: HirEnum<'a, 'bump>,
     ) {
@@ -911,7 +928,7 @@ impl<'a, 'bump> TypeContext<'a, 'bump> {
     #[inline]
     pub fn add_interface(
         &mut self,
-        module_idx: usize,
+        module_idx: ModuleId,
         name: impl AsStrId,
         iface: HirInterface<'a, 'bump>,
     ) {
@@ -971,13 +988,13 @@ impl<'a, 'bump> TypeContext<'a, 'bump> {
     #[inline]
     pub fn is_mutable(&self, name: impl AsStrId) -> bool {
         let id = name.to_str_id(&self.globals.string_pool);
-        self.scope.get(id).map_or(false, |b| b.mutable)
+        self.scope.get(id).is_some_and(|b| b.mutable)
     }
 
     #[inline]
     pub fn is_dangling(&self, name: impl AsStrId) -> bool {
         let id = name.to_str_id(&self.globals.string_pool);
-        self.scope.get(id).map_or(false, |b| b.dangling)
+        self.scope.get(id).is_some_and(|b| b.dangling)
     }
 
     #[inline]
@@ -1015,20 +1032,19 @@ impl<'a, 'bump> TypeContext<'a, 'bump> {
     }
 
     pub fn mangle_function_name(&self, name: StrId) -> StrId {
-        let Some(pkg) = self
-            .globals
+        self.globals
             .dep_graph
             .borrow()
-            .get_module_package(self.current_module_idx)
-        else {
-            return name;
-        };
+            .get_graph()
+            .mangle_free_function_id(self.current_module_idx, name, false, &self.string_pool)
+    }
 
-        let mut segments: Vec<StrId> = pkg.split("::").collect();
-        segments.push(name);
-
-        let joined = segments.join("_");
-
-        StrId(self.globals.string_pool.intern(&joined))
+    pub fn known_type(&self, name: &str) -> Option<StrId> {
+        let key = StrId(self.string_pool.intern(name));
+        let known = self.known.read().unwrap();
+        match known.get(&(KnownKind::Type, key))? {
+            AttrTarget::Struct(m) | AttrTarget::Enum(m) | AttrTarget::Interface(m) => Some(*m),
+            _ => None,
+        }
     }
 }

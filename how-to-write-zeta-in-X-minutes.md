@@ -3,7 +3,7 @@
 // A package clause starts every source file.
 package my::app;
 
-import zeta::utils::array_list.ArrayList;
+import zeta::utils::array_list.DynamicArray;
 import zeta::io;
 import zeta::file.FileWriter;
 import zeta::buf_writer.BufWriter;
@@ -148,17 +148,17 @@ func borrow_checking_and_move_semantics() {
 
     // Some values own heap memory.
     //
-    // ArrayList owns its allocation and it is a heap allocated list that can grow dynamically, and it is a move-only type.
+    // DynamicArray owns its allocation and it is a heap allocated list that can grow dynamically, and it is a move-only type.
     // This is more useful sometimes than an array because it grows itself elegantly, but heap allocating has a higher overhead.
-    // You use an ArrayList most of the time, but you should be cautious when writing high performance hot code with this though (due to the heap allocations)
+    // You use an DynamicArray most of the time, but you should be cautious when writing high performance hot code with this though (due to the heap allocations)
     // or if you want an array that never grows for correctness/performance reasons.
-    let list: ArrayList<i32> = ArrayList.new();
+    let list: DynamicArray<i32> = DynamicArray.new();
 
-    // This does NOT copy the ArrayList.
+    // This does NOT copy the DynamicArray.
     //
     // Ownership is moved from `list` into `moved`.
     // After this assignment, `moved` becomes the new owner.
-    let moved: ArrayList<i32> = list;
+    let moved: DynamicArray<i32> = list;
 
     // Since ownership has moved away, `list` is no longer valid.
     //
@@ -166,7 +166,7 @@ func borrow_checking_and_move_semantics() {
     //
     // list.push(456);
 
-    // `moved` is now the only owner of the ArrayList.
+    // `moved` is now the only owner of the DynamicArray.
     // moved.push(123);
 
     // Primitive numeric types implement Copy.
@@ -272,9 +272,9 @@ func error_with_borrow_checking_and_move_semantics() {
     let moved = value;
     borrow.get_x();
 
-    let list: ArrayList<i32> = ArrayList.new();
+    let list: DynamicArray<i32> = DynamicArray.new();
 
-    let other: ArrayList<i32> = list;
+    let other: DynamicArray<i32> = list;
 
     // ERROR:
     // Ownership was moved into `other`.

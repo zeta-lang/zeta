@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<module type="EMPTY_MODULE" version="4">
+  <component name="NewModuleRootManager">
+    <content url="file://$MODULE_DIR$">
+      <sourceFolder url="file://$MODULE_DIR$/codex-dependency-graph/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/emberforge-compiler/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/engraver-assembly-emit/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/ir/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/iris-math/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/scribe-parser/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/sentinel-typechecker/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/zeta-compiler-api/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/zeta-lsp/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/zeta_utilities/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/zetaup/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/scribe-hir-lowerer/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/stable-hash-proc-macro/src" isTestSource="false" />
+      <excludeFolder url="file://$MODULE_DIR$/target" />
+    </content>
+    <orderEntry type="inheritedJdk" />
+    <orderEntry type="sourceFolder" forTests="false" />
+  </component>
+</module>

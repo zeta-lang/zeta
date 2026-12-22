@@ -28,6 +28,11 @@ impl<'a> Tokens<'a> {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    #[inline]
     pub fn get(&self, i: usize) -> Token<'a> {
         self.tokens[i]
     }
@@ -164,12 +169,7 @@ impl<'a> Cursor<'a> {
                 let text = match tok.text {
                     Some(t) => t,
                     _ => {
-                        return Err(DiagnosticError {
-                            kind: ParseErrorKind::EmptyString,
-                            span: tok.span,
-                            context: vec![],
-                            notes: vec![],
-                        });
+                        return Err(DiagnosticError::new(ParseErrorKind::EmptyString, tok.span));
                     }
                 };
 
@@ -177,24 +177,20 @@ impl<'a> Cursor<'a> {
                 Ok((text, tok.span))
             }
 
-            TokenKind::EOF => Err(DiagnosticError {
-                kind: ParseErrorKind::UnexpectedEOF {
+            TokenKind::EOF => Err(DiagnosticError::new(
+                ParseErrorKind::UnexpectedEOF {
                     expected: Some(TokenKind::String),
                 },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            }),
+                tok.span,
+            )),
 
-            _ => Err(DiagnosticError {
-                kind: ParseErrorKind::UnexpectedToken {
+            _ => Err(DiagnosticError::new(
+                ParseErrorKind::UnexpectedToken {
                     expected: TokenKind::String,
                     found: tok.kind,
                 },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            }),
+                tok.span,
+            )),
         }
     }
 
@@ -259,21 +255,17 @@ impl<'a> Cursor<'a> {
             self.advance();
             Ok(tok)
         } else {
-            Err(DiagnosticError {
-                kind: if tok.kind == TokenKind::EOF {
-                    ParseErrorKind::UnexpectedEOF {
-                        expected: Some(kind),
-                    }
-                } else {
-                    ParseErrorKind::UnexpectedToken {
-                        expected: kind,
-                        found: tok.kind,
-                    }
-                },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            })
+            let kind = if tok.kind == TokenKind::EOF {
+                ParseErrorKind::UnexpectedEOF {
+                    expected: Some(kind),
+                }
+            } else {
+                ParseErrorKind::UnexpectedToken {
+                    expected: kind,
+                    found: tok.kind,
+                }
+            };
+            Err(DiagnosticError::new(kind, tok.span))
         }
     }
 
@@ -290,26 +282,20 @@ impl<'a> Cursor<'a> {
             self.advance();
             Ok(tok)
         } else {
-            Err(DiagnosticError {
-                kind: if tok.kind == TokenKind::EOF {
-                    ParseErrorKind::UnexpectedEOF {
-                        expected: Some(kind),
-                    }
-                } else {
-                    ParseErrorKind::UnexpectedTokens {
-                        expected: vec![kind, or],
-                        found: tok.kind,
-                    }
-                },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            })
+            let kind = if tok.kind == TokenKind::EOF {
+                ParseErrorKind::UnexpectedEOF {
+                    expected: Some(kind),
+                }
+            } else {
+                ParseErrorKind::UnexpectedTokens {
+                    expected: vec![kind, or],
+                    found: tok.kind,
+                }
+            };
+            Err(DiagnosticError::new(kind, tok.span))
         }
     }
 
-    /// Advance past an identifier token and return `(StrId, SourceSpan)`, or
-    /// return a `DiagnosticError` if the next token is not an identifier.
     #[inline]
     pub fn expect_ident(&mut self) -> Result<(StrId, SourceSpan<'a>), DiagnosticError<'a>> {
         let tok = self.peek_token();
@@ -318,44 +304,33 @@ impl<'a> Cursor<'a> {
                 let text = match tok.text {
                     Some(t) if !t.is_empty() => t,
                     _ => {
-                        return Err(DiagnosticError {
-                            kind: ParseErrorKind::EmptyIdent,
-                            span: tok.span,
-                            context: vec![],
-                            notes: vec![],
-                        });
+                        return Err(DiagnosticError::new(ParseErrorKind::EmptyIdent, tok.span));
                     }
                 };
                 self.advance();
                 Ok((text, tok.span))
             }
-            TokenKind::EOF => Err(DiagnosticError {
-                kind: ParseErrorKind::UnexpectedEOF {
+            TokenKind::EOF => Err(DiagnosticError::new(
+                ParseErrorKind::UnexpectedEOF {
                     expected: Some(TokenKind::Ident),
                 },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            }),
-            _ => Err(DiagnosticError {
-                kind: ParseErrorKind::UnexpectedToken {
+                tok.span,
+            )),
+            _ => Err(DiagnosticError::new(
+                ParseErrorKind::UnexpectedToken {
                     expected: TokenKind::Ident,
                     found: tok.kind,
                 },
-                span: tok.span,
-                context: vec![],
-                notes: vec![],
-            }),
+                tok.span,
+            )),
         }
     }
 
-    /// Checkpoint the current position for later backtracking.
     #[inline]
     pub fn pos(&self) -> usize {
         self.index
     }
 
-    /// Rewind to a previously saved `pos()`.
     #[inline]
     pub fn reset(&mut self, pos: usize) {
         self.index = pos;

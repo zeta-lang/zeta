@@ -245,13 +245,26 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let held = match self.peek_type(object).kind {
             HirTypeKind::Ref { ref_kind, .. } => ref_kind,
             _ => {
-                let Some((root, _)) = self.static_field_path(object) else {
-                    return;
-                };
-                let Some(&k) = self.local_ref_kind.get(&root) else {
-                    return;
-                };
-                k
+                if let HirExpr::Deref { expr: inner, .. } = object {
+                    if let HirTypeKind::Ref { ref_kind, .. } = self.peek_type(inner).kind {
+                        ref_kind
+                    } else if let Some((root, _)) = self.static_field_path(inner) {
+                        let Some(&k) = self.local_ref_kind.get(&root) else {
+                            return;
+                        };
+                        k
+                    } else {
+                        return;
+                    }
+                } else {
+                    let Some((root, _)) = self.static_field_path(object) else {
+                        return;
+                    };
+                    let Some(&k) = self.local_ref_kind.get(&root) else {
+                        return;
+                    };
+                    k
+                }
             }
         };
         let ok = match (held, needed) {

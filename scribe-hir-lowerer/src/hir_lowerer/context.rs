@@ -1,55 +1,77 @@
-use codex_dependency_graph::dep_graph::DepGraph;
+use codex_dependency_graph::ItemKey;
+use codex_dependency_graph::graph_env::BodyEntry;
+use codex_dependency_graph::incremental::GraphDb;
 use ir::attributes::{AttrTable, AttrTarget, KnownKind};
 use ir::auto_imports::AutoImportRegistry;
 use ir::errors::reporter::ErrorReporter;
+use ir::graph_ids::ModuleId;
 use ir::hir::JoinStr;
 use ir::hir::{HirEnum, HirExpr, HirFuncProto, RefKind};
 use ir::hir::{HirFunc, HirInterface, HirStruct, HirType, StrId};
 use ir::ir_hasher::{FxHashBuilder, FxHashMap};
 use ir::registry::global_registry::{GlobalRegistry, TypeAliasEntry};
 use ir::span::SourceSpan;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::Arc;
-use zetaruntime::bump::GrowableBump;
+use std::sync::{Arc, RwLock};
+use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
+
+use crate::hir_lowerer::name_table::{NameTable, SharedNames};
 
 pub type FxHashSet<T> = HashSet<T, FxHashBuilder>;
 
 pub struct LoweringCtx<'a, 'bump> {
-    pub structs: Rc<RefCell<FxHashMap<StrId, HirStruct<'a, 'bump>>>>,
-    pub consts: Rc<RefCell<FxHashMap<StrId, HirExpr<'a, 'bump>>>>,
-    pub interfaces: Rc<RefCell<FxHashMap<StrId, HirInterface<'a, 'bump>>>>,
-    pub enums: Rc<RefCell<FxHashMap<StrId, HirEnum<'a, 'bump>>>>,
-    pub functions: Rc<RefCell<FxHashMap<StrId, HirFunc<'a, 'bump>>>>,
-    pub struct_owner_module: Rc<RefCell<FxHashMap<StrId, usize>>>,
-    pub enum_owner_module: Rc<RefCell<FxHashMap<StrId, usize>>>,
+    pub structs: Arc<RwLock<FxHashMap<StrId, HirStruct<'a, 'bump>>>>,
+    pub consts: Arc<RwLock<FxHashMap<StrId, HirExpr<'a, 'bump>>>>,
+    pub interfaces: Arc<RwLock<FxHashMap<StrId, HirInterface<'a, 'bump>>>>,
+    pub enums: Arc<RwLock<FxHashMap<StrId, HirEnum<'a, 'bump>>>>,
+    pub functions: Arc<RwLock<FxHashMap<StrId, HirFunc<'a, 'bump>>>>,
+    pub struct_owner_module: Arc<RwLock<FxHashMap<StrId, ModuleId>>>,
+    pub enum_owner_module: Arc<RwLock<FxHashMap<StrId, ModuleId>>>,
     pub func_protos: RefCell<FxHashMap<StrId, HirFuncProto<'a, 'bump>>>,
     pub type_bindings: RefCell<FxHashMap<StrId, HirType<'a, 'bump>>>,
     pub variable_types: RefCell<FxHashMap<StrId, HirType<'a, 'bump>>>,
     pub generic_params: RefCell<HashSet<StrId>>,
     pub context: Arc<StringPool>,
-    pub dep_graph: &'a RefCell<DepGraph<'a>>,
-    pub imported_modules: RefCell<FxHashMap<StrId, usize>>,
-    pub bump: &'bump GrowableBump,
-    pub module_idx: usize,
-    pub struct_interfaces: Rc<RefCell<FxHashMap<StrId, Vec<StrId>>>>,
-    pub struct_methods: Rc<RefCell<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
-    pub instantiated_structs: Rc<RefCell<FxHashMap<(StrId, StrId), StrId>>>,
+    pub dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
+    pub imported_modules: RefCell<FxHashMap<StrId, ModuleId>>,
+    pub bump: &'bump GrowableAtomicBump<'bump>,
+    pub module_idx: ModuleId,
+    pub struct_interfaces: Arc<RwLock<FxHashMap<StrId, Vec<StrId>>>>,
+    pub struct_methods: Arc<RwLock<FxHashMap<StrId, FxHashMap<StrId, StrId>>>>,
+    pub instantiated_structs: Arc<RwLock<FxHashMap<(StrId, StrId), StrId>>>,
     pub instantiated_struct_origins:
-        Rc<RefCell<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
+        Arc<RwLock<FxHashMap<StrId, (StrId, Vec<HirType<'a, 'bump>>)>>>,
 
     pub current_this_type: RefCell<Option<HirType<'a, 'bump>>>,
-    pub named_imports: RefCell<FxHashMap<StrId, usize>>,
+    pub named_imports: RefCell<FxHashMap<StrId, ModuleId>>,
     pub auto_imports: Rc<RefCell<AutoImportRegistry>>,
     pub lowering_errors: RefCell<Vec<(String, SourceSpan<'a>)>>,
-    pub type_aliases: Rc<RefCell<FxHashMap<StrId, TypeAliasEntry<'a, 'bump>>>>,
+    pub type_aliases: Arc<RwLock<FxHashMap<StrId, TypeAliasEntry<'a, 'bump>>>>,
     pub(super) alias_resolution_stack: RefCell<Vec<StrId>>,
-    pub module_consts: Rc<RefCell<FxHashMap<(usize, StrId), HirExpr<'a, 'bump>>>>,
+    pub module_consts: Arc<RwLock<FxHashMap<(ModuleId, StrId), HirExpr<'a, 'bump>>>>,
     pub attrs: RefCell<AttrTable<'a, 'bump>>,
     pub registry: GlobalRegistry<'a, 'bump>,
+    pub call_sink: RefCell<super::call_report::CallSink<'a>>,
+    /// Lookup names (mangled; plain for `main` and externs) of the free
+    /// functions whose bodies to lower. `None` lowers every body. A skipped
+    /// function has no body and reports no calls or errors.
+    pub body_filter: Option<FxHashSet<usize>>,
+    /// Inferred bodies by the address of their `FuncDecl` in the arena.
+    pub body_entries: RefCell<FxHashMap<usize, Arc<BodyEntry<'a, 'bump>>>>,
+    /// The body being lowered; `None` entries suspend lookups (type-level expressions).
+    pub body_stack: RefCell<Vec<Option<Arc<BodyEntry<'a, 'bump>>>>>,
+    pub index_misses: std::cell::Cell<usize>,
+    pub names: RefCell<SharedNames>,
+    pub func_names: Rc<RefCell<FxHashMap<ItemKey, StrId>>>, // FuncSig key -> mangled name
+    pub decl_sigs: Rc<RefCell<FxHashMap<usize, ItemKey>>>,  // &FuncDecl address -> FuncSig key
+    pub type_fallbacks: std::cell::Cell<usize>,
+    pub call_fallbacks: std::cell::Cell<usize>,
+    pub callee_key_hits: [std::cell::Cell<usize>; 2],
+    pub value_fallbacks: Cell<usize>,
 }
 
 impl<'a, 'bump> LoweringCtx<'a, 'bump> {
@@ -60,30 +82,31 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
         span: SourceSpan<'a>,
     ) -> StrId {
         if path.is_empty() {
-            let s = name.as_str();
-            if matches!(
-                s,
-                "Drop" | "Copy" | "Clone" | "Allocator" | "RawAllocator" | "Send" | "Sync"
-            ) {
-                return name;
+            if let Some(known_id) = self.known_type(name) {
+                return known_id;
             }
             if let Some(&target_module_idx) = self.named_imports.borrow().get(&name) {
                 return self.mangle_via_module(target_module_idx, name);
             }
+
             if let Some(&target_module_idx) = self.imported_modules.borrow().get(&name) {
                 return self.mangle_via_module(target_module_idx, name);
             }
 
             let own_candidate = self.mangle_type_name(name);
-            if self.structs.borrow().contains_key(&own_candidate)
-                || self.enums.borrow().contains_key(&own_candidate)
-                || self.interfaces.borrow().contains_key(&own_candidate)
+            if self.structs.read().unwrap().contains_key(&own_candidate)
+                || self.enums.read().unwrap().contains_key(&own_candidate)
+                || self.interfaces.read().unwrap().contains_key(&own_candidate)
             {
                 return own_candidate;
             }
 
             let mut import_hit: Option<StrId> = None;
-            let imported = self.dep_graph.borrow().get_module_imports(self.module_idx);
+            let imported = self
+                .dep_graph
+                .borrow()
+                .get_graph()
+                .find_module_imports(self.module_idx);
             for idx in imported {
                 if idx == self.module_idx {
                     continue;
@@ -99,7 +122,7 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
                             format!(
                                 "`{}` is ambiguous: found as `{}` and `{}` via imports; \
                                  add an explicit `import` to disambiguate",
-                                s, prev, candidate
+                                name, prev, candidate
                             ),
                             span,
                         );
@@ -111,7 +134,7 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
                 return c;
             }
 
-            let mut found: Option<(usize, StrId)> = None;
+            let mut found: Option<(ModuleId, StrId)> = None;
 
             let static_auto_paths: Vec<Vec<StrId>> = self
                 .auto_imports
@@ -123,11 +146,18 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
                         .collect()
                 })
                 .collect();
-            let impl_auto_paths = self.dep_graph.borrow().auto_import_packages();
+            let impl_auto_paths = self
+                .dep_graph
+                .borrow()
+                .get_graph()
+                .get_auto_import_packages();
 
             for segments in static_auto_paths.into_iter().chain(impl_auto_paths) {
-                let Some(target_module_idx) =
-                    self.dep_graph.borrow().resolve_module_path(&segments)
+                let Some(target_module_idx) = self
+                    .dep_graph
+                    .borrow()
+                    .get_graph()
+                    .resolve_module_path(&segments)
                 else {
                     continue;
                 };
@@ -135,9 +165,9 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
                     continue;
                 }
                 let candidate = self.mangle_via_module(target_module_idx, name);
-                let exists = self.structs.borrow().contains_key(&candidate)
-                    || self.enums.borrow().contains_key(&candidate)
-                    || self.interfaces.borrow().contains_key(&candidate);
+                let exists = self.structs.read().unwrap().contains_key(&candidate)
+                    || self.enums.read().unwrap().contains_key(&candidate)
+                    || self.interfaces.read().unwrap().contains_key(&candidate);
                 if !exists {
                     continue;
                 }
@@ -147,18 +177,20 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
                         let existing_pkg = self
                             .dep_graph
                             .borrow()
-                            .get_module_package(existing_idx)
+                            .get_graph()
+                            .get_module_package(existing_idx, &self.context)
                             .unwrap_or_default();
                         let new_pkg = self
                             .dep_graph
                             .borrow()
-                            .get_module_package(target_module_idx)
+                            .get_graph()
+                            .get_module_package(target_module_idx, &self.context)
                             .unwrap_or_default();
                         self.record_error(
                             format!(
                                 "`{}` is ambiguous: auto-imported from multiple packages \
                                  ({}, {}); add an explicit `import` to disambiguate",
-                                s, existing_pkg, new_pkg,
+                                name, existing_pkg, new_pkg,
                             ),
                             span,
                         );
@@ -177,7 +209,12 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
             return self.mangle_via_module(target_module_idx, name);
         }
 
-        if let Some(target_module_idx) = self.dep_graph.borrow().resolve_module_path(path) {
+        if let Some(target_module_idx) = self
+            .dep_graph
+            .borrow()
+            .get_graph()
+            .resolve_module_path(path)
+        {
             return self.mangle_via_module(target_module_idx, name);
         }
 
@@ -195,21 +232,26 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
     }
 
     fn type_exists(&self, key: StrId) -> bool {
-        self.structs.borrow().contains_key(&key)
-            || self.enums.borrow().contains_key(&key)
-            || self.interfaces.borrow().contains_key(&key)
+        self.structs.read().unwrap().contains_key(&key)
+            || self.enums.read().unwrap().contains_key(&key)
+            || self.interfaces.read().unwrap().contains_key(&key)
     }
 
     pub(super) fn mangle_type_name(&self, name: StrId) -> StrId {
-        self.dep_graph
-            .borrow()
-            .mangle_type_name(self.module_idx, name, &self.context)
+        self.dep_graph.borrow().get_graph().mangle_type_name_id(
+            self.module_idx,
+            name,
+            &self.context,
+        )
     }
 
-    fn mangle_via_module(&self, target_module_idx: usize, name: StrId) -> StrId {
-        let dg = self.dep_graph.borrow();
-        let real_idx = dg.canonical_member_module(target_module_idx, name);
-        dg.mangle_type_name(real_idx, name, &self.context)
+    fn mangle_via_module(&self, target_module_idx: ModuleId, name: StrId) -> StrId {
+        let db = self.dep_graph.borrow();
+        let dg = db.get_graph();
+        let real_idx = dg
+            .canonical_member_module(target_module_idx, name)
+            .unwrap_or(target_module_idx);
+        dg.mangle_type_name_id(real_idx, name, &self.context)
     }
 
     pub(crate) fn record_error(&self, message: impl Into<String>, span: SourceSpan<'a>) {
@@ -221,16 +263,27 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
     /// `#[known]` function -> mangled name. Methods default to "Type.method".
     pub fn known_func(&self, name: &str) -> Option<StrId> {
         let key = StrId(self.context.intern(name));
-        match self.registry.known.borrow().get(&(KnownKind::Func, key))? {
+        match self
+            .registry
+            .known
+            .read()
+            .unwrap()
+            .get(&(KnownKind::Func, key))?
+        {
             AttrTarget::Func(m) => Some(*m),
             _ => None,
         }
     }
 
     /// `#[known]` struct/enum/interface -> mangled name.
-    pub fn known_type(&self, name: &str) -> Option<StrId> {
-        let key = StrId(self.context.intern(name));
-        match self.registry.known.borrow().get(&(KnownKind::Type, key))? {
+    pub fn known_type(&self, key: StrId) -> Option<StrId> {
+        match self
+            .registry
+            .known
+            .read()
+            .unwrap()
+            .get(&(KnownKind::Type, key))?
+        {
             AttrTarget::Struct(m) | AttrTarget::Enum(m) | AttrTarget::Interface(m) => Some(*m),
             _ => None,
         }
@@ -238,7 +291,7 @@ impl<'a, 'bump> LoweringCtx<'a, 'bump> {
 
     /// Hand this to later phases (type checker, MIR lowerer) once lowering is done.
     pub fn known_snapshot(&self) -> FxHashMap<(KnownKind, StrId), AttrTarget> {
-        self.registry.known.borrow().clone()
+        self.registry.known.read().unwrap().clone()
     }
 }
 
@@ -251,8 +304,8 @@ pub struct HirLowerer<'a, 'bump> {
 impl<'a, 'bump> HirLowerer<'a, 'bump> {
     pub fn new(
         context: Arc<StringPool>,
-        bump: &'bump GrowableBump,
-        dep_graph: &'a RefCell<DepGraph<'a>>,
+        bump: &'bump GrowableAtomicBump<'bump>,
+        dep_graph: &'a RefCell<GraphDb<'a, 'bump>>,
         registry: GlobalRegistry<'a, 'bump>,
         auto_imports: Rc<RefCell<AutoImportRegistry>>,
     ) -> Self {
@@ -274,7 +327,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 imported_modules: RefCell::new(FxHashMap::default()),
                 alias_resolution_stack: RefCell::new(Vec::default()),
                 dep_graph,
-                module_idx: usize::MAX,
+                module_idx: ModuleId(u32::MAX),
                 struct_interfaces: registry.struct_interfaces.clone(),
                 struct_methods: registry.struct_methods.clone(),
                 current_this_type: RefCell::new(None),
@@ -287,11 +340,31 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 auto_imports,
                 attrs: RefCell::new(AttrTable::default()),
                 registry: registry.clone(),
+                call_sink: RefCell::new(Default::default()),
+                body_filter: None,
+                body_entries: RefCell::new(FxHashMap::default()),
+                body_stack: RefCell::new(Vec::new()),
+                index_misses: std::cell::Cell::new(0),
+                names: RefCell::new(Arc::new(NameTable::default())),
+                func_names: Rc::default(),
+                decl_sigs: Rc::default(),
+                type_fallbacks: Cell::default(),
+                call_fallbacks: Cell::default(),
+                value_fallbacks: Cell::default(),
+                callee_key_hits: [Cell::new(0), Cell::new(0)],
             },
 
             error_reporter: ErrorReporter::new(),
             _phantom: PhantomData,
         }
+    }
+
+    pub fn set_body_filter(&mut self, only: Option<FxHashSet<usize>>) {
+        self.ctx.body_filter = only;
+    }
+
+    pub fn set_name_table(&self, t: SharedNames) {
+        *self.ctx.names.borrow_mut() = t;
     }
 
     pub fn lowering_errors(&self) -> std::cell::Ref<'_, Vec<(String, SourceSpan<'a>)>> {

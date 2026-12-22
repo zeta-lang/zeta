@@ -15,9 +15,9 @@ mod tests;
 use std::{cell::RefCell, error::Error};
 
 use clap::{Parser, Subcommand};
-use codex_dependency_graph::dep_graph::DepGraph;
+
 pub use server::Server;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 
 #[derive(Parser)]
 #[command(
@@ -52,9 +52,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     match cli.command.unwrap_or(Commands::Lsp) {
         Commands::Lsp => {
-            let dep_graph = RefCell::new(DepGraph::new());
+            let dep_graph = RefCell::new(zeta_compiler_api::Compiler::new_graph_db());
 
-            let lowerer_bump = GrowableBump::new(4096, 8);
+            let lowerer_bump = GrowableAtomicBump::new();
 
             let compiler = zeta_compiler_api::Compiler::new(&lowerer_bump, &dep_graph)
                 .map_err(|e| Box::new(e))

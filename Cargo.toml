@@ -5,8 +5,11 @@ name = "zeta-lang"
 version = "0.3.1-alpha"
 edition = "2024"
 
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
-opt-level = 2
+opt-level = 3
 debug = "line-tables-only"
 strip = "debuginfo"
 lto = "thin"
@@ -36,3 +39,4 @@ zetaruntime = { path = "./zeta_utilities" }
 walkdir = "2.5.0"
 thiserror = "2.0.17"
 clap = { version = "4.5.53", features = ["derive"] }
+rayon = "1.12.0"

@@ -14,16 +14,17 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         args: &[HirExpr<'a, 'bump>],
         param_types: &[SsaType],
         param_offset: usize,
+        span: SourceSpan<'a>,
     ) -> SmallVec<Operand, 8> {
         let mut ops: SmallVec<Operand, 8> = SmallVec::new();
         for (i, a) in args.iter().enumerate() {
             let pty = param_types.get(i + param_offset).cloned();
-            if pty.as_ref().map_or(false, |t| Self::is_move_by_value(t)) {
+            if pty.as_ref().is_some_and(|t| Self::is_move_by_value(t)) {
                 self.record_arg_move(a);
             }
             let v = match &pty {
-                Some(t) => self.lower_arg_expected(a, t),
-                None => self.lower_expr(a),
+                Some(t) => self.lower_arg_expected(a, t, span),
+                None => self.lower_expr(a, span),
             };
             if matches!(pty, Some(SsaType::Pointer(..))) {
                 self.adopt_call_temp(a, v);
@@ -37,36 +38,9 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         &mut self,
         arg: &HirExpr<'a, 'bump>,
         param_ty: &SsaType,
+        span: SourceSpan<'a>,
     ) -> Value {
-        match param_ty {
-            SsaType::Nullable(_) => self.lower_nullable_arg(arg, param_ty),
-            _ => self.lower_expr_expected(arg, param_ty),
-        }
-    }
-
-    pub(crate) fn lower_nullable_arg(
-        &mut self,
-        arg: &HirExpr<'a, 'bump>,
-        param_ty: &SsaType,
-    ) -> Value {
-        let SsaType::Nullable(inner) = param_ty else {
-            unreachable!()
-        };
-
-        if matches!(arg, HirExpr::Null(_)) {
-            return self.lower_null_ssa(param_ty);
-        }
-
-        let v = match arg {
-            HirExpr::Number(..) | HirExpr::Binary { .. } => self.lower_expr_expected(arg, inner),
-            _ => self.lower_expr(arg),
-        };
-
-        match self.current_block_data.value_types.get(&v).cloned() {
-            Some(SsaType::Null) => self.lower_null_ssa(param_ty),
-            Some(SsaType::Nullable(_)) => v,
-            _ => self.wrap_into_nullable(v, param_ty),
-        }
+        self.lower_expr_expected(arg, param_ty, span)
     }
 
     pub(crate) fn lower_call_expr(
@@ -77,7 +51,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     ) -> Value {
         if let Some(mangled) = self.try_flatten_module_path(callee) {
             let param_types = self.param_types_of(&mangled);
-            let arg_ops = self.lower_call_args(args, &param_types, 0);
+            let arg_ops = self.lower_call_args(args, &param_types, 0, span);
 
             let dest = self.current_block_data.fresh_value();
             self.emit(Instruction::Call {
@@ -135,7 +109,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         ),
                     };
 
-                    let arg_ops = self.lower_call_args(args, &param_types, 0);
+                    let arg_ops = self.lower_call_args(args, &param_types, 0, span);
 
                     let dest = self.current_block_data.fresh_value();
                     self.emit(Instruction::Call {
@@ -148,12 +122,12 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 }
 
                 let param_types = self.param_types_of(fname);
-                let arg_ops = self.lower_call_args(args, &param_types, 0);
+                let arg_ops = self.lower_call_args(args, &param_types, 0, span);
 
                 let dest = self.current_block_data.fresh_value();
                 self.emit(Instruction::Call {
                     dest: Some(dest),
-                    func: Operand::FunctionRef(fname.clone()),
+                    func: Operand::FunctionRef(*fname),
                     args: arg_ops,
                 });
 
@@ -184,7 +158,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             } => self.lower_method_call_expr(object, *field, args, span),
 
             HirExpr::ModuleAccess(acc) if acc.path.len() == 1 => {
-                self.lower_static_call(acc.path[0], acc.member, args)
+                self.lower_static_call(acc.path[0], acc.member, args, span)
             }
 
             other => unimplemented!(
@@ -194,7 +168,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         }
     }
 
-    fn lookup_method_mangled(&self, cls: StrId, method: StrId) -> Option<StrId> {
+    pub(crate) fn lookup_method_mangled(&self, cls: StrId, method: StrId) -> Option<StrId> {
         if let Some(&m) = self
             .struct_mangled_map
             .get(&cls)
@@ -203,7 +177,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             return Some(m);
         }
         self.instantiated_struct_methods
-            .borrow()
+            .read()
+            .unwrap()
             .get(&cls)
             .and_then(|mm| mm.get(&method))
             .copied()
@@ -245,7 +220,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     .map(|f| f.params.iter().map(|(_, ty)| ty.clone()).collect())
                     .unwrap_or_default();
 
-                let operands = self.lower_call_args(args, &param_types, 0);
+                let operands = self.lower_call_args(args, &param_types, 0, *span);
 
                 let dest: Value = self.current_block_data.fresh_value();
                 self.emit(Instruction::Call {
@@ -271,8 +246,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             }
         }
 
-        let raw_recv = self.lower_expr_as_receiver_raw(object);
-        let obj_val = self.canonicalize_receiver(raw_recv);
+        let raw_recv = self.lower_expr_as_receiver_raw(object, *span);
+        let obj_val = self.canonicalize_receiver(raw_recv, *span);
         let mut operands: SmallVec<Operand, 8> = SmallVec::new();
 
         let maybe_cls_name_ssa: Option<SsaType> =
@@ -284,10 +259,15 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                 .and_then(Self::classify_indexed_container)
                 .is_some()
             {
-                let r = self.lower_slice_primitive(prim, object, obj_val, args);
+                let r = self.lower_slice_primitive(prim, object, obj_val, args, *span);
                 self.adopt_call_temp(object, raw_recv);
                 return r;
             }
+        }
+
+        if let Some(iface) = maybe_cls_name_ssa.as_ref().and_then(Self::interface_of) {
+            self.adopt_call_temp(object, raw_recv);
+            return self.emit_interface_call(obj_val, iface, field, args, *span);
         }
 
         let cls_name_id: Option<StrId> = maybe_cls_name_ssa
@@ -308,13 +288,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                         return_type,
                     } => {
                         let field_val = self.field_access_from_value(obj_val, field, *span);
-                        let mut operands: SmallVec<Operand, 8> = SmallVec::new();
-                        for (i, a) in args.iter().enumerate() {
-                            if params.get(i).map_or(false, Self::is_move_by_value) {
-                                self.record_arg_move(a);
-                            }
-                            operands.push(Operand::Value(self.lower_expr(a)));
-                        }
+                        let operands: SmallVec<Operand, 8> =
+                            self.lower_call_args(args, params, 0, *span);
                         let dest = self.current_block_data.fresh_value();
                         self.emit(Instruction::Call {
                             dest: Some(dest),
@@ -344,12 +319,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                                 .unwrap_or_default();
                             let mut operands: SmallVec<Operand, 8> = SmallVec::new();
                             operands.push(Operand::Value(field_val));
-                            for (i, a) in args.iter().enumerate() {
-                                if param_types.get(i).map_or(false, Self::is_move_by_value) {
-                                    self.record_arg_move(a);
-                                }
-                                operands.push(Operand::Value(self.lower_expr(a)));
-                            }
+                            operands.extend(self.lower_call_args(args, &param_types, 0, *span));
                             if let Some(value) =
                                 self.emit_call_expr(call_name, field_val, &mut operands, env_cls)
                             {
@@ -390,23 +360,17 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     addr // real address
                 }
             }
-            _ => self.coerce_receiver_to_param(obj_val, param_types.first()),
+            _ => obj_val,
         };
         operands.push(Operand::Value(recv_arg));
-        for (i, a) in args.iter().enumerate() {
-            if Self::is_move_by_value(param_types.get(i + 1).unwrap_or(&SsaType::I64)) {
-                self.record_arg_move(a);
-            }
-            let av = self.lower_expr(a);
-            operands.push(Operand::Value(av));
-        }
+        operands.extend(self.lower_call_args(args, &param_types, 1, *span));
 
         if let Some(value) = self.emit_call_expr(field, obj_val, &mut operands, cls_name_id) {
             return value;
         }
 
         panic!(
-            "[lower_method_call] no mangled mapping or vtable slot found for method `{}` on struct `{:?}` at span {}.",
+            "[lower_method_call] no method `{}` on struct `{:?}` at span {}.",
             field, cls_name_id, span
         );
     }
@@ -416,6 +380,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
         type_name: StrId,
         method: StrId,
         args: &[HirExpr<'a, 'bump>],
+        span: SourceSpan<'a>,
     ) -> Value {
         let direct_name = self
             .resolve_static_receiver_struct_name(type_name, method)
@@ -441,7 +406,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     .copied()
                     .unwrap_or(self.module_idx);
 
-                let mangled = self.dep_graph.borrow().mangle_type_name(
+                let mangled = self.dep_graph.borrow().get_graph().mangle_type_name_id(
                     type_module_idx,
                     type_name,
                     &self.context,
@@ -453,7 +418,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     .copied()
             })
             .or_else(|| {
-                let instantiated = self.instantiated_struct_methods.borrow();
+                let instantiated = self.instantiated_struct_methods.read().unwrap();
 
                 if let Some(mmap) = instantiated.get(&type_name) {
                     if let Some(&name) = mmap.get(&method) {
@@ -461,16 +426,8 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
                     }
                 }
 
-                let bare = type_name.as_str();
-
                 instantiated.iter().find_map(|(key, mmap)| {
-                    let key_str = key.as_str();
-
-                    // TODO: remove this AI slop garbage
-                    let matches_type = *key == type_name
-                        || key_str.starts_with(&format!("{bare}_"))
-                        || key_str.ends_with(&format!("_{bare}"))
-                        || key_str.contains(&format!("_{bare}_"));
+                    let matches_type = *key == type_name;
 
                     matches_type.then(|| mmap.get(&method).copied()).flatten()
                 })
@@ -488,17 +445,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             .map(|f| f.params.iter().map(|(_, ty)| ty.clone()).collect())
             .unwrap_or_default();
 
-        let arg_ops: SmallVec<Operand, 8> = args
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                if param_types.get(i).is_some_and(Self::is_move_by_value) {
-                    self.record_arg_move(a);
-                }
-
-                Operand::Value(self.lower_expr(a))
-            })
-            .collect();
+        let arg_ops = self.lower_call_args(args, &param_types, 0, span);
 
         let dest = self.current_block_data.fresh_value();
 
@@ -532,7 +479,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     pub(crate) fn emit_call_expr(
         &mut self,
         field: StrId,
-        obj_val: Value,
+        _obj_val: Value,
         operands: &mut SmallVec<Operand, 8>,
         maybe_cls_name: Option<StrId>,
     ) -> Option<Value> {
@@ -573,154 +520,7 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
             return Some(dest);
         }
 
-        let struct_slots = self.struct_method_slots.get(&cls_name).or_else(|| {
-            self.struct_method_slots
-                .iter()
-                .find_map(|(k, v)| if *k == cls_name { Some(v) } else { None })
-        });
-
-        if let Some(struct_slots) = struct_slots {
-            if let Some(slot_idx) = struct_slots.get(&field) {
-                let dest = self.current_block_data.fresh_value();
-                self.emit(Instruction::InterfaceDispatch {
-                    dest: Some(dest),
-                    object: obj_val,
-                    method_slot: *slot_idx,
-                    args: operands.clone(),
-                });
-                let ret_ty = self
-                    .interface_methods
-                    .get(&cls_name)
-                    .and_then(|methods| methods.iter().find(|(name, _, _)| name == &field))
-                    .map(|(_, _, ret)| ret.clone())
-                    .or_else(|| {
-                        self.struct_vtable_slots
-                            .get(&cls_name)
-                            .filter(|slots| *slot_idx < slots.len())
-                            .and_then(|slots| self.funcs.get(&slots[*slot_idx]))
-                            .map(|f| f.ret_type.clone())
-                    })
-                    .unwrap_or(SsaType::Void);
-                self.current_block_data.value_types.insert(dest, ret_ty);
-                return Some(dest);
-            }
-        }
-
-        let iface_slots = self.interface_method_slots.get(&cls_name).or_else(|| {
-            self.interface_method_slots
-                .iter()
-                .find_map(|(k, v)| if *k == cls_name { Some(v) } else { None })
-        });
-
-        if let Some(iface_slots) = iface_slots {
-            if let Some(slot_idx) = iface_slots.get(&field) {
-                let dest = self.current_block_data.fresh_value();
-                self.emit(Instruction::InterfaceDispatch {
-                    dest: Some(dest),
-                    object: obj_val,
-                    method_slot: *slot_idx,
-                    args: operands.clone(),
-                });
-                let ret_ty = self
-                    .interface_methods
-                    .get(&cls_name)
-                    .and_then(|methods| methods.iter().find(|(name, _, _)| name == &field))
-                    .map(|(_, _, ret)| ret.clone())
-                    .or_else(|| {
-                        self.struct_vtable_slots
-                            .get(&cls_name)
-                            .filter(|slots| *slot_idx < slots.len())
-                            .and_then(|slots| self.funcs.get(&slots[*slot_idx]))
-                            .map(|f| f.ret_type.clone())
-                    })
-                    .unwrap_or(SsaType::Void);
-                self.current_block_data.value_types.insert(dest, ret_ty);
-                return Some(dest);
-            }
-        }
-
         None
-    }
-
-    pub(crate) fn lower_interface_call(
-        &mut self,
-        callee: &HirExpr<'a, 'bump>,
-        args: &[HirExpr<'a, 'bump>],
-        interface: StrId,
-    ) -> Value {
-        let HirExpr::FieldAccess {
-            object,
-            field,
-            span: _,
-        } = callee
-        else {
-            panic!("InterfaceCall callee not FieldAccess; unsupported shape")
-        };
-
-        let obj_val = self.lower_expr(object);
-
-        let param_types: Vec<SsaType> = self
-            .interface_methods
-            .get(&interface)
-            .and_then(|methods| methods.iter().find(|(name, _, _)| name == field))
-            .map(|(_, params, _)| params.clone())
-            .unwrap_or_default();
-
-        if matches!(param_types.first(), Some(SsaType::Dyn)) {
-            self.record_arg_move(object);
-        }
-
-        let mut operands: SmallVec<Operand, 8> = SmallVec::new();
-        for (i, a) in args.iter().enumerate() {
-            if Self::is_move_by_value(param_types.get(i).unwrap()) {
-                self.record_arg_move(a);
-            }
-            operands.push(Operand::Value(self.lower_expr(a)));
-        }
-
-        let iface_id = *self
-            .interface_id_map
-            .get(&interface)
-            .unwrap_or_else(|| panic!("Unknown interface {} in InterfaceCall", interface));
-
-        let iface_slot_map = self
-            .interface_method_slots
-            .get(&interface)
-            .unwrap_or_else(|| panic!("Interface {} has no method slots", interface));
-
-        let method_slot_in_iface = iface_slot_map
-            .get(field)
-            .unwrap_or_else(|| panic!("Interface {} has no method {}", interface, field));
-
-        let interface_val = match self.current_block_data.value_types.get(&obj_val).cloned() {
-            Some(SsaType::User(ref _name, _, _args)) => {
-                let upcast_dest = self.current_block_data.fresh_value();
-                self.emit(Instruction::UpcastToInterface {
-                    dest: upcast_dest,
-                    object: obj_val,
-                    interface_id: iface_id,
-                });
-
-                self.current_block_data
-                    .value_types
-                    .insert(upcast_dest, SsaType::Interface(interface, interface));
-                upcast_dest
-            }
-            _ => obj_val,
-        };
-
-        let dest = self.current_block_data.fresh_value();
-        self.emit(Instruction::InterfaceDispatch {
-            dest: Some(dest),
-            object: interface_val,
-            method_slot: *method_slot_in_iface,
-            args: operands,
-        });
-
-        self.current_block_data
-            .value_types
-            .insert(dest, SsaType::I64);
-        dest
     }
 
     fn primitive_type_key(&self, name: StrId) -> Option<StrId> {
@@ -735,7 +535,11 @@ impl<'f, 's, 'a, 'bump, 'r> FunctionLowerer<'f, 's, 'a, 'bump, 'r> {
     /// receiver lowered to a plain scalar SSA value (an rvalue such as a call
     /// result or literal, or a by-value local). Spill it to a stack slot and
     /// pass the slot's address instead of the value itself.
-    fn coerce_receiver_to_param(&mut self, obj_val: Value, param0: Option<&SsaType>) -> Value {
+    pub(crate) fn coerce_receiver_to_param(
+        &mut self,
+        obj_val: Value,
+        param0: Option<&SsaType>,
+    ) -> Value {
         let Some(SsaType::Pointer(_, _)) = param0 else {
             return obj_val;
         };

@@ -1,24 +1,27 @@
+use crate::graph_to_hir;
+use crate::hir_lowerer::body_types::shape_ok_allow_fn;
 use crate::hir_lowerer::module_lowering::ImplTargetKind;
-use crate::optimized_string_buffering::build_module_scoped_name;
+use codex_dependency_graph::checks::result::DerefKind;
+use codex_dependency_graph::checks::{Adjustment, Callee, ContainerKind};
+use codex_dependency_graph::graph_type::{GraphType, PtrKind};
 use ir::hir::JoinStr;
 
 use super::context::HirLowerer;
 use super::monomorphization::substitute_type;
 use ir::ast::{
-    self, Expr, FieldInit, InlineModifier, LambdaParam, Op, Pattern, PatternKind,
-    ProvenanceAnnotation, Type, TypeKind,
+    self, Expr, FieldInit, LambdaParam, Op, Pattern, PatternKind, ProvenanceAnnotation, Type,
+    TypeKind,
 };
 use ir::hir::{
-    self, AssignmentOperator, HirExpr, HirFieldInit, HirFunc, HirLambdaParam, HirMatchArm,
-    HirModuleAccess, HirPattern, HirStmt, HirType, HirTypeKind, IntrinsicKind, Operator, StrId,
+    self, AssignmentOperator, HirCoercionKind, HirExpr, HirFieldInit, HirFunc, HirLambdaParam,
+    HirMatchArm, HirModuleAccess, HirPattern, HirStmt, HirType, HirTypeKind, IntrinsicKind,
+    Operator, StrId,
 };
 use ir::hir_utils::lower_cmp_operator;
-use ir::ir_hasher::FxHashBuilder;
 use ir::span::SourceSpan;
-use std::collections::HashMap;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 
-const INTRINSICS: &[(&str, IntrinsicKind)] = &[
+static INTRINSICS: &[(&str, IntrinsicKind)] = &[
     ("sizeof", IntrinsicKind::SizeOf),
     ("alignof", IntrinsicKind::AlignOf),
     ("assert_align", IntrinsicKind::AssertAlign),
@@ -29,7 +32,7 @@ const INTRINSICS: &[(&str, IntrinsicKind)] = &[
     ("reinterpret", IntrinsicKind::Reinterpret),
     ("replace", IntrinsicKind::Replace),
     ("leak", IntrinsicKind::Leak),
-    ("fn_ptr", IntrinsicKind::FnPtr),
+    ("func_ptr", IntrinsicKind::FuncPtr),
     ("drop_in_place", IntrinsicKind::DropInPlace),
     ("mem_forget", IntrinsicKind::MemForget),
     ("assume_init", IntrinsicKind::AssumeInit),
@@ -57,7 +60,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         if member.is_empty() {
             return None;
         }
-        let dg = self.ctx.dep_graph.borrow();
+        let dg_borrow = self.ctx.dep_graph.borrow();
+        let dg = dg_borrow.get_graph();
         let module_idx = self
             .ctx
             .imported_modules
@@ -65,8 +69,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             .get(path.last()?)
             .copied()
             .or_else(|| dg.resolve_module_path(path))?;
-        let real = dg.resolve_reexport(module_idx, member)?;
-        let segs = dg.package_segments(real)?;
+        let real = dg.resolve_reexport(module_idx, member).ok().flatten()?;
+        let segs = dg.get_package_segments(real)?;
         Some(self.ctx.bump.alloc_slice(segs))
     }
 
@@ -82,29 +86,283 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             .alloc_value_immutable(HirModuleAccess { path, member, span })
     }
 
-    pub(super) fn lower_expr_expected(
-        &self,
-        expr: &Expr<'a, 'bump>,
-        expected_ty: HirType<'a, 'bump>,
-    ) -> HirExpr<'a, 'bump> {
-        if let Expr::Undefined { span } = expr {
-            // If the type is Unknown, the type checker will be in charge of nagging the users
-            return HirExpr::Undefined {
-                span: *span,
-                ty: expected_ty,
-            };
+    pub(super) fn lower_expr(&self, expr: &Expr<'a, 'bump>) -> HirExpr<'a, 'bump> {
+        let lowered = self.lower_expr_inner(expr);
+        let Some((entry, id)) = self.expr_id(expr) else {
+            return lowered;
+        };
+        let adjustments = entry.types.get_adjustments_of(id);
+        if adjustments.is_empty() {
+            return lowered;
         }
-        if let Expr::Uninit { span } = expr {
-            return HirExpr::Uninit {
-                span: *span,
-                ty: expected_ty,
-            };
-        }
+        let span = expr.get_span();
+        let mut cur_ty = self.hir_type_of(entry.types.get_ty(id), span);
+        let final_ty = self.hir_type_of(entry.types.get_final_ty(id), span);
+        let mut out = lowered;
+        let bump = self.ctx.bump;
 
-        self.lower_expr(expr)
+        for (idx, adj) in adjustments.iter().enumerate() {
+            let is_last = idx + 1 == adjustments.len();
+            match *adj {
+                Adjustment::Deref(kind) => {
+                    let pointee = match cur_ty.kind {
+                        HirTypeKind::Ref { inner, .. }
+                        | HirTypeKind::OwnedPointer { inner, .. }
+                        | HirTypeKind::SafePointer { inner, .. }
+                        | HirTypeKind::UnsafePointer { inner, .. } => Some(*inner),
+                        _ => None,
+                    };
+                    // `&[]T`/`&str` and `[]T`/`str` share one fat-pointer representation,
+                    // so reading through the ref is a no-op and must not become a Deref node.
+                    let is_view = matches!(kind, DerefKind::Ref)
+                        && matches!(
+                            pointee.map(|p| p.kind),
+                            Some(HirTypeKind::Slice(_) | HirTypeKind::String)
+                        );
+                    if !is_view {
+                        out = HirExpr::Deref {
+                            expr: bump.alloc_value(out),
+                            span,
+                        };
+                    }
+                    cur_ty = pointee.unwrap_or(HirType::unknown(span));
+                }
+                Adjustment::Autoref(k) => {
+                    let ref_kind = Self::lower_ref_kind(k);
+                    out = HirExpr::Ref {
+                        expr: bump.alloc_value(out),
+                        ref_kind,
+                        span,
+                    };
+                    cur_ty = HirType {
+                        kind: HirTypeKind::Ref {
+                            inner: bump.alloc_value(cur_ty),
+                            ref_kind,
+                            provenance: None,
+                        },
+                        span,
+                    };
+                }
+                Adjustment::AutoPtr { safety, mutability } => {
+                    let inner = bump.alloc_value(cur_ty);
+                    let target_type = HirType {
+                        kind: match safety {
+                            PtrKind::Safe => HirTypeKind::SafePointer {
+                                inner,
+                                mutability_state: mutability,
+                            },
+                            PtrKind::Unsafe => HirTypeKind::UnsafePointer {
+                                inner,
+                                mutability_state: mutability,
+                            },
+                        },
+                        span,
+                    };
+                    if !matches!(cur_ty.kind, HirTypeKind::Unknown) {
+                        out = HirExpr::Coerce {
+                            expr: bump.alloc_value_immutable(out),
+                            kind: HirCoercionKind::AutoPtr,
+                            target_type,
+                            span,
+                        };
+                    }
+                    cur_ty = target_type;
+                }
+                Adjustment::Downgrade(k) => {
+                    let ref_kind = Self::lower_ref_kind(k);
+                    let target_type = match cur_ty.kind {
+                        HirTypeKind::Ref {
+                            inner, provenance, ..
+                        } => HirType {
+                            kind: HirTypeKind::Ref {
+                                inner,
+                                ref_kind,
+                                provenance,
+                            },
+                            span,
+                        },
+                        HirTypeKind::SafePointer { inner, .. } => HirType {
+                            kind: HirTypeKind::SafePointer {
+                                inner,
+                                mutability_state: ast::MutabilityState::Const,
+                            },
+                            span,
+                        },
+                        HirTypeKind::UnsafePointer { inner, .. } => HirType {
+                            kind: HirTypeKind::UnsafePointer {
+                                inner,
+                                mutability_state: ast::MutabilityState::Const,
+                            },
+                            span,
+                        },
+                        _ if is_last => final_ty,
+                        _ => HirType::unknown(span),
+                    };
+                    if !matches!(target_type.kind, HirTypeKind::Unknown) {
+                        out = HirExpr::Coerce {
+                            expr: bump.alloc_value_immutable(out),
+                            kind: HirCoercionKind::Downgrade,
+                            target_type,
+                            span,
+                        };
+                    }
+                    cur_ty = target_type;
+                }
+                Adjustment::Unsize => {
+                    let target_type = if is_last && !matches!(final_ty.kind, HirTypeKind::Unknown) {
+                        final_ty
+                    } else {
+                        match cur_ty.kind {
+                            HirTypeKind::Array(elem, _) => HirType {
+                                kind: HirTypeKind::Slice(elem),
+                                span,
+                            },
+                            HirTypeKind::Ref {
+                                inner,
+                                ref_kind,
+                                provenance,
+                            } => match inner.kind {
+                                HirTypeKind::Array(elem, _) => HirType {
+                                    kind: HirTypeKind::Ref {
+                                        inner: bump.alloc_value_immutable(HirType {
+                                            kind: HirTypeKind::Slice(elem),
+                                            span,
+                                        }),
+                                        ref_kind,
+                                        provenance,
+                                    },
+                                    span,
+                                },
+                                _ => HirType::unknown(span),
+                            },
+                            _ => HirType::unknown(span),
+                        }
+                    };
+                    if !matches!(target_type.kind, HirTypeKind::Unknown) {
+                        out = HirExpr::Coerce {
+                            expr: bump.alloc_value_immutable(out),
+                            kind: HirCoercionKind::Unsize,
+                            target_type,
+                            span,
+                        };
+                    }
+                    cur_ty = target_type;
+                }
+                Adjustment::UnsizeDyn(_) => {
+                    let target_type = final_ty;
+                    if !matches!(target_type.kind, HirTypeKind::Unknown) {
+                        out = HirExpr::Coerce {
+                            expr: bump.alloc_value_immutable(out),
+                            kind: HirCoercionKind::UnsizeDyn,
+                            target_type,
+                            span,
+                        };
+                    }
+                    cur_ty = target_type;
+                }
+                Adjustment::NeverToAny => {
+                    let target_type = final_ty;
+                    if !matches!(target_type.kind, HirTypeKind::Unknown | HirTypeKind::Never) {
+                        out = HirExpr::Coerce {
+                            expr: bump.alloc_value_immutable(out),
+                            kind: HirCoercionKind::NeverToAny,
+                            target_type,
+                            span,
+                        };
+                    }
+                    cur_ty = target_type;
+                }
+                Adjustment::ToNullable => {
+                    let target_type = if is_last && !matches!(final_ty.kind, HirTypeKind::Unknown) {
+                        final_ty
+                    } else if !matches!(cur_ty.kind, HirTypeKind::Unknown) {
+                        HirType::nullable(bump.alloc_value(cur_ty), span)
+                    } else {
+                        HirType::unknown(span)
+                    };
+                    if !matches!(target_type.kind, HirTypeKind::Unknown) {
+                        out = HirExpr::Coerce {
+                            expr: bump.alloc_value_immutable(out),
+                            kind: HirCoercionKind::ToNullable,
+                            target_type,
+                            span,
+                        };
+                    }
+                    cur_ty = target_type;
+                }
+                Adjustment::WidenInt(p) => {
+                    let target_type = graph_to_hir::prim_hir(p, span);
+                    out = HirExpr::Cast {
+                        expr: bump.alloc_value_immutable(out),
+                        target_type,
+                        span,
+                    };
+                    cur_ty = target_type;
+                }
+                Adjustment::NullableOwnedToRef(k) => {
+                    let ref_kind = Self::lower_ref_kind(k);
+                    let target_type = if is_last && !matches!(final_ty.kind, HirTypeKind::Unknown) {
+                        final_ty
+                    } else if let HirTypeKind::Nullable(inner) = cur_ty.kind {
+                        if let HirTypeKind::OwnedPointer { inner: pointee, .. } = inner.kind {
+                            HirType::nullable(
+                                bump.alloc_value(HirType {
+                                    kind: HirTypeKind::Ref {
+                                        inner: pointee,
+                                        ref_kind,
+                                        provenance: None,
+                                    },
+                                    span,
+                                }),
+                                span,
+                            )
+                        } else {
+                            HirType::unknown(span)
+                        }
+                    } else {
+                        HirType::unknown(span)
+                    };
+                    if !matches!(target_type.kind, HirTypeKind::Unknown) {
+                        out = HirExpr::Coerce {
+                            expr: bump.alloc_value_immutable(out),
+                            kind: HirCoercionKind::NullableOwnedToRef,
+                            target_type,
+                            span,
+                        };
+                    }
+                    cur_ty = target_type;
+                }
+                // AssumeNonNull stays a marker for the flow checker.
+                Adjustment::AssumeNonNull => {
+                    if let HirTypeKind::Nullable(inner) = cur_ty.kind {
+                        cur_ty = *inner;
+                    }
+                }
+            }
+        }
+        out
     }
 
-    pub(super) fn lower_expr(&self, expr: &Expr<'a, 'bump>) -> HirExpr<'a, 'bump> {
+    /// The receiver of a field access is auto-dereffed by HIR itself, so the
+    /// `Deref`/`AssumeNonNull` adjustments `field_of` recorded on it stay out of the HIR.
+    /// A method callee's receiver (no `fields` entry) keeps its adjustments.
+    fn lower_field_object(
+        &self,
+        field_access: &Expr<'a, 'bump>,
+        object: &Expr<'a, 'bump>,
+    ) -> HirExpr<'a, 'bump> {
+        let is_field = matches!(
+            self.expr_id(field_access),
+            Some((entry, id)) if entry.types.fields.contains_key(&id)
+        );
+        if is_field {
+            self.lower_expr_inner(object)
+        } else {
+            self.lower_expr(object)
+        }
+    }
+
+    pub(super) fn lower_expr_inner(&self, expr: &Expr<'a, 'bump>) -> HirExpr<'a, 'bump> {
         match expr {
             Expr::OrElse {
                 value,
@@ -136,13 +394,24 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 generic_args,
                 arguments,
                 span,
-            } => self.lower_expr_call(callee, arguments, *span, generic_args),
+            } => self.lower_expr_call(expr, callee, arguments, *span, generic_args),
 
             Expr::Number { value, span } => HirExpr::Number(*value, *span),
+            Expr::Decimal { value, span } => HirExpr::Decimal(*value, *span),
             Expr::String { value, span } => HirExpr::String(*value, *span),
             Expr::Boolean { value, span } => HirExpr::Boolean(*value, *span),
 
             Expr::Ident { name, span } => {
+                if let Some(r) = self.resolved_value(expr, *span) {
+                    return r;
+                }
+
+                if let Some((entry, id)) = self.expr_id(expr) {
+                    if entry.types.uses.contains_key(&id) {
+                        return HirExpr::Ident(*name, *span);
+                    }
+                }
+
                 if self.ctx.variable_types.borrow().contains_key(&name) {
                     HirExpr::Ident(*name, *span)
                 } else if self.ctx.imported_modules.borrow().contains_key(&name)
@@ -164,14 +433,34 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 field,
                 span,
             } => {
-                let lowered_object = self.lower_expr(object);
+                if let Some(r) = self.resolved_value(expr, *span) {
+                    return r;
+                }
+                if let Some(done) = self.resolved_value(expr, *span) {
+                    return done;
+                }
+
+                if let Some(Callee::Variant { adt, variant, args }) = self.callee_at(expr) {
+                    if let Some((enum_name, vname)) = self.variant_parts(adt, variant) {
+                        return HirExpr::EnumInit {
+                            enum_name,
+                            variant: vname,
+                            variant_span: *span,
+                            type_args: self.hir_types(&args, *span),
+                            args: &[],
+                            span: *span,
+                        };
+                    }
+                }
+
+                let lowered_object = self.lower_field_object(expr, object);
                 match lowered_object {
                     HirExpr::ModuleAccess(acc) => {
                         let resolved_enum_opt = if acc.member.is_empty() {
                             if acc.path.len() == 1 {
                                 let res =
                                     self.ctx.resolve_type_path_name(&[], acc.path[0], acc.span);
-                                if self.ctx.enums.borrow().contains_key(&res) {
+                                if self.ctx.enums.read().unwrap().contains_key(&res) {
                                     Some(res)
                                 } else {
                                     None
@@ -180,7 +469,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                                 let (prefix, last) = acc.path.split_at(acc.path.len() - 1);
                                 let res =
                                     self.ctx.resolve_type_path_name(prefix, last[0], acc.span);
-                                if self.ctx.enums.borrow().contains_key(&res) {
+                                if self.ctx.enums.read().unwrap().contains_key(&res) {
                                     Some(res)
                                 } else {
                                     None
@@ -190,7 +479,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                             let res = self
                                 .ctx
                                 .resolve_type_path_name(acc.path, acc.member, acc.span);
-                            if self.ctx.enums.borrow().contains_key(&res) {
+                            if self.ctx.enums.read().unwrap().contains_key(&res) {
                                 Some(res)
                             } else {
                                 None
@@ -198,7 +487,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         };
 
                         if let Some(enum_name) = resolved_enum_opt {
-                            if let Some(hir_enum) = self.ctx.enums.borrow().get(&enum_name) {
+                            if let Some(hir_enum) = self.ctx.enums.read().unwrap().get(&enum_name) {
                                 if hir_enum.variants.iter().any(|v| v.name == *field) {
                                     return HirExpr::EnumInit {
                                         enum_name,
@@ -213,6 +502,12 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         }
 
                         if acc.member.is_empty() {
+                            if self.in_body() {
+                                self.ctx
+                                    .value_fallbacks
+                                    .set(self.ctx.value_fallbacks.get() + 1);
+                            }
+
                             if let Some(c) = self.try_module_const(acc.path, *field) {
                                 return c;
                             }
@@ -232,7 +527,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         let resolved_enum_opt = match &other {
                             HirExpr::Ident(name, _) => {
                                 let res = self.ctx.resolve_type_path_name(&[], *name, *span);
-                                if self.ctx.enums.borrow().contains_key(&res) {
+                                if self.ctx.enums.read().unwrap().contains_key(&res) {
                                     Some(res)
                                 } else {
                                     None
@@ -242,7 +537,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         };
 
                         if let Some(enum_name) = resolved_enum_opt {
-                            if let Some(hir_enum) = self.ctx.enums.borrow().get(&enum_name) {
+                            if let Some(hir_enum) = self.ctx.enums.read().unwrap().get(&enum_name) {
                                 if hir_enum.variants.iter().any(|v| v.name == *field) {
                                     return HirExpr::EnumInit {
                                         enum_name,
@@ -296,8 +591,6 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 *span,
             ),
 
-            Expr::Decimal { value, span } => HirExpr::Decimal(*value, *span),
-
             Expr::Comparison { lhs, op, rhs, span } => {
                 let left = self.lower_expr(lhs);
                 let right = self.lower_expr(rhs);
@@ -315,6 +608,63 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 span,
                 type_args,
             } => {
+                match self.callee_at(expr) {
+                    Some(Callee::Variant {
+                        adt,
+                        variant,
+                        args: targs,
+                    }) => {
+                        if let Some((enum_name, vname)) = self.variant_parts(adt, variant) {
+                            if let Ok(type_args) = self.hir_types_checked(&targs, *span) {
+                                let vals: Vec<HirExpr<'a, 'bump>> = arguments
+                                    .iter()
+                                    .map(|a| {
+                                        self.lower_field_init(
+                                            a,
+                                            self.enum_variant_field_type(enum_name, vname, a.name),
+                                        )
+                                        .value
+                                    })
+                                    .collect();
+                                return HirExpr::EnumInit {
+                                    enum_name,
+                                    variant: vname,
+                                    variant_span: *span,
+                                    type_args,
+                                    args: self.ctx.bump.alloc_slice(&vals),
+                                    span: *span,
+                                };
+                            }
+                        }
+                    }
+                    Some(Callee::Struct { adt, args: targs }) => {
+                        let names = self.ctx.names.borrow().clone();
+                        if let Some(n) = names.adts.get(&adt).filter(|n| !n.is_enum) {
+                            if let Ok(type_args) = self.hir_types_checked(&targs, *span) {
+                                let fields: Vec<_> = arguments
+                                    .iter()
+                                    .map(|a| {
+                                        self.lower_field_init(
+                                            a,
+                                            self.struct_field_type(n.mangled, a.name),
+                                        )
+                                    })
+                                    .collect();
+                                return HirExpr::StructInit {
+                                    name: self
+                                        .ctx
+                                        .bump
+                                        .alloc_value(HirExpr::Ident(n.mangled, *span)),
+                                    args: self.ctx.bump.alloc_slice(&fields),
+                                    span: *span,
+                                    type_args,
+                                };
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
                 if let Expr::FieldAccess {
                     object,
                     field,
@@ -329,7 +679,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         if self
                             .ctx
                             .enums
-                            .borrow()
+                            .read()
+                            .unwrap()
                             .contains_key(&self.ctx.resolve_type_path_name(&[], enum_name, *span))
                         {
                             let resolved_enum =
@@ -337,9 +688,10 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                             let args_vec: Vec<HirFieldInit<'a, 'bump>> = arguments
                                 .iter()
                                 .map(|a| {
-                                    let expected =
-                                        self.enum_variant_field_type(resolved_enum, *field, a.name);
-                                    self.lower_field_init(*a, expected)
+                                    self.lower_field_init(
+                                        a,
+                                        self.enum_variant_field_type(resolved_enum, *field, a.name),
+                                    )
                                 })
                                 .collect();
                             let args = self.ctx.bump.alloc_slice(&args_vec);
@@ -390,29 +742,32 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     HirExpr::Ident(id, _) => Some(id),
                     _ => None,
                 };
+
+                let declared = struct_name_id.and_then(|sid| {
+                    self.ctx
+                        .structs
+                        .read()
+                        .unwrap()
+                        .get(&sid)
+                        .map(|s| s.generics)
+                });
+
                 let args_vec: Vec<HirFieldInit<'a, 'bump>> = arguments
                     .iter()
                     .map(|a| {
                         let expected =
                             struct_name_id.and_then(|sid| self.struct_field_type(sid, a.name));
-                        self.lower_field_init(*a, expected)
+                        self.lower_field_init(a, expected)
                     })
                     .collect();
                 let args = self.ctx.bump.alloc_slice(&args_vec);
+
                 let mut type_args_vec: Vec<HirType<'a, 'bump>> = type_args
                     .iter()
                     .map(|a| self.lower_type(a, *span))
                     .collect();
-                if let Some(sid) = struct_name_id {
-                    if let Some(ty_struct) = self.ctx.structs.borrow().get(&sid) {
-                        if let Some(declared) = ty_struct.generics {
-                            Self::fill_default_type_args(
-                                declared,
-                                &mut type_args_vec,
-                                self.ctx.bump,
-                            );
-                        }
-                    }
+                if let Some(Some(declared)) = declared {
+                    Self::fill_default_type_args(declared, &mut type_args_vec, self.ctx.bump);
                 }
                 let type_args = if type_args_vec.is_empty() {
                     None
@@ -477,7 +832,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 field,
                 span,
             } => {
-                let obj = self.lower_expr(object);
+                let obj = self.lower_field_object(expr, object);
                 HirExpr::Get {
                     object: self.ctx.bump.alloc_value(obj),
                     field: *field,
@@ -550,24 +905,26 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                         expr: self.ctx.bump.alloc_value(operand_expr),
                         span: *span,
                     },
-                    Op::BitNot => {
-                        // ~x  =>  x ^ -1
-                        HirExpr::Binary {
-                            left: self.ctx.bump.alloc_value(operand_expr),
-                            op: Operator::BitXor,
-                            right: self.ctx.bump.alloc_value(HirExpr::Number(-1, *span)),
-                            span: *span,
-                        }
-                    }
-                    _ => {
-                        let hir_op = Self::lower_op(*op);
-                        HirExpr::Binary {
-                            left: self.ctx.bump.alloc_value(HirExpr::Number(0, *span)),
-                            op: hir_op,
-                            right: self.ctx.bump.alloc_value(operand_expr),
-                            span: *span,
-                        }
-                    }
+                    Op::BitNot => HirExpr::Binary {
+                        left: self.ctx.bump.alloc_value(operand_expr),
+                        op: Operator::BitXor,
+                        right: self.ctx.bump.alloc_value(self.number_of(
+                            self.inferred_prim(expr),
+                            -1,
+                            *span,
+                        )),
+                        span: *span,
+                    },
+                    _ => HirExpr::Binary {
+                        left: self.ctx.bump.alloc_value(self.number_of(
+                            self.inferred_prim(expr),
+                            0,
+                            *span,
+                        )),
+                        op: Self::lower_op(*op),
+                        right: self.ctx.bump.alloc_value(operand_expr),
+                        span: *span,
+                    },
                 }
             }
 
@@ -588,18 +945,30 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     .iter()
                     .map(|t| self.lower_type(t, *span))
                     .collect();
+
+                let type_args_slice = if hir_type_args.is_empty() {
+                    match self.callee_at(expr) {
+                        Some(Callee::Intrinsic { type_args, .. }) => {
+                            self.hir_types(&type_args, *span).unwrap_or(&[])
+                        }
+                        _ => &[],
+                    }
+                } else {
+                    self.ctx.bump.alloc_slice(&hir_type_args)
+                };
+
                 let hir_args: Vec<HirExpr> = arguments.iter().map(|a| self.lower_expr(a)).collect();
 
                 HirExpr::Intrinsic {
                     kind: *kind,
-                    type_args: self.ctx.bump.alloc_slice(&hir_type_args),
+                    type_args: type_args_slice,
                     args: self.ctx.bump.alloc_slice(&hir_args),
                     span: *span,
                 }
             }
 
             Expr::ArrayIndex { expr, index, span } => {
-                let array_expr = self.lower_expr(expr);
+                let array_expr = self.lower_expr_inner(expr);
 
                 if let Expr::Binary {
                     op: Op::Range | Op::RangeExcl,
@@ -699,6 +1068,14 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 member,
                 span,
             } => {
+                if let Some(done) = self.resolved_value(expr, *span) {
+                    return done;
+                }
+                if self.in_body() {
+                    self.ctx
+                        .value_fallbacks
+                        .set(self.ctx.value_fallbacks.get() + 1);
+                }
                 if let Some(c) = self.try_module_const(*segments, *member) {
                     return c;
                 }
@@ -716,11 +1093,17 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             },
             Expr::Undefined { span } => HirExpr::Undefined {
                 span: *span,
-                ty: HirType::unknown(*span),
+                ty: self
+                    .inferred_ty(expr)
+                    .and_then(|g| self.hir_type_checked(g, *span))
+                    .unwrap_or(HirType::unknown(*span)),
             },
             Expr::Uninit { span } => HirExpr::Uninit {
                 span: *span,
-                ty: HirType::unknown(*span),
+                ty: self
+                    .inferred_ty(expr)
+                    .and_then(|g| self.hir_type_checked(g, *span))
+                    .unwrap_or(HirType::unknown(*span)),
             },
             Expr::Block(block) => {
                 let HirStmt::Block { body, span: _ } = self.lower_block(block) else {
@@ -753,7 +1136,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 *span,
             ),
             Expr::Attributed { expr, .. } => self.lower_expr(expr),
-            Expr::ComptimeBlock(block) => todo!(),
+            Expr::ComptimeBlock(_block) => todo!(),
         }
     }
 
@@ -761,7 +1144,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         if acc.member.is_empty() {
             return None;
         }
-        let dg = self.ctx.dep_graph.borrow();
+        let dg_borrow = self.ctx.dep_graph.borrow();
+        let dg = dg_borrow.get_graph();
         let module_idx = self
             .ctx
             .imported_modules
@@ -771,128 +1155,203 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             .or_else(|| dg.resolve_module_path(acc.path))?;
 
         // Not a facade re-export: leave the ModuleAccess callee alone.
-        if dg.resolve_reexport(module_idx, acc.member).is_none() {
+        if dg
+            .resolve_reexport(module_idx, acc.member)
+            .ok()
+            .flatten()
+            .is_none()
+        {
             return None;
         }
 
-        let real_idx = dg.canonical_member_module(module_idx, acc.member);
-        let mangled = dg.mangle_free_function(real_idx, acc.member, false, &self.ctx.context);
-        self.ctx.functions.borrow().get(&mangled).map(|f| f.name)
+        let real_idx = dg
+            .canonical_member_module(module_idx, acc.member)
+            .unwrap_or(module_idx);
+        let mangled = dg.mangle_free_function_id(real_idx, acc.member, false, &self.ctx.context);
+        self.ctx
+            .functions
+            .read()
+            .unwrap()
+            .get(&mangled)
+            .map(|f| f.name)
+    }
+
+    fn is_lambda_arg(expr: &Expr<'a, 'bump>) -> bool {
+        match expr {
+            Expr::Lambda { .. } => true,
+            Expr::Attributed { expr, .. } => Self::is_lambda_arg(expr),
+            _ => false,
+        }
     }
 
     pub(super) fn lower_expr_call(
         &self,
+        call: &Expr<'a, 'bump>,
         callee: &Expr<'a, 'bump>,
         arguments: &'bump [Expr<'a, 'bump>],
         span: SourceSpan<'a>,
         generic_args: &'bump [Type<'a, 'bump>],
     ) -> HirExpr<'a, 'bump> {
-        let mut lowered_callee = self.lower_expr(&*callee);
-        if let Some(value) = self.detect_interface_call(arguments, &lowered_callee) {
-            return value;
+        let inferred = self.callee_at(call);
+
+        if let Some(Callee::Variant {
+            adt,
+            variant,
+            args: targs,
+        }) = &inferred
+        {
+            if let Some((enum_name, vname)) = self.variant_parts(*adt, *variant) {
+                let vals: Vec<_> = arguments.iter().map(|a| self.lower_expr(a)).collect();
+                return HirExpr::EnumInit {
+                    enum_name,
+                    variant: vname,
+                    variant_span: callee.get_span(),
+                    type_args: self.hir_types(targs, span),
+                    args: self.ctx.bump.alloc_slice(&vals),
+                    span,
+                };
+            }
         }
 
-        if let HirExpr::Ident(func_name, ident_span) = &lowered_callee {
-            if !self.ctx.variable_types.borrow().contains_key(func_name) {
-                if let Some(func) = self.resolve_function(*func_name) {
-                    lowered_callee = HirExpr::Ident(func.name, *ident_span);
+        let known_free_fn = matches!(&inferred, Some(Callee::Func { func, container: None, .. }) if self.ctx.func_names.borrow().contains_key(func));
+        let direct = match (&inferred, callee) {
+            (
+                Some(Callee::Func {
+                    func,
+                    container: None,
+                    ..
+                }),
+                Expr::Ident { .. },
+            ) => self.ctx.func_names.borrow().get(func).copied(),
+            _ => None,
+        };
+        let mut lowered_callee = match direct {
+            Some(n) => HirExpr::Ident(n, callee.get_span()),
+            None => self.lower_expr(callee),
+        };
+        let resolved = direct.is_some();
+
+        if !resolved {
+            if !known_free_fn
+                && !matches!(
+                    inferred,
+                    Some(
+                        Callee::Func {
+                            container: Some(_),
+                            ..
+                        } | Callee::Value
+                    )
+                )
+            {
+                self.ctx
+                    .call_fallbacks
+                    .set(self.ctx.call_fallbacks.get() + 1);
+            }
+
+            let self_ty = match &inferred {
+                Some(Callee::Func {
+                    container: Some(c), ..
+                }) if matches!(c.container_kind, ContainerKind::Interface) => {
+                    self.hir_type_checked(c.receiver_ty, span)
                 }
-            }
-        }
-
-        if let HirExpr::ModuleAccess(acc) = &lowered_callee {
-            if let Some(name) = self.resolve_module_function(acc) {
-                lowered_callee = HirExpr::Ident(name, acc.span);
-            }
-        }
-
-        if let HirExpr::ModuleAccess(acc) = &lowered_callee {
-            if acc.member.is_empty() && acc.path.len() == 1 {
-                let name = acc.path[0];
-                let named_idx = self.ctx.named_imports.borrow().get(&name).copied();
-                if let Some(midx) = named_idx {
-                    let dg = self.ctx.dep_graph.borrow();
-                    let real_idx = dg.canonical_member_module(midx, name);
-                    let mangled = dg.mangle_free_function(real_idx, name, false, &self.ctx.context);
-                    if let Some(f) = self.ctx.functions.borrow().get(&mangled) {
-                        lowered_callee = HirExpr::Ident(f.name, acc.span);
-                    }
-                }
-            }
-        }
-
-        if let HirExpr::Ident(func_name, _) = &lowered_callee {
-            if let Some(func) = self.ctx.functions.borrow().get(func_name) {
-                if let InlineModifier::Inline = func.function_metadata.inline_modifier {
-                    if let Some(inlined) = self.try_inline_function(func, arguments) {
-                        return inlined;
-                    }
-                }
-            }
-        }
-
-        let param_types: Option<Vec<Option<HirType<'a, 'bump>>>> =
-            if let HirExpr::Ident(func_name, _) = &lowered_callee {
-                self.resolve_function(*func_name).map(|func| {
-                    func.params
-                        .map(|params| {
-                            params
-                                .iter()
-                                .filter_map(|p| match p {
-                                    ir::hir::HirParam::Normal { param_type, .. } => {
-                                        Some(Some(*param_type))
-                                    }
-                                    ir::hir::HirParam::This { .. } => None,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-            } else {
-                None
+                _ => None,
             };
 
-        let args_vec: Vec<HirExpr<'a, 'bump>> = arguments
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                match param_types
-                    .as_ref()
-                    .and_then(|pts| pts.get(i))
-                    .copied()
-                    .flatten()
+            let is_dyn = self_ty.map(|t| {
+                matches!(
+                    t.kind,
+                    HirTypeKind::DynInterface { .. } | HirTypeKind::Dyn { .. }
+                )
+            });
+
+            // Done because there's a difference between &dyn Show and T: Show
+            if is_dyn != Some(false) {
+                if let Some(value) = self.detect_interface_call(arguments, &lowered_callee, self_ty)
                 {
-                    Some(expected) => self.lower_expr_expected(a, expected),
-                    None => self.lower_expr(a),
+                    return value;
                 }
+            }
+
+            if let HirExpr::Ident(n, sp) = &lowered_callee {
+                if !self.ctx.variable_types.borrow().contains_key(n) {
+                    if let Some(f) = self.resolve_function(*n) {
+                        lowered_callee = HirExpr::Ident(f.name, *sp);
+                    }
+                }
+            }
+            if let HirExpr::ModuleAccess(acc) = &lowered_callee {
+                if acc.member.is_empty() && acc.path.len() == 1 {
+                    let name = acc.path[0];
+                    let module = self.ctx.named_imports.borrow().get(&name).copied();
+                    if let Some(m) = module {
+                        let found = {
+                            let db = self.ctx.dep_graph.borrow();
+                            let dg = db.get_graph();
+                            let real = dg.canonical_member_module(m, name).unwrap_or(m);
+                            let mangled =
+                                dg.mangle_free_function_id(real, name, false, &self.ctx.context);
+                            self.ctx
+                                .functions
+                                .read()
+                                .unwrap()
+                                .get(&mangled)
+                                .map(|f| f.name)
+                        };
+                        if let Some(n) = found {
+                            lowered_callee = HirExpr::Ident(n, acc.span);
+                        }
+                    }
+                }
+            }
+        }
+
+        let args_vec: Vec<_> = arguments.iter().map(|a| self.lower_expr(a)).collect();
+
+        let callee_name = match &lowered_callee {
+            HirExpr::Ident(n, _) => Some(*n),
+            _ => None,
+        };
+        let closure_generic = callee_name
+            .and_then(|n| self.ctx.functions.read().unwrap().get(&n).copied())
+            .and_then(|f| f.generics)
+            .is_some_and(|gs| {
+                gs.iter().any(|g| {
+                    g.constraints
+                        .iter()
+                        .any(|c| matches!(c.kind, HirTypeKind::Lambda { .. }))
+                })
+            });
+        let has_lambda_arg = arguments.iter().any(Self::is_lambda_arg);
+
+        let inferred_targs = match &inferred {
+            Some(Callee::Func {
+                generic_args, ..
+            }) if !has_lambda_arg && !closure_generic => self.hir_generic_args(generic_args, span),
+            _ => None,
+        };
+        let type_args = inferred_targs.or_else(|| {
+            (!generic_args.is_empty()).then(|| {
+                let v: Vec<_> = generic_args
+                    .iter()
+                    .map(|a| self.lower_type(a, span))
+                    .collect();
+                &*self.ctx.bump.alloc_slice(&v)
             })
-            .collect();
-        let args = self.ctx.bump.alloc_slice(&args_vec);
+        });
 
         HirExpr::Call {
             callee: self.ctx.bump.alloc_value(lowered_callee),
-            args,
+            args: self.ctx.bump.alloc_slice(&args_vec),
             span,
-            type_args: if generic_args.is_empty() {
-                None
-            } else {
-                Some(
-                    self.ctx.bump.alloc_slice(
-                        generic_args
-                            .iter()
-                            .map(|a| self.lower_type(a, span))
-                            .collect::<Vec<_>>()
-                            .as_slice(),
-                    ),
-                )
-            },
+            type_args,
         }
     }
 
     fn detect_interface_call(
         &self,
-        arguments: &'bump [Expr],
+        arguments: &'bump [Expr<'a, 'bump>],
         lowered_callee: &HirExpr<'a, 'bump>,
+        self_ty: Option<HirType<'a, 'bump>>,
     ) -> Option<HirExpr<'a, 'bump>> {
         let HirExpr::FieldAccess {
             object,
@@ -913,6 +1372,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             args,
             interface,
             span: *span,
+            self_ty,
         })
     }
 
@@ -921,7 +1381,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             HirExpr::Ident(var, _span) => {
                 if self.ctx.variable_types.borrow().get(var).is_some() {
                     Some(*var)
-                } else if self.ctx.structs.borrow().contains_key(var) {
+                } else if self.ctx.structs.read().unwrap().contains_key(var) {
                     Some(*var)
                 } else {
                     None
@@ -930,11 +1390,16 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             _ => None,
         }?;
 
-        let struct_interfaces = self.ctx.struct_interfaces.borrow();
-        let iface_names = struct_interfaces.get(&struct_name)?;
+        let iface_names = self
+            .ctx
+            .struct_interfaces
+            .read()
+            .unwrap()
+            .get(&struct_name)?
+            .clone();
 
-        for iface_name in iface_names {
-            let if_binding = self.ctx.interfaces.borrow();
+        let if_binding = self.ctx.interfaces.read().unwrap();
+        for iface_name in &iface_names {
             let Some(iface) = if_binding.get(iface_name) else {
                 continue;
             };
@@ -948,44 +1413,28 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         None
     }
 
-    pub fn resolve_function<'ctx>(
-        &'ctx self,
-        name: StrId,
-    ) -> Option<std::cell::Ref<'ctx, HirFunc<'a, 'bump>>> {
-        {
-            let funcs = self.ctx.functions.borrow();
-            if funcs.contains_key(&name) {
-                return Some(std::cell::Ref::map(funcs, |m| m.get(&name).unwrap()));
-            }
+    pub fn resolve_function(&self, name: StrId) -> Option<HirFunc<'a, 'bump>> {
+        if let Some(f) = self.ctx.functions.read().unwrap().get(&name) {
+            return Some(*f);
         }
 
         let mangled = self.mangle_function_name(self.ctx.module_idx, None, name);
-        {
-            let funcs = self.ctx.functions.borrow();
-            if funcs.contains_key(&mangled) {
-                return Some(std::cell::Ref::map(funcs, |m| m.get(&mangled).unwrap()));
-            }
+        if let Some(f) = self.ctx.functions.read().unwrap().get(&mangled) {
+            return Some(*f);
         }
 
         let imports = self.ctx.imported_modules.borrow();
 
         for module_idx in imports.values().copied() {
-            let real_idx = self
-                .ctx
-                .dep_graph
-                .borrow()
-                .canonical_member_module(module_idx, name);
-            let Some(pkg) = self.ctx.dep_graph.borrow().get_module_package(real_idx) else {
-                continue;
-            };
+            let dg_borrow = self.ctx.dep_graph.borrow();
+            let dg = dg_borrow.get_graph();
+            let real_idx = dg
+                .canonical_member_module(module_idx, name)
+                .unwrap_or(module_idx);
+            let mangled = dg.mangle_free_function_id(real_idx, name, false, &self.ctx.context);
 
-            let segments: Vec<StrId> = pkg.split("::").collect();
-
-            let mangled = build_module_scoped_name(&segments, name, None, self.ctx.context.clone());
-
-            let funcs = self.ctx.functions.borrow();
-            if funcs.contains_key(&mangled) {
-                return Some(std::cell::Ref::map(funcs, |m| m.get(&mangled).unwrap()));
+            if let Some(f) = self.ctx.functions.read().unwrap().get(&mangled) {
+                return Some(*f);
             }
         }
 
@@ -1088,7 +1537,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 if let Some(t) = self.ctx.variable_types.borrow().get(name).cloned() {
                     return t;
                 }
-                let konst = self.ctx.consts.borrow().get(name).copied();
+                let konst = self.ctx.consts.read().unwrap().get(name).copied();
                 match konst {
                     Some(v) => self.infer_type(&v),
                     None => HirType::unknown(*span),
@@ -1127,7 +1576,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 let Some(name) = name else {
                     return HirType::unknown(*span);
                 };
-                match self.ctx.functions.borrow().get(&name) {
+                match self.ctx.functions.read().unwrap().get(&name) {
                     Some(f) if f.generics.is_none() => {
                         f.return_type.unwrap_or(HirType::void(*span))
                     }
@@ -1145,7 +1594,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     return HirType::unknown(*span);
                 };
                 let (field_slice, unmangled_type): (&[HirType<'a, 'bump>], StrId) =
-                    if let Some(ty_struct) = self.ctx.structs.borrow().get(&n) {
+                    if let Some(ty_struct) = self.ctx.structs.read().unwrap().get(&n) {
                         let mut subs = ir::ir_hasher::FxHashMap::default();
                         if let (Some(generics), Some(targs)) = (ty_struct.generics, type_args) {
                             for (param, arg) in generics.iter().zip(targs.iter()) {
@@ -1200,7 +1649,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 args,
                 span,
             } => self.infer_intrinsic_type(*kind, type_args, args, *span),
-            HirExpr::Cast { target_type, .. } => *target_type,
+            HirExpr::Cast { target_type, .. } | HirExpr::Coerce { target_type, .. } => *target_type,
             HirExpr::Deref { expr, span, .. } => {
                 Self::pointee_of(self.infer_type(expr)).unwrap_or(HirType::unknown(*span))
             }
@@ -1209,6 +1658,24 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 match pointee.kind {
                     HirTypeKind::Array(inner, _) | HirTypeKind::Slice(inner) => *inner,
                     _ => HirType::unknown(pointee.span),
+                }
+            }
+            HirExpr::Ref {
+                expr,
+                ref_kind,
+                span,
+            } => {
+                let inner = self.infer_type(expr);
+                if matches!(inner.kind, HirTypeKind::Unknown) {
+                    return HirType::unknown(*span);
+                }
+                HirType {
+                    kind: HirTypeKind::Ref {
+                        inner: self.ctx.bump.alloc_value_immutable(inner),
+                        ref_kind: *ref_kind,
+                        provenance: None,
+                    },
+                    span: *span,
                 }
             }
 
@@ -1291,7 +1758,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             | AtomicFence => HirType::void(span),
 
             // allocator provenance / closure tables are needed for these
-            Own | FnPtr => HirType::void(span),
+            Own | FuncPtr => HirType::void(span),
         }
     }
 
@@ -1307,7 +1774,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             HirTypeKind::Struct { name, .. } => self
                 .ctx
                 .structs
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&name)
                 .and_then(|s| s.fields.iter().find(|f| f.name == field))
                 .map(|f| f.field_type)
@@ -1332,237 +1800,6 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
 
             _ => HirType::unknown(span),
         }
-    }
-
-    fn try_inline_function(
-        &self,
-        func: &HirFunc<'a, 'bump>,
-        arguments: &'bump [Expr],
-    ) -> Option<HirExpr<'a, 'bump>> {
-        let body = func.body?;
-
-        let mut param_map: HashMap<StrId, HirExpr<'a, 'bump>, FxHashBuilder> =
-            HashMap::with_hasher(FxHashBuilder);
-
-        if let Some(params) = func.params {
-            if params.len() != arguments.len() {
-                return None;
-            }
-
-            for (param, arg) in params.iter().zip(arguments.iter()) {
-                match param {
-                    ir::hir::HirParam::Normal { name, .. } => {
-                        let lowered_arg = self.lower_expr(arg);
-                        param_map.insert(*name, lowered_arg);
-                    }
-                    ir::hir::HirParam::This { .. } => {
-                        return None;
-                    }
-                }
-            }
-        }
-
-        let inlined_body = self.inline_stmt_as_expr(&body, &param_map)?;
-        Some(inlined_body)
-    }
-
-    fn inline_stmt_as_expr(
-        &self,
-        stmt: &HirStmt<'a, 'bump>,
-        param_map: &HashMap<StrId, HirExpr<'a, 'bump>, FxHashBuilder>,
-    ) -> Option<HirExpr<'a, 'bump>> {
-        match stmt {
-            HirStmt::Return(Some(expr), _span) => Some(self.substitute_expr(expr, param_map)),
-            HirStmt::Expr(expr) => Some(self.substitute_expr(expr, param_map)),
-            HirStmt::Block { body, span: _ } => {
-                if let Some(last_stmt) = body.last() {
-                    self.inline_stmt_as_expr(last_stmt, param_map)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn substitute_expr(
-        &self,
-        expr: &'a HirExpr<'a, 'bump>,
-        param_map: &HashMap<StrId, HirExpr<'a, 'bump>, FxHashBuilder>,
-    ) -> HirExpr<'a, 'bump> {
-        match expr {
-            HirExpr::Ident(name, _) => {
-                return param_map.get(name).copied().unwrap_or(*expr);
-            }
-            HirExpr::Number(_, _)
-            | HirExpr::String(_, _)
-            | HirExpr::Boolean(_, _)
-            | HirExpr::Decimal(_, _) => {
-                return *expr;
-            }
-            _ => {}
-        }
-
-        #[allow(dead_code)]
-        enum WorkItem<'a, 'bump> {
-            Process(&'a HirExpr<'a, 'bump>),
-            BuildBinary {
-                left: HirExpr<'a, 'bump>,
-                op: Operator,
-                right_expr: &'a HirExpr<'a, 'bump>,
-                span: SourceSpan<'a>,
-            },
-            BuildCall {
-                callee: HirExpr<'a, 'bump>,
-                args: &'bump [HirExpr<'a, 'bump>],
-                type_args: Option<&'bump [HirType<'a, 'bump>]>,
-                arg_idx: usize,
-                span: SourceSpan<'a>,
-            },
-            BuildComparison {
-                left: HirExpr<'a, 'bump>,
-                op: Operator,
-                right_expr: &'a HirExpr<'a, 'bump>,
-                span: SourceSpan<'a>,
-            },
-        }
-
-        let mut work_stack: Vec<WorkItem<'a, 'bump>> = vec![WorkItem::Process(expr)];
-        let mut result_stack: Vec<HirExpr<'a, 'bump>> = Vec::new();
-
-        while let Some(item) = work_stack.pop() {
-            match item {
-                WorkItem::Process(e) => match e {
-                    HirExpr::Ident(name, _) => {
-                        result_stack.push(param_map.get(name).copied().unwrap_or(*e));
-                    }
-                    HirExpr::Binary {
-                        left,
-                        op,
-                        right,
-                        span,
-                    } => {
-                        work_stack.push(WorkItem::BuildBinary {
-                            left: HirExpr::Number(0, *span),
-                            op: *op,
-                            right_expr: right,
-                            span: *span,
-                        });
-                        work_stack.push(WorkItem::Process(left));
-                    }
-                    HirExpr::Comparison {
-                        left,
-                        op,
-                        right,
-                        span,
-                    } => {
-                        work_stack.push(WorkItem::BuildComparison {
-                            left: HirExpr::Number(0, *span),
-                            op: *op,
-                            right_expr: right,
-                            span: *span,
-                        });
-                        work_stack.push(WorkItem::Process(left));
-                    }
-                    HirExpr::Call {
-                        callee,
-                        args,
-                        span,
-                        type_args,
-                    } => {
-                        work_stack.push(WorkItem::BuildCall {
-                            callee: HirExpr::Number(0, *span),
-                            args,
-                            arg_idx: 0,
-                            span: *span,
-                            type_args: *type_args,
-                        });
-                        work_stack.push(WorkItem::Process(callee));
-                    }
-                    HirExpr::FieldAccess {
-                        object,
-                        field,
-                        span,
-                    } => {
-                        work_stack.push(WorkItem::Process(object));
-                        let obj_result = result_stack.pop().unwrap_or(*e);
-                        result_stack.push(HirExpr::FieldAccess {
-                            object: self.ctx.bump.alloc_value(obj_result),
-                            field: *field,
-                            span: *span,
-                        });
-                    }
-                    HirExpr::Assignment {
-                        target,
-                        op,
-                        value,
-                        span,
-                    } => {
-                        let new_target = self.substitute_expr(target, param_map);
-                        let new_value = self.substitute_expr(value, param_map);
-                        result_stack.push(HirExpr::Assignment {
-                            target: self.ctx.bump.alloc_value(new_target),
-                            op: *op,
-                            value: self.ctx.bump.alloc_value(new_value),
-                            span: *span,
-                        });
-                    }
-                    _ => result_stack.push(*e),
-                },
-                WorkItem::BuildBinary {
-                    left: _,
-                    op,
-                    right_expr,
-                    span,
-                } => {
-                    let left_result = result_stack.pop().unwrap();
-                    let right_result = self.substitute_expr(right_expr, param_map);
-                    result_stack.push(HirExpr::Binary {
-                        left: self.ctx.bump.alloc_value(left_result),
-                        op,
-                        right: self.ctx.bump.alloc_value(right_result),
-                        span,
-                    });
-                }
-                WorkItem::BuildComparison {
-                    left: _,
-                    op,
-                    right_expr,
-                    span,
-                } => {
-                    let left_result = result_stack.pop().unwrap();
-                    let right_result = self.substitute_expr(right_expr, param_map);
-                    result_stack.push(HirExpr::Comparison {
-                        left: self.ctx.bump.alloc_value(left_result),
-                        op,
-                        right: self.ctx.bump.alloc_value(right_result),
-                        span,
-                    });
-                }
-                WorkItem::BuildCall {
-                    callee: _,
-                    args,
-                    arg_idx: _arg_idx,
-                    span,
-                    type_args,
-                } => {
-                    let callee_result = result_stack.pop().unwrap();
-                    let new_args_vec: Vec<HirExpr<'a, 'bump>> = args
-                        .iter()
-                        .map(|a| self.substitute_expr(a, param_map))
-                        .collect();
-                    let new_args = self.ctx.bump.alloc_slice(&new_args_vec);
-                    result_stack.push(HirExpr::Call {
-                        callee: self.ctx.bump.alloc_value(callee_result),
-                        args: new_args,
-                        span,
-                        type_args,
-                    });
-                }
-            }
-        }
-
-        result_stack.pop().unwrap_or(*expr)
     }
 
     pub(super) fn lower_pattern(&self, pattern: &Pattern<'a, 'bump>) -> HirPattern<'a, 'bump> {
@@ -1692,7 +1929,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     .map(|ty| self.lower_type(ty, span))
                     .collect();
 
-                if let Some(ty_struct) = self.ctx.structs.borrow().get(&resolved_name) {
+                if let Some(ty_struct) = self.ctx.structs.read().unwrap().get(&resolved_name) {
                     if let Some(declared) = ty_struct.generics {
                         if !Self::fill_default_type_args(
                             declared,
@@ -1743,7 +1980,16 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     };
                 }
 
-                if let Some(ty_iface) = self.ctx.interfaces.borrow().get(&resolved_name) {
+                let ty_iface_opt = {
+                    let interfaces = self.ctx.interfaces.read().unwrap();
+                    interfaces.get(&resolved_name).cloned().or_else(|| {
+                        interfaces
+                            .values()
+                            .find(|iface| iface.unmangled_name == *name || iface.name == *name)
+                            .cloned()
+                    })
+                };
+                if let Some(ty_iface) = ty_iface_opt {
                     if let Some(declared) = ty_iface.generics {
                         if !Self::fill_default_type_args(
                             declared,
@@ -1764,7 +2010,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     let type_args_slice = self.ctx.bump.alloc_slice(&lowered_type_args);
                     return HirType {
                         kind: HirTypeKind::DynInterface {
-                            name: resolved_name,
+                            name: ty_iface.name,
                             unmangled_name: *name,
                             type_args: type_args_slice,
                         },
@@ -1772,7 +2018,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     };
                 }
 
-                if let Some(ty_enum) = self.ctx.enums.borrow().get(&resolved_name) {
+                if let Some(ty_enum) = self.ctx.enums.read().unwrap().get(&resolved_name) {
                     if let Some(declared) = ty_enum.generics {
                         if !Self::fill_default_type_args(
                             declared,
@@ -1838,7 +2084,14 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     };
                 }
 
-                if let Some(alias) = self.ctx.type_aliases.borrow().get(&resolved_name).copied() {
+                if let Some(alias) = self
+                    .ctx
+                    .type_aliases
+                    .read()
+                    .unwrap()
+                    .get(&resolved_name)
+                    .copied()
+                {
                     if self
                         .ctx
                         .alias_resolution_stack
@@ -2011,7 +2264,9 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                     self.ctx
                         .bump
                         .alloc_value_immutable(self.lower_type(inner, span)),
-                    self.ctx.bump.alloc_value_immutable(self.lower_expr(length)),
+                    self.ctx
+                        .bump
+                        .alloc_value_immutable(self.without_body(|| self.lower_expr(length))),
                 ),
                 span,
             },
@@ -2168,16 +2423,25 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
 
     pub(crate) fn lower_field_init(
         &self,
-        a: FieldInit<'a, 'bump>,
-        expected_ty: Option<HirType<'a, 'bump>>,
+        a: &FieldInit<'a, 'bump>,
+        expected: Option<HirType<'a, 'bump>>,
     ) -> HirFieldInit<'a, 'bump> {
+        let mut value = self.lower_expr(&a.value);
+        if let Some(t) = expected {
+            value = match value {
+                HirExpr::Undefined { span, ty } if matches!(ty.kind, HirTypeKind::Unknown) => {
+                    HirExpr::Undefined { span, ty: t }
+                }
+                HirExpr::Uninit { span, ty } if matches!(ty.kind, HirTypeKind::Unknown) => {
+                    HirExpr::Uninit { span, ty: t }
+                }
+                other => other,
+            };
+        }
         HirFieldInit {
             name: a.name,
             name_span: a.name_span,
-            value: match expected_ty {
-                Some(ty) => self.lower_expr_expected(&a.value, ty),
-                None => self.lower_expr(&a.value),
-            },
+            value,
         }
     }
 
@@ -2188,10 +2452,24 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
     ) -> Option<HirType<'a, 'bump>> {
         self.ctx
             .structs
-            .borrow()
+            .read()
+            .unwrap()
             .get(&struct_name)
             .and_then(|s| s.fields.iter().find(|f| f.name == field_name))
             .map(|f| f.field_type)
+    }
+
+    pub(super) fn hir_type_checked(
+        &self,
+        g: GraphType<'bump>,
+        span: SourceSpan<'a>,
+    ) -> Option<HirType<'a, 'bump>> {
+        if g.has_error() {
+            return None;
+        }
+        let t = self.hir_type_of(g, span);
+        // Lambda is fine as a plain type here; only generic arguments reject it
+        shape_ok_allow_fn(&t).then_some(t)
     }
 
     fn enum_variant_field_type(
@@ -2202,7 +2480,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
     ) -> Option<HirType<'a, 'bump>> {
         self.ctx
             .enums
-            .borrow()
+            .read()
+            .unwrap()
             .get(&enum_name)
             .and_then(|e| e.variants.iter().find(|v| v.name == variant_name))
             .and_then(|v| v.fields.iter().find(|f| f.name == field_name))
@@ -2229,7 +2508,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             if let Some(declared) = self
                 .ctx
                 .structs
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&target_key)
                 .and_then(|s| s.generics)
             {
@@ -2245,7 +2525,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
     pub(crate) fn fill_default_type_args(
         declared: &[ir::hir::HirGeneric<'a, 'bump>],
         type_args: &mut Vec<HirType<'a, 'bump>>,
-        bump: &'bump GrowableBump,
+        bump: &'bump GrowableAtomicBump<'bump>,
     ) -> bool {
         if type_args.len() >= declared.len() {
             return true;
@@ -2272,7 +2552,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         if member.is_empty() {
             return None;
         }
-        let dg = self.ctx.dep_graph.borrow();
+        let dg_borrow = self.ctx.dep_graph.borrow();
+        let dg = dg_borrow.get_graph();
         let module_idx = self
             .ctx
             .imported_modules
@@ -2282,7 +2563,8 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
             .or_else(|| dg.resolve_module_path(path))?;
         self.ctx
             .module_consts
-            .borrow()
+            .read()
+            .unwrap()
             .get(&(module_idx, member))
             .copied()
     }
@@ -2291,7 +2573,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
 fn substitute_alias_generics<'a, 'bump>(
     ty: &HirType<'a, 'bump>,
     subs: &ir::ir_hasher::HashMap<StrId, HirType<'a, 'bump>>,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> HirType<'a, 'bump> {
     match ty.kind {
         HirTypeKind::Generic(name) => subs.get(&name).copied().unwrap_or(*ty),
@@ -2493,7 +2775,7 @@ fn substitute_alias_generics<'a, 'bump>(
 fn substitute_alias_fields<'a, 'bump>(
     fields: &[hir::HirField<'a, 'bump>],
     subs: &ir::ir_hasher::HashMap<StrId, HirType<'a, 'bump>>,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> &'bump [hir::HirField<'a, 'bump>] {
     let new: Vec<_> = fields
         .iter()
@@ -2507,7 +2789,7 @@ fn substitute_alias_fields<'a, 'bump>(
 
 fn strip_decl_spans<'a, 'bump>(
     ty: HirType<'a, 'bump>,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> HirType<'a, 'bump> {
     let strip = |args: &'bump [HirType<'a, 'bump>]| -> &'bump [HirType<'a, 'bump>] {
         let v: Vec<_> = args.iter().map(|a| strip_decl_spans(*a, bump)).collect();
@@ -2553,7 +2835,10 @@ fn strip_decl_spans<'a, 'bump>(
     }
 }
 
-fn strip_spans<'a, 'bump>(ty: HirType<'a, 'bump>, bump: &'bump GrowableBump) -> HirType<'a, 'bump> {
+fn strip_spans<'a, 'bump>(
+    ty: HirType<'a, 'bump>,
+    bump: &'bump GrowableAtomicBump<'bump>,
+) -> HirType<'a, 'bump> {
     use HirTypeKind as K;
     let list = |ts: &[HirType<'a, 'bump>]| -> &'bump [HirType<'a, 'bump>] {
         let v: Vec<_> = ts.iter().map(|t| strip_spans(*t, bump)).collect();
@@ -2658,7 +2943,7 @@ fn strip_spans<'a, 'bump>(ty: HirType<'a, 'bump>, bump: &'bump GrowableBump) -> 
 
 fn strip_fields<'a, 'bump>(
     fields: &[hir::HirField<'a, 'bump>],
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> &'bump [hir::HirField<'a, 'bump>] {
     let new: Vec<_> = fields
         .iter()

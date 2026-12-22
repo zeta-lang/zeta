@@ -1,11 +1,11 @@
-use ir::hir::{HirEnumVariant, HirField, HirType, HirTypeKind, StrId};
+use ir::hir::{HirEnumVariant, HirExpr, HirField, HirType, HirTypeKind, StrId};
 use ir::ir_hasher::HashMap;
-use zetaruntime::bump::GrowableBump;
+use zetaruntime::arena::GrowableAtomicBump;
 
 pub fn substitute_type<'a, 'subs, 'bump>(
     ty: &HirType<'a, 'bump>,
     subs: &'subs HashMap<StrId, HirType<'a, 'bump>>,
-    bump: &'bump GrowableBump,
+    bump: &'bump GrowableAtomicBump<'bump>,
 ) -> HirType<'a, 'bump> {
     match &ty.kind {
         HirTypeKind::Generic(name) => subs.get(name).copied().unwrap_or(*ty),
@@ -157,13 +157,51 @@ pub fn substitute_type<'a, 'subs, 'bump>(
                 ty.span,
             )
         }
-        HirTypeKind::Array(inner, len) => HirType::new(
-            HirTypeKind::Array(
-                bump.alloc_value_immutable(substitute_type(inner, subs, bump)),
-                *len,
-            ),
-            ty.span,
-        ),
+        HirTypeKind::Array(inner, len) => {
+            let new_len: &HirExpr<'a, 'bump> = match len {
+                HirExpr::Ident(n, sp) => match subs.get(n).map(|t| t.kind) {
+                    // a const argument travels as `[k]void`
+                    Some(HirTypeKind::Array(_, HirExpr::Number(k, _))) => {
+                        bump.alloc_value_immutable(HirExpr::Number(*k, *sp))
+                    }
+                    _ => *len,
+                },
+                _ => *len,
+            };
+            HirType::new(
+                HirTypeKind::Array(
+                    bump.alloc_value_immutable(substitute_type(inner, subs, bump)),
+                    new_len,
+                ),
+                ty.span,
+            )
+        }
+        HirTypeKind::AnonStruct { fields } => {
+            let new_fields = substitute_fields(fields, subs, bump);
+            HirType::new(
+                HirTypeKind::AnonStruct {
+                    fields: bump.alloc_slice(&new_fields),
+                },
+                ty.span,
+            )
+        }
+        HirTypeKind::AnonEnum { variants } => {
+            let new_variants: Vec<HirEnumVariant<'a, 'bump>> = variants
+                .iter()
+                .map(|v| HirEnumVariant {
+                    name: v.name,
+                    fields: bump.alloc_slice(&substitute_fields(v.fields, subs, bump)),
+                    span: v.span,
+                })
+                .collect();
+            HirType::new(
+                HirTypeKind::AnonEnum {
+                    variants: bump.alloc_slice(&new_variants),
+                },
+                ty.span,
+            )
+        }
+
         HirTypeKind::Nullable(inner) => HirType::new(
             HirTypeKind::Nullable(bump.alloc_value_immutable(substitute_type(inner, subs, bump))),
             ty.span,
@@ -196,4 +234,18 @@ pub fn substitute_type<'a, 'subs, 'bump>(
         }
         _ => *ty,
     }
+}
+
+fn substitute_fields<'a, 'subs, 'bump>(
+    fields: &[HirField<'a, 'bump>],
+    subs: &'subs HashMap<StrId, HirType<'a, 'bump>>,
+    bump: &'bump GrowableAtomicBump<'bump>,
+) -> Vec<HirField<'a, 'bump>> {
+    fields
+        .iter()
+        .map(|f| HirField {
+            field_type: substitute_type(&f.field_type, subs, bump),
+            ..*f
+        })
+        .collect()
 }

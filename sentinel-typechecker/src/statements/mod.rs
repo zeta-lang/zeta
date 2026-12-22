@@ -8,7 +8,6 @@ use ir::{
 use crate::{
     TypeChecker,
     initialization::{InitNode, InitStatus},
-    naming::type_to_string,
     type_checker::Occurrence,
 };
 
@@ -21,7 +20,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             .context
             .dep_graph
             .borrow()
-            .resolve_module_path(&path.path)
+            .get_graph()
+            .resolve_module_path(path.path)
             .is_none()
         {
             let path_str = path
@@ -46,7 +46,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             .context
             .dep_graph
             .borrow()
-            .resolve_module_path(&path.path)
+            .get_graph()
+            .resolve_module_path(path.path)
             .is_none()
         {
             let path_str = path
@@ -79,9 +80,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         &mut self,
         const_stmt: &&ir::hir::ConstStmt<'a, 'bump>,
     ) -> Option<HirType<'a, 'bump>> {
-        let value_type = self.check_expr(&const_stmt.value);
-        let result = self.types_compatible(&const_stmt.ty, &value_type);
-        self.recover(result, ());
         if self.context.get_variable(const_stmt.name).is_some() {
             self.record(TypeErrorKind::VariableAlreadyExists {
                 var_name: const_stmt.name.to_string(),
@@ -104,10 +102,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         if let Some(e) = expr {
             let expr_type = self.check_expr(e);
             self.check_and_record_value_use(e, &expr_type);
-            if let Some(expected_return) = self.context.current_return_type {
-                let result = self.types_compatible(&expected_return, &expr_type);
-                self.recover(result, ());
-            }
         }
         Some(HirType::never(span))
     }
@@ -225,10 +219,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         if self.fn_body_ptr == Some(body.as_ptr() as usize)
             && !body.is_empty()
             && !matches!(&value, Some(t) if matches!(t.kind, HirTypeKind::Never))
+            && let Some(f) = self.current_func
         {
-            if let Some(f) = self.current_func {
-                self.check_ensures_at_fallthrough(&f);
-            }
+            self.check_ensures_at_fallthrough(&f);
         }
 
         let promoted: Vec<(Bound, Bound, bool)> = if promote_facts {
@@ -277,7 +270,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
 
         if let Some(cond) = condition {
-            self.check_if_condition(*cond);
+            self.check_if_condition(cond);
         }
 
         self.kill_facts_about_mutables();
@@ -310,7 +303,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         cond: &&HirExpr<'a, 'bump>,
         body: &&HirStmt<'a, 'bump>,
     ) -> Option<HirType<'a, 'bump>> {
-        self.check_if_condition(*cond);
+        self.check_if_condition(cond);
 
         self.kill_facts_about_mutables();
         self.context.enter_loop();
@@ -383,19 +376,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             self.check_and_record_value_use(e, &expr_type);
             let dangling = self.check_no_dangling_pointer(e);
             self.recover(dangling, ());
-            if let Some(expected_return) = expected_return {
-                self.recover(self.types_compatible(&expected_return, &expr_type), ());
-            }
 
             self.suppress_init_read = prev_suppress;
-        } else if let Some(expected_return) = self.context.current_return_type {
-            if expected_return.kind != HirTypeKind::Void {
-                self.record(TypeErrorKind::InvalidReturnType {
-                    expected: type_to_string(&expected_return, &self.context.string_pool)
-                        .to_string(),
-                    found: "void".to_string(),
-                });
-            }
         }
         Some(HirType::never(span))
     }
@@ -442,10 +424,10 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             self.record_type_occurrences(ty);
         }
 
-        if let Some((r, p)) = self.static_field_path(value) {
-            if self.is_non_null(r, &p) {
-                self.mark_non_null(*name, &[]);
-            }
+        if let Some((r, p)) = self.static_field_path(value)
+            && self.is_non_null(r, &p)
+        {
+            self.mark_non_null(*name, &[]);
         }
 
         if !is_wildcard && self.context.variables.contains_key(name) {
@@ -473,11 +455,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             self.check_and_record_value_use(value, &value_type);
         }
 
-        let result = self.types_compatible(ty, &value_type);
-        self.recover(result, ());
-
         if self.expr_is_dangling(value) {
-            self.context.mark_dangling(name.clone());
+            self.context.mark_dangling(name);
         }
 
         let symbol_id = self.mint_symbol_id();
@@ -491,7 +470,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.occurrences.push(Occurrence {
             span: *span,
             name: *name,
-            hir_name: *name,
+            mangled_name: *name,
             ty: *ty,
             module_idx: self.context.current_module_idx,
             symbol: symbol_id,
@@ -517,14 +496,12 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         if matches!(
             ty.kind,
             HirTypeKind::SafePointer { .. } | HirTypeKind::UnsafePointer { .. }
-        ) {
-            if let Some(place) = self.resolve_place(value) {
-                if let Some(&(base, ref offset)) = self.borrow_checker.pointee_of(place) {
-                    let declared = *self.borrow_checker.local_place(*name).unwrap();
-                    self.borrow_checker
-                        .record_pointee(declared, base, offset.clone());
-                }
-            }
+        ) && let Some(place) = self.resolve_place(value)
+            && let Some(&(base, ref offset)) = self.borrow_checker.pointee_of(place)
+        {
+            let declared = *self.borrow_checker.local_place(*name).unwrap();
+            self.borrow_checker
+                .record_pointee(declared, base, offset.clone());
         }
 
         if let Some(loan_ids) = self.closure_loans.remove(&Self::expr_key(value)) {
@@ -562,7 +539,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     continue;
                 }
 
-                self.call_loans.remove(&key);
+                self.call_loans.remove(key);
                 self.loan_owners.insert(*id, *name);
 
                 if let Some(loan) = self.borrow_checker.loan(*id) {

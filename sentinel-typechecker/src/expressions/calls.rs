@@ -4,7 +4,10 @@ use ir::{
     ast::{FuncSafety, MutabilityState},
     borrow_checker::{BorrowKind, LoanId, ReadTemplate, RefTemplate},
     errors::type_error::{TypeCheckResult, TypeErrorKind},
-    hir::{HirExpr, HirFunc, HirParam, HirType, HirTypeKind, RefKind, StrId, ThisPassingKind},
+    hir::{
+        HirCoercionKind, HirExpr, HirFunc, HirParam, HirType, HirTypeKind, RefKind, StrId,
+        ThisPassingKind,
+    },
     ir_hasher::FxHashMap,
     span::SourceSpan,
 };
@@ -25,6 +28,51 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             ThisPassingKind::RefAlias => BorrowKind::Alias,
             _ if requires_mut => BorrowKind::Mutable,
             _ => BorrowKind::Shared,
+        }
+    }
+
+    fn unwrap_receiver_place<'e>(expr: &'e HirExpr<'a, 'bump>) -> &'e HirExpr<'a, 'bump> {
+        match expr {
+            HirExpr::Ref { expr, .. }
+            | HirExpr::Coerce {
+                expr,
+                kind: HirCoercionKind::AutoPtr,
+                ..
+            } => expr,
+            _ => expr,
+        }
+    }
+
+    fn check_method_receiver_expr(&mut self, object: &HirExpr<'a, 'bump>) -> HirType<'a, 'bump> {
+        match object {
+            HirExpr::Ref {
+                expr: inner,
+                ref_kind,
+                span,
+            } => {
+                let writes = matches!(ref_kind, RefKind::Unique | RefKind::Alias);
+                let slice_target = writes && matches!(**inner, HirExpr::Slice { .. });
+                if slice_target {
+                    self.skip_slice_init_check = true;
+                }
+                let ty = self.check_ref_expr(inner, *ref_kind, *span, false);
+                self.skip_slice_init_check = false;
+                if writes {
+                    let root = match &**inner {
+                        HirExpr::Ident(n, _) => Some(*n),
+                        other => self.static_field_path(other).map(|(r, _)| r),
+                    };
+                    if let Some(r) = root {
+                        self.note_written_behind_back(r);
+                    }
+                    self.optimistically_mark_mut_target_init(inner);
+                    if slice_target {
+                        self.optimistically_mark_mut_slice_init(inner);
+                    }
+                }
+                ty
+            }
+            _ => self.check_expr(object),
         }
     }
 
@@ -79,7 +127,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             false
         };
 
-        let alias_module_idx: Option<usize> = if access.path.len() == 1 {
+        let alias_module_idx: Option<ir::graph_ids::ModuleId> = if access.path.len() == 1 {
             self.imports_by_module
                 .get(&self.context.current_module_idx)
                 .and_then(|imp| {
@@ -92,34 +140,29 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             None
         };
 
-        let (resolved_module_idx, assoc_type_name): (Option<usize>, Option<StrId>) =
-            if let Some(midx) = alias_module_idx {
-                if is_named_import {
-                    (Some(midx), Some(access.path[0]))
-                } else {
-                    (Some(midx), None)
-                }
+        let (resolved_module_idx, assoc_type_name): (
+            Option<ir::graph_ids::ModuleId>,
+            Option<StrId>,
+        ) = if let Some(midx) = alias_module_idx {
+            if is_named_import {
+                (Some(midx), Some(access.path[0]))
             } else {
-                match self
-                    .context
-                    .dep_graph
-                    .borrow()
-                    .resolve_module_path(access.path)
-                {
-                    Some(midx) => (Some(midx), None),
-                    None => match access.path.split_last() {
-                        Some((&type_seg, module_path)) => {
-                            let midx = self
-                                .context
-                                .dep_graph
-                                .borrow()
-                                .resolve_module_path(module_path);
-                            (midx, midx.map(|_| type_seg))
-                        }
-                        None => (None, None),
-                    },
-                }
-            };
+                (Some(midx), None)
+            }
+        } else {
+            let db = self.context.dep_graph.borrow();
+            let dg = db.get_graph();
+            match dg.resolve_module_path(access.path) {
+                Some(midx) => (Some(midx), None),
+                None => match access.path.split_last() {
+                    Some((&type_seg, module_path)) => {
+                        let midx = dg.resolve_module_path(module_path);
+                        (midx, midx.map(|_| type_seg))
+                    }
+                    None => (None, None),
+                },
+            }
+        };
 
         if let Some(midx) = resolved_module_idx {
             let konst = self
@@ -150,14 +193,14 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         let free_func = resolved_module_idx
             .and_then(|midx| self.context.get_module_function(midx, &member_name));
 
-        let mangled_type_name: Option<StrId> = assoc_type_name.and_then(|_| {
+        let mangled_type_name: Option<StrId> = assoc_type_name.and_then(|t| {
             let midx = resolved_module_idx?;
-            let pkg = self.context.dep_graph.borrow().get_module_package(midx)?;
-            let mangled = self.context.dep_graph.borrow().mangle_type_name(
-                midx,
-                pkg,
-                &self.context.string_pool,
-            );
+            let mangled = self
+                .context
+                .dep_graph
+                .borrow()
+                .get_graph()
+                .mangle_type_name_id(midx, t, &self.context.string_pool);
             Some(mangled)
         });
 
@@ -183,14 +226,17 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     .context
                     .dep_graph
                     .borrow()
+                    .get_graph()
                     .find_function_by_name_anywhere(access.member);
                 if candidate_modules.is_empty() {
                     self.record(TypeErrorKind::UndefinedFunction(qualified_name));
                 } else {
+                    let db = self.context.dep_graph.borrow();
+                    let dg = db.get_graph();
                     let suggestion_paths: Vec<String> = candidate_modules
                         .iter()
-                        .filter_map(|&midx| {
-                            self.context.dep_graph.borrow().get_module_package(midx)
+                        .filter_map(|fref| {
+                            dg.get_module_package(fref.sig.module, &self.context.string_pool)
                         })
                         .map(|pkg| pkg.to_string())
                         .collect();
@@ -245,7 +291,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 self.occurrences.push(Occurrence {
                     span: *span,
                     name: self.this_id,
-                    hir_name: self.this_id,
+                    mangled_name: self.this_id,
                     ty,
                     module_idx: self.context.current_module_idx,
                     symbol: symbol_id,
@@ -294,10 +340,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 },
             ) = (param, arg)
             {
-                let arg_type = self.check_ref_expr(expr, *ref_kind, *span, false);
-                if let Some(pt) = param_type {
-                    self.recover(self.types_compatible(&pt, &arg_type), ());
-                }
+                let _ = self.check_ref_expr(expr, *ref_kind, *span, false);
                 if matches!(ref_kind, RefKind::Unique | RefKind::Alias) {
                     self.optimistically_mark_mut_target_init(expr);
                 }
@@ -319,16 +362,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                             i,
                             is_extern_no_body,
                         );
-                    let arg_type = self.check_ref_expr_deferring_init(
+                    let _ = self.check_ref_expr_deferring_init(
                         expr,
                         *ref_kind,
                         *span,
                         false,
                         ignores_init,
                     );
-                    if let Some(pt) = param_type {
-                        self.recover(self.types_compatible(&pt, &arg_type), ());
-                    }
                     if matches!(ref_kind, RefKind::Unique | RefKind::Alias) {
                         self.optimistically_mark_mut_target_init(expr);
                     }
@@ -341,9 +381,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         None => self.check_expr(arg),
                     };
                     self.check_and_record_value_use(arg, &arg_type);
-                    if let Some(pt) = param_type {
-                        self.recover(self.types_compatible(&pt, &arg_type), ());
-                    }
                 }
                 continue;
             }
@@ -383,11 +420,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     .copied()
                     .unwrap_or(false);
 
-                let arg_type =
-                    self.check_ref_expr_deferring_init(expr, *rk, *span, true, accepts_uninit);
-                if let Some(pt) = param_type {
-                    self.recover(self.types_compatible(&pt, &arg_type), ());
-                }
+                let _ = self.check_ref_expr_deferring_init(expr, *rk, *span, true, accepts_uninit);
                 if proven_written {
                     self.optimistically_mark_mut_target_init(expr);
                 }
@@ -401,9 +434,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
             let arg_type = self.check_arg_expr(arg, param_type.as_ref(), callee.as_ref());
             self.check_and_record_value_use(arg, &arg_type);
-            if let Some(pt) = param_type {
-                self.recover(self.types_compatible(&pt, &arg_type), ());
-            }
 
             if let HirExpr::Ref { expr, .. } = arg {
                 if let Some(place) = self.resolve_place(expr) {
@@ -482,7 +512,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 return HirType::synthetic(HirTypeKind::Unknown);
             }
         };
-        let _ = self.check_expr(object);
+        let _ = self.check_method_receiver_expr(object);
 
         let iface_name = interface.to_string();
         let Some(iface) = self.context.get_interface(&iface_name) else {
@@ -520,10 +550,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     None => self.check_expr(arg),
                 };
                 self.check_and_record_value_use(arg, &arg_type);
-                if let Some(param_type) = param.get_type() {
-                    let result = self.types_compatible(&param_type, &arg_type);
-                    self.recover(result, ());
-                }
             }
         }
 
@@ -618,8 +644,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     });
                 }
                 for (a, pt) in args.iter().zip(params.iter()) {
-                    let at = self.check_expr_expected(a, pt);
-                    self.recover(self.types_compatible(pt, &at), ());
+                    let _ = self.check_expr_expected(a, pt);
                 }
                 return *return_type;
             }
@@ -645,7 +670,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                             for (arg, pt) in args.iter().zip(params.iter()) {
                                 let arg_type = self.check_expr_expected(arg, pt);
                                 self.check_and_record_value_use(arg, &arg_type);
-                                self.recover(self.types_compatible(pt, &arg_type), ());
                             }
                             if !self.return_type_may_alias(return_type) {
                                 self.end_new_ref_arg_loans(args, &loans_before);
@@ -720,11 +744,12 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 if let HirExpr::Ident(tname, t_usage_span) = &**object {
                     if self.context.get_variable(tname).is_none() {
                         let midx = self.context.current_module_idx;
-                        let mangled = self.context.dep_graph.borrow().mangle_type_name(
-                            midx,
-                            *tname,
-                            &self.context.string_pool,
-                        );
+                        let mangled = self
+                            .context
+                            .dep_graph
+                            .borrow()
+                            .get_graph()
+                            .mangle_type_name_id(midx, *tname, &self.context.string_pool);
                         for key in [mangled, *tname] {
                             if let Some(func) = self.context.get_method(key, field).copied() {
                                 // Enums/builtins have no struct def; only record the type occurrence for structs.
@@ -790,8 +815,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 if skip_recv_init {
                     self.suppress_init_read = true;
                 }
-                let obj_type = self.check_expr(object);
+                let obj_type = self.check_method_receiver_expr(object);
                 self.suppress_init_read = prev_si;
+                let recv_place = Self::unwrap_receiver_place(object);
                 let stripped = Self::strip_ref(&obj_type);
 
                 if let Some(elem) = match stripped.kind {
@@ -800,7 +826,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 } {
                     let name = field.as_str();
                     if SLICE_PRIMITIVES.contains(&name) {
-                        return self.check_slice_primitive_call(object, elem, name, args);
+                        return self.check_slice_primitive_call(recv_place, elem, name, args);
                     }
                 }
 
@@ -851,7 +877,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                                 self.occurrences.push(Occurrence {
                                     span: *span,
                                     name: *field,
-                                    hir_name: *field,
+                                    mangled_name: *field,
                                     ty: field_ty,
                                     module_idx: self.context.current_module_idx,
                                     symbol: SymbolId::Field {
@@ -869,7 +895,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                                 for (arg, pt) in args.iter().zip(params.iter()) {
                                     let arg_type = self.check_expr_expected(arg, pt);
                                     self.check_and_record_value_use(arg, &arg_type);
-                                    self.recover(self.types_compatible(pt, &arg_type), ());
                                 }
                                 return *return_type;
                             }
@@ -893,7 +918,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
                 if let Some(iface_name) = interface_name {
                     let method_name = field.to_string();
-                    let iface = match self.context.get_interface(&iface_name) {
+                    let iface = match self.context.get_interface(&iface_name).or_else(|| {
+                        self.context
+                            .interfaces
+                            .values()
+                            .find(|i| i.name.as_str() == iface_name)
+                            .copied()
+                    }) {
                         Some(i) => i,
                         None => {
                             self.record(TypeErrorKind::UndefinedType(iface_name));
@@ -946,16 +977,16 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                             };
                             if requires_mut {
                                 self.recover(
-                                    self.check_receiver_is_mutable(object, field.as_str()),
+                                    self.check_receiver_is_mutable(recv_place, field.as_str()),
                                     (),
                                 );
                             }
-                            self.check_receiver_ref_kind(object, kind, field.as_str());
+                            self.check_receiver_ref_kind(recv_place, kind, field.as_str());
 
                             if let (ThisPassingKind::MultiPlace, Some(accesses)) =
                                 (kind, multi_place)
                             {
-                                let loans = self.register_multi_place_loans(object, accesses);
+                                let loans = self.register_multi_place_loans(recv_place, accesses);
                                 for loan in loans {
                                     self.borrow_checker.end_loan_now(loan);
                                 }
@@ -963,10 +994,10 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                                 kind,
                                 ThisPassingKind::Move | ThisPassingKind::MoveMut
                             ) {
-                                self.check_and_record_value_use(object, &obj_type);
-                            } else if let Some(place) = self.resolve_place(object) {
+                                self.check_and_record_value_use(recv_place, &obj_type);
+                            } else if let Some(place) = self.resolve_place(recv_place) {
                                 let borrow_kind = Self::receiver_borrow_kind(kind, requires_mut);
-                                self.check_borrow_use(object, place, borrow_kind);
+                                self.check_borrow_use(recv_place, place, borrow_kind);
                             }
                         }
                         for (arg, param) in args.iter().zip(params.iter().skip(1)) {
@@ -982,10 +1013,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                                 None => self.check_expr(arg),
                             };
                             self.check_and_record_value_use(arg, &arg_type);
-                            if let Some(pt) = &pt {
-                                let result = self.types_compatible(pt, &arg_type);
-                                self.recover(result, ());
-                            }
                         }
                     }
 
@@ -1006,11 +1033,15 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     match self.resolve_callable_method(stripped, &field.to_string()) {
                         Some(found) => found,
                         None => {
-                            self.record(TypeErrorKind::Generic(format!(
-                                "no method `{}` on `{}`",
-                                field,
-                                type_to_string(&obj_type, &self.context.string_pool)
-                            )));
+                            // The graph owns method resolution and its errors. We can't see the
+                            // receiver mode here, so assume a borrow: it never moves the receiver.
+                            if let Some(place) = self.resolve_place(recv_place) {
+                                self.check_borrow_use_shell(recv_place, place, BorrowKind::Shared);
+                            }
+                            for arg in args.iter() {
+                                let t = self.check_expr(arg);
+                                self.check_and_record_value_use(arg, &t);
+                            }
                             return HirType::synthetic(HirTypeKind::Unknown);
                         }
                     };
@@ -1018,7 +1049,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 self.check_unsafe_call(&func, &call_style);
                 self.check_call_visibility(&func, "method", &call_style);
                 self.check_alias_receiver_invalidation(
-                    object,
+                    recv_place,
                     struct_name_id,
                     &func,
                     field.as_str(),
@@ -1089,24 +1120,24 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         };
                         if requires_mut {
                             self.recover(
-                                self.check_receiver_is_mutable(object, field.as_str()),
+                                self.check_receiver_is_mutable(recv_place, field.as_str()),
                                 (),
                             );
                         }
 
-                        self.check_receiver_ref_kind(object, kind, field.as_str());
+                        self.check_receiver_ref_kind(recv_place, kind, field.as_str());
 
                         if let (ThisPassingKind::MultiPlace, Some(accesses)) = (kind, multi_place) {
                             receiver_multi_place_loans =
-                                self.register_multi_place_loans(object, accesses);
+                                self.register_multi_place_loans(recv_place, accesses);
                         } else {
                             let has_precise_template =
                                 matches!(template, Some(RefTemplate::Path { .. }));
 
                             if matches!(kind, ThisPassingKind::Move | ThisPassingKind::MoveMut) {
-                                self.check_and_record_value_use(object, &obj_type);
+                                self.check_and_record_value_use(recv_place, &obj_type);
                             } else if !has_precise_template {
-                                if let Some(place) = self.resolve_place(object) {
+                                if let Some(place) = self.resolve_place(recv_place) {
                                     let borrow_kind =
                                         Self::receiver_borrow_kind(kind, requires_mut);
 
@@ -1116,9 +1147,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                                     // through `let state: &mut T = ..; state.m()` looked like a
                                     // competing access to the very loan `state` holds.
                                     if !requires_mut && !self.return_type_may_alias(&ret_ty) {
-                                        self.check_borrow_use_shell(object, place, borrow_kind);
+                                        self.check_borrow_use_shell(recv_place, place, borrow_kind);
                                     } else {
-                                        self.check_borrow_use(object, place, borrow_kind);
+                                        self.check_borrow_use(recv_place, place, borrow_kind);
                                     }
                                 }
                             }
@@ -1156,8 +1187,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     self.register_call_ensures(expr, &func, args);
                     self.apply_callee_concurrency(&func, args);
 
-                    let loan =
-                        self.finalize_call_loans(Some(object), args, arg_loans, &ret_ty, template);
+                    let loan = self.finalize_call_loans(
+                        Some(recv_place),
+                        args,
+                        arg_loans,
+                        &ret_ty,
+                        template,
+                    );
 
                     if let Some(loan_id) = loan {
                         let key = Self::expr_key(expr);
@@ -1175,7 +1211,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         self.borrow_checker.end_loan_now(l);
                     }
 
-                    self.apply_call_invalidations(object, struct_name_id, &func);
+                    self.apply_call_invalidations(recv_place, struct_name_id, &func);
                 }
 
                 ret_ty
@@ -1193,7 +1229,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     false
                 };
 
-                let alias_module_idx: Option<usize> = if access.path.len() == 1 {
+                let alias_module_idx: Option<ir::graph_ids::ModuleId> = if access.path.len() == 1 {
                     self.imports_by_module
                         .get(&self.context.current_module_idx)
                         .and_then(|imp| {
@@ -1206,34 +1242,29 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                     None
                 };
 
-                let (resolved_module_idx, assoc_type_name): (Option<usize>, Option<StrId>) =
-                    if let Some(midx) = alias_module_idx {
-                        if is_named_import {
-                            (Some(midx), Some(access.path[0]))
-                        } else {
-                            (Some(midx), None)
-                        }
+                let (resolved_module_idx, assoc_type_name): (
+                    Option<ir::graph_ids::ModuleId>,
+                    Option<StrId>,
+                ) = if let Some(midx) = alias_module_idx {
+                    if is_named_import {
+                        (Some(midx), Some(access.path[0]))
                     } else {
-                        match self
-                            .context
-                            .dep_graph
-                            .borrow()
-                            .resolve_module_path(access.path)
-                        {
-                            Some(midx) => (Some(midx), None),
-                            None => match access.path.split_last() {
-                                Some((&type_seg, module_path)) => {
-                                    let midx = self
-                                        .context
-                                        .dep_graph
-                                        .borrow()
-                                        .resolve_module_path(module_path);
-                                    (midx, midx.map(|_| type_seg))
-                                }
-                                None => (None, None),
-                            },
-                        }
-                    };
+                        (Some(midx), None)
+                    }
+                } else {
+                    let db = self.context.dep_graph.borrow();
+                    let dg = db.get_graph();
+                    match dg.resolve_module_path(access.path) {
+                        Some(midx) => (Some(midx), None),
+                        None => match access.path.split_last() {
+                            Some((&type_seg, module_path)) => {
+                                let midx = dg.resolve_module_path(module_path);
+                                (midx, midx.map(|_| type_seg))
+                            }
+                            None => (None, None),
+                        },
+                    }
+                };
 
                 let free_func = resolved_module_idx
                     .and_then(|midx| self.context.get_module_function(midx, &member_name));
@@ -1244,7 +1275,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         self.context
                             .dep_graph
                             .borrow()
-                            .mangle_type_name(midx, t, &self.context.string_pool)
+                            .get_graph()
+                            .mangle_type_name_id(midx, t, &self.context.string_pool)
                             .to_string(),
                     )
                 });
@@ -1266,14 +1298,20 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                             .context
                             .dep_graph
                             .borrow()
+                            .get_graph()
                             .find_function_by_name_anywhere(access.member);
                         if candidate_modules.is_empty() {
                             self.record(TypeErrorKind::UndefinedFunction(qualified_name));
                         } else {
+                            let db = self.context.dep_graph.borrow();
+                            let dg = db.get_graph();
                             let suggestion_paths: Vec<String> = candidate_modules
                                 .iter()
-                                .filter_map(|&midx| {
-                                    self.context.dep_graph.borrow().get_module_package(midx)
+                                .filter_map(|fref| {
+                                    dg.get_module_package(
+                                        fref.sig.module,
+                                        &self.context.string_pool,
+                                    )
                                 })
                                 .map(|pkg| pkg.to_string())
                                 .collect();
@@ -1389,7 +1427,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         expr: &HirExpr<'a, 'bump>,
         func: HirFunc<'a, 'bump>,
         display_name: &str,
-        span: SourceSpan<'a>,
+        _span: SourceSpan<'a>,
         args: &&[HirExpr<'a, 'bump>],
         type_args: Option<&[HirType<'a, 'bump>]>,
         expected: Option<&HirType<'a, 'bump>>,
@@ -1476,9 +1514,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             let ret_ty = func
                 .return_type
                 .unwrap_or(HirType::synthetic(HirTypeKind::Void));
-            if type_args.is_none() {
-                self.check_generics_inferred(&func, &substitutions, display_name, span);
-            }
             return if substitutions.is_empty() {
                 ret_ty
             } else {
@@ -1527,9 +1562,6 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         self.apply_callee_concurrency(&func, args);
 
         substitutions.extend(std::mem::take(&mut self.closure_generic_subs));
-        if type_args.is_none() {
-            self.check_generics_inferred(&func, &substitutions, display_name, span);
-        }
         let ret_ty = if substitutions.is_empty() {
             ret_ty
         } else {
@@ -1569,15 +1601,13 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             "write_uninit_all" => (1, true),
             _ => (1, false),
         };
+
         if args.len() != expected_args {
-            self.record(TypeErrorKind::InvalidFunctionCall {
-                expected_args,
-                found_args: args.len(),
-            });
-            for a in args {
-                self.check_expr(a);
-            }
             return ret;
+        }
+
+        for a in args {
+            self.check_expr(a);
         }
 
         if needs_mut {
@@ -1594,37 +1624,14 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
         match method {
             "write_uninit" => {
-                let t = self.check_expr_expected(&args[0], &HirType::synthetic(HirTypeKind::Usize));
-                if !self.is_integer(&t) {
-                    self.record(TypeErrorKind::Generic(format!(
-                        "index must be an integer, found `{}`",
-                        type_to_string(&t, &self.context.string_pool)
-                    )));
-                }
+                let _ = self.check_expr_expected(&args[0], &HirType::synthetic(HirTypeKind::Usize));
                 let val_ty = self.check_expr_expected(&args[1], &elem);
                 self.check_and_record_value_use(&args[1], &val_ty);
-                self.recover(self.types_compatible(&elem, &val_ty), ());
             }
             "get_unchecked" => {
-                let t = self.check_expr_expected(&args[0], &HirType::synthetic(HirTypeKind::Usize));
-                if !self.is_integer(&t) {
-                    self.record(TypeErrorKind::Generic(format!(
-                        "index must be an integer, found `{}`",
-                        type_to_string(&t, &self.context.string_pool)
-                    )));
-                }
+                let _ = self.check_expr_expected(&args[0], &HirType::synthetic(HirTypeKind::Usize));
             }
             "write_uninit_all" => {
-                let src_ty = self.check_expr(&args[0]);
-                match Self::strip_ref(&src_ty).kind {
-                    HirTypeKind::Slice(e) | HirTypeKind::Array(e, _) => {
-                        self.recover(self.types_compatible(&elem, e), ());
-                    }
-                    _ => self.record(TypeErrorKind::Generic(format!(
-                        "`write_uninit_all` expects a slice or array source, found `{}`",
-                        type_to_string(&src_ty, &self.context.string_pool)
-                    ))),
-                }
                 if let Some(p) = self.resolve_place(&args[0]) {
                     self.check_borrow_use(&args[0], p, BorrowKind::Shared);
                 }
@@ -1652,7 +1659,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                         .context
                         .dep_graph
                         .borrow()
-                        .canonical_member_module(target, unmangled);
+                        .get_graph()
+                        .canonical_member_module(target, unmangled)
+                        .unwrap_or(target);
                     for m in [target, real] {
                         if self
                             .functions_by_module
@@ -1665,7 +1674,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 }
             }
 
-            let candidates: Vec<usize> = imports
+            let candidates: Vec<ir::graph_ids::ModuleId> = imports
                 .wildcard
                 .iter()
                 .copied()
@@ -1680,9 +1689,11 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 return;
             }
             if candidates.len() > 1 {
+                let db = self.context.dep_graph.borrow();
+                let dg = db.get_graph();
                 let candidate_pkgs: Vec<String> = candidates
                     .iter()
-                    .filter_map(|&m| self.context.dep_graph.borrow().get_module_package(m))
+                    .filter_map(|&m| dg.get_module_package(m, &self.context.string_pool))
                     .map(|p| p.to_string())
                     .collect();
                 self.record(TypeErrorKind::Generic(format!(
@@ -1707,11 +1718,19 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             .context
             .dep_graph
             .borrow()
+            .get_graph()
             .resolve_module_path(path_segments)
         else {
             return;
         };
-        if target == current {
+        if target == current
+            || self
+                .context
+                .dep_graph
+                .borrow()
+                .get_graph()
+                .can_access(current, target)
+        {
             return;
         }
 
@@ -1737,22 +1756,34 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         ty: &HirType<'a, 'bump>,
         method_name: &str,
     ) -> Option<(StrId, String, HirFunc<'a, 'bump>)> {
+        let stripped = Self::strip_ref(ty);
+        let try_id = |id: StrId| -> Option<(StrId, String, HirFunc<'a, 'bump>)> {
+            self.context
+                .get_method(id, method_name)
+                .map(|f| (id, id.to_string(), *f))
+        };
+
         let try_name = |n: String| -> Option<(StrId, String, HirFunc<'a, 'bump>)> {
             let id = StrId(self.context.string_pool.intern(&n));
             self.context
                 .get_method(&n, method_name)
                 .map(|f| (id, n, *f))
+                .or_else(|| try_id(id))
         };
 
-        match &ty.kind {
+        match &stripped.kind {
             HirTypeKind::Struct { name, .. } => {
+                if let Some(hit) = try_id(*name) {
+                    return Some(hit);
+                }
                 let struct_name_str = name.to_string();
                 if let Some(hit) = try_name(struct_name_str.clone()) {
                     return Some(hit);
                 }
                 self.resolve_default_interface_method(*name, &struct_name_str, method_name)
             }
-            HirTypeKind::Enum { name, .. } => try_name(name.to_string()),
+            HirTypeKind::Enum { name, .. } => try_id(*name).or_else(|| try_name(name.to_string())),
+            HirTypeKind::Generic(g) => self.resolve_generic_bound_method(*g, method_name),
             HirTypeKind::Slice(elem) | HirTypeKind::Array(elem, _) => {
                 if let Some(elem_name) = self.builtin_element_name(elem) {
                     if let Some(hit) = try_name(format!("slice_{}", elem_name)) {
@@ -1761,8 +1792,49 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 }
                 try_name("slice".to_string())
             }
-            _ => try_name(self.builtin_element_name(ty)?),
+            _ => try_name(self.builtin_element_name(stripped)?),
         }
+    }
+
+    pub fn resolve_generic_bound_method(
+        &self,
+        param: StrId,
+        method_name: &str,
+    ) -> Option<(StrId, String, HirFunc<'a, 'bump>)> {
+        let bounds = self.generic_bounds.get(&param)?;
+
+        for bound in bounds {
+            let iface = self
+                .context
+                .get_interface(bound.as_str())
+                .or_else(|| {
+                    self.context
+                        .known_type(bound.as_str())
+                        .and_then(|known_id| self.context.get_interface(known_id))
+                })
+                .or_else(|| {
+                    self.context
+                        .interfaces
+                        .values()
+                        .find(|i| i.unmangled_name.as_str() == bound || i.name.as_str() == bound)
+                        .copied()
+                });
+
+            let Some(iface) = iface else {
+                continue;
+            };
+            let Some(methods) = iface.methods else {
+                continue;
+            };
+
+            if let Some(m) = methods.iter().find(|m| {
+                m.unmangled_name.as_str() == method_name || m.name.as_str() == method_name
+            }) {
+                return Some((iface.name, iface.unmangled_name.to_string(), *m));
+            }
+        }
+
+        None
     }
 
     pub fn resolve_default_interface_method(
@@ -1771,18 +1843,39 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         struct_name_str: &str,
         method_name: &str,
     ) -> Option<(StrId, String, HirFunc<'a, 'bump>)> {
-        let interfaces = self.context.struct_interfaces.get(struct_name_str)?;
-        for iface_name in interfaces {
-            let Some(iface) = self.context.get_interface(iface_name) else {
+        let interfaces = self
+            .context
+            .struct_interfaces
+            .get(struct_name)
+            .or_else(|| self.context.struct_interfaces.get(struct_name_str))?;
+
+        for iface_id in interfaces {
+            let iface = self
+                .context
+                .get_interface(iface_id)
+                .or_else(|| {
+                    self.context
+                        .known_type(iface_id.as_str())
+                        .and_then(|known_id| self.context.get_interface(known_id))
+                })
+                .or_else(|| {
+                    self.context
+                        .interfaces
+                        .values()
+                        .find(|i| i.unmangled_name == iface_id || i.name == iface_id)
+                        .copied()
+                });
+
+            let Some(iface) = iface else {
                 continue;
             };
             let Some(methods) = iface.methods else {
                 continue;
             };
-            if let Some(m) = methods
-                .iter()
-                .find(|m| m.unmangled_name.as_str() == method_name && m.body.is_some())
-            {
+            if let Some(m) = methods.iter().find(|m| {
+                m.body.is_some()
+                    && (m.unmangled_name.as_str() == method_name || m.name.as_str() == method_name)
+            }) {
                 return Some((struct_name, struct_name_str.to_string(), *m));
             }
         }
@@ -1822,25 +1915,22 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             return Ok(());
         };
 
-        if !self.context.is_mutable(&root_name) {
-            let through_ref = self
-                .context
-                .get_variable(&root_name)
-                .is_some_and(|(_, ty)| {
-                    matches!(
-                        ty.kind,
-                        HirTypeKind::Ref {
-                            ref_kind: RefKind::Unique | RefKind::Alias,
-                            ..
-                        } | HirTypeKind::SafePointer {
-                            mutability_state: MutabilityState::Mut,
-                            ..
-                        } | HirTypeKind::UnsafePointer {
-                            mutability_state: MutabilityState::Mut,
-                            ..
-                        }
-                    )
-                });
+        if !self.context.is_mutable(root_name) {
+            let through_ref = self.context.get_variable(root_name).is_some_and(|(_, ty)| {
+                matches!(
+                    ty.kind,
+                    HirTypeKind::Ref {
+                        ref_kind: RefKind::Unique | RefKind::Alias,
+                        ..
+                    } | HirTypeKind::SafePointer {
+                        mutability_state: MutabilityState::Mut,
+                        ..
+                    } | HirTypeKind::UnsafePointer {
+                        mutability_state: MutabilityState::Mut,
+                        ..
+                    }
+                )
+            });
 
             if through_ref {
                 return Ok(());
@@ -1855,30 +1945,21 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         Ok(())
     }
 
-    pub fn check_generics_inferred(
-        &mut self,
-        func: &HirFunc<'a, 'bump>,
-        subs: &FxHashMap<StrId, HirType<'a, 'bump>>,
-        display_name: &str,
-        span: SourceSpan<'a>,
-    ) {
-        let Some(generics) = func.generics else {
-            return;
-        };
-        let unresolved = generics.iter().any(|g| {
-            !subs.contains_key(&g.name)
-                && !g
-                    .constraints
-                    .iter()
-                    .any(|c| matches!(c.kind, HirTypeKind::Lambda { .. }))
-        });
-        if unresolved {
-            self.set_span(span);
-            self.record(TypeErrorKind::Generic(format!(
-                "generic function `{}` requires explicit type arguments, e.g. `{}<Type>(...)`",
-                display_name, display_name
-            )));
+    /// The interface key a bound written as `name` refers to, however it is spelled.
+    fn resolve_bound_interface(&self, name: &str) -> Option<String> {
+        if let Some(key) = self.resolve_interface_key(name) {
+            return Some(key);
         }
+        if let Some(id) = self.context.known_type(name) {
+            if self.context.get_interface(id).is_some() {
+                return Some(id.to_string());
+            }
+        }
+        self.context
+            .interfaces
+            .values()
+            .find(|i| i.unmangled_name.as_str() == name || i.name.as_str() == name)
+            .map(|i| i.name.to_string())
     }
 
     fn resolve_interface_key(&self, name: &str) -> Option<String> {
@@ -1898,7 +1979,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 .context
                 .dep_graph
                 .borrow()
-                .mangle_type_name(m, id, &self.context.string_pool)
+                .get_graph()
+                .mangle_type_name_id(m, id, &self.context.string_pool)
                 .to_string();
             if self.context.get_interface(&key).is_some() {
                 return Some(key);
@@ -1909,12 +1991,19 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
 
     fn generic_bound_with_method(&self, g: StrId, method: &str) -> Option<String> {
         for name in self.generic_bounds.get(&g)? {
-            let Some(key) = self.resolve_interface_key(name) else {
+            let Some(key) = self.resolve_bound_interface(name) else {
                 continue;
             };
             let declares = self
                 .context
                 .get_interface(&key)
+                .or_else(|| {
+                    self.context
+                        .interfaces
+                        .values()
+                        .find(|i| i.name.as_str() == key)
+                        .copied()
+                })
                 .and_then(|i| i.methods)
                 .is_some_and(|ms| ms.iter().any(|m| m.unmangled_name.as_str() == method));
             if declares {
@@ -1961,10 +2050,7 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
             return false;
         }
 
-        let arg_type = self.check_ref_expr_deferring_init(expr, *rk, *span, true, true);
-        if let Some(pt) = param.get_type() {
-            self.recover(self.types_compatible(&pt, &arg_type), ());
-        }
+        let _ = self.check_ref_expr_deferring_init(expr, *rk, *span, true, true);
         self.optimistically_mark_mut_target_init(expr);
         if let Some(place) = self.resolve_place(expr) {
             if let Some(&loan_id) = self.borrow_checker.loan_for_place(place) {
@@ -1984,7 +2070,8 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
         }
         let cur = self.context.current_module_idx;
         let (decl, owner) = {
-            let dg = self.context.dep_graph.borrow();
+            let db = self.context.dep_graph.borrow();
+            let dg = db.get_graph();
             let module = acc
                 .path
                 .last()
@@ -2003,7 +2090,9 @@ impl<'a, 'bump> TypeChecker<'a, 'bump> {
                 .copied()
                 .map(|d| (d, module));
             direct.or_else(|| {
-                let real = dg.canonical_member_module(module, acc.member);
+                let real = dg
+                    .canonical_member_module(module, acc.member)
+                    .unwrap_or(module);
                 self.module_consts
                     .get(&real)?
                     .get(&acc.member)

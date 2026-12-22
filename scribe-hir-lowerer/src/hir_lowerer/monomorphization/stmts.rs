@@ -172,11 +172,11 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let Some((&last, module_path)) = acc.path.split_last() else {
             return false;
         };
-        if self.ctx.structs.borrow().contains_key(&last) {
+        if self.ctx.structs.read().unwrap().contains_key(&last) {
             return false;
         }
         let resolved = self.ctx.resolve_type_path_name(module_path, last, acc.span);
-        if self.ctx.structs.borrow().contains_key(&resolved) {
+        if self.ctx.structs.read().unwrap().contains_key(&resolved) {
             return false;
         }
         self.ctx.imported_modules.borrow().contains_key(&last)
@@ -184,6 +184,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
                 .ctx
                 .dep_graph
                 .borrow()
+                .get_graph()
                 .resolve_module_path(acc.path)
                 .is_some()
     }
@@ -222,7 +223,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let expected_targs: &[HirType<'a, 'bump>] = if declared_targs.is_empty() {
             match self
                 .instantiated_struct_origins
-                .borrow()
+                .read()
+                .unwrap()
                 .get(&expected_name)
             {
                 Some((_, targs)) => {
@@ -249,14 +251,14 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             )
         });
 
-        let target_key = if self.ctx.structs.borrow().contains_key(&struct_name) {
+        let target_key = if self.ctx.structs.read().unwrap().contains_key(&struct_name) {
             struct_name
         } else {
             let resolved = self
                 .ctx
                 .resolve_type_path_name(module_path, struct_name, *span);
-            if !self.ctx.structs.borrow().contains_key(&resolved) {
-                if self.functions.borrow().contains_key(&resolved) {
+            if !self.ctx.structs.read().unwrap().contains_key(&resolved) {
+                if self.functions.read().unwrap().contains_key(&resolved) {
                     return None;
                 }
                 panic!(
@@ -269,7 +271,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
             resolved
         };
 
-        let struct_methods_binding = self.ctx.struct_methods.borrow();
+        let struct_methods_binding = self.ctx.struct_methods.read().unwrap();
         let method_map = struct_methods_binding.get(&target_key).unwrap_or_else(|| {
         panic!(
             "[try_monomorphize_assoc_call] no methods registered for struct key `{}` \
@@ -294,7 +296,7 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         });
         drop(struct_methods_binding);
 
-        let functions_binding = self.functions.borrow();
+        let functions_binding = self.functions.read().unwrap();
         let base_func = functions_binding
             .get(&base_method_name)
             .unwrap_or_else(|| {
@@ -310,7 +312,8 @@ impl<'a, 'bump, 'ctx> Monomorphizer<'a, 'bump, 'ctx> {
         let struct_generics = self
             .ctx
             .structs
-            .borrow()
+            .read()
+            .unwrap()
             .get(&target_key)
             .unwrap_or_else(|| {
                 panic!(
