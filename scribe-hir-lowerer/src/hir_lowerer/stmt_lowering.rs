@@ -1,5 +1,5 @@
 use super::context::HirLowerer;
-use ir::ast::{self, Block, ElseBranch, ErrorHandlerPattern, LetStmt, MatchArm, Stmt, Type};
+use ir::ast::{self, Block, ElseIfBranch, ErrorHandlerPattern, LetStmt, MatchArm, Stmt, Type};
 use ir::hir::{
     HirErrorHandlerBranch, HirErrorHandlerPattern, HirExpr, HirMatchArm, HirStmt, HirTypeKind,
     StrId,
@@ -265,9 +265,9 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         }
     }
 
-    fn lower_else_branch(&self, branch: ElseBranch<'a, '_>) -> HirStmt<'a, 'bump> {
+    fn lower_else_branch(&self, branch: ElseIfBranch<'a, '_>) -> HirStmt<'a, 'bump> {
         match branch {
-            ElseBranch::Else(else_block) => {
+            ElseIfBranch::Else(else_block) => {
                 let body_vec: Vec<HirStmt<'a, 'bump>> = else_block
                     .into_iter()
                     .map(|s| self.lower_stmt(*s))
@@ -279,7 +279,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 }
             }
 
-            ElseBranch::If(else_if) => self.lower_stmt(Stmt::If(else_if)),
+            ElseIfBranch::If(else_if) => self.lower_stmt(Stmt::If(else_if)),
         }
     }
 

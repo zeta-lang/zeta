@@ -110,6 +110,7 @@ where
                 self.parse_static_let_stmt(visibility)
             }
             TokenKind::If => self.parse_if_stmt(),
+            TokenKind::When => self.parse_when_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::For => self.parse_for_stmt(),
             TokenKind::Return => self.parse_return_stmt(),

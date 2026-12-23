@@ -1443,7 +1443,13 @@ where
                 "{object}[{start}{}{end}]",
                 if *inclusive { ".." } else { "..<" }
             ),
-            HirExpr::ComptimeBlock { body, span } => todo!(),
+            HirExpr::ComptimeBlock { body, .. } => {
+                if body.is_empty() {
+                    f.write_str("comptime {}")
+                } else {
+                    f.write_str("comptime { ... }")
+                }
+            }
         }
     }
 }

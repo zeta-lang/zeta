@@ -406,6 +406,7 @@ pub enum TokenKind {
     Uninit,
     Move,
     Manual,
+    When,
 
     // ===== Types =====
     U8,
@@ -583,6 +584,7 @@ impl fmt::Display for TokenKind {
             Void => "void",
             Func => "func",
             Dyn => "dyn",
+            When => "when",
 
             U8 => "u8",
             U16 => "u16",

@@ -5,7 +5,7 @@
 //! or `continue`, and `void` otherwise. In [`Position::Statement`] nothing is
 //! merged: `if c { v.len() } else { v.push(1) }` is fine as a statement.
 
-use ir::ast::{self, DeferAction, ElseBranch, ErrorHandlerPattern, ForKind, Stmt};
+use ir::ast::{self, DeferAction, ElseIfBranch, ErrorHandlerPattern, ForKind, Stmt};
 
 use crate::graph_type::GraphPrimitive;
 use crate::infer::{GraphTypeId, Head, View};
@@ -245,8 +245,8 @@ impl<'e, 'a, 'bump, E: ProgramBodyQueries<'a, 'bump>> BodyInfer<'e, 'a, 'bump, E
         }
 
         let (else_ty, else_span) = match else_branch {
-            ElseBranch::Else(b) => (self.check_block(b, pos, result), b.span),
-            ElseBranch::If(nested) => (self.check_if(nested, pos, result), nested.span),
+            ElseIfBranch::Else(b) => (self.check_block(b, pos, result), b.span),
+            ElseIfBranch::If(nested) => (self.check_if(nested, pos, result), nested.span),
         };
         let else_completes = self.merge_branch(else_span, pos, result, else_ty);
         let else_state = std::mem::replace(&mut self.non_null_state, before);
@@ -405,8 +405,8 @@ impl<'e, 'a, 'bump, E: ProgramBodyQueries<'a, 'bump>> BodyInfer<'e, 'a, 'bump, E
 
     fn element_type(&mut self, iterable: &'a GraphExpr<'a>, ty: GraphTypeId) -> GraphTypeId {
         let ty = self.peel_refs(ty);
-        let range_items =
-            [LangItem::Range, LangItem::RangeInclusive].map(|item| self.body_queries.get_lang_item(item));
+        let range_items = [LangItem::Range, LangItem::RangeInclusive]
+            .map(|item| self.body_queries.get_lang_item(item));
         match self.infer_context.view(ty) {
             Some(View::Adt { def, args }) if range_items.contains(&Some(def)) => {
                 args.first().copied().unwrap_or_else(|| self.error_ty())

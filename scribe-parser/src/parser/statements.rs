@@ -1,8 +1,8 @@
 use crate::parser::descent_parser::DescentParser;
 use ir::ast::{
-    Block, DeferAction, DeferStmt, ElseBranch, Expr, ForKind, ForStmt, IfStmt, ImportStmt,
-    InternalExprStmt, LetStmt, MatchStmt, ModuleDecl, PackageStmt, Pattern, PatternKind,
-    ReturnStmt, Stmt, Type, UnsafeBlock, Visibility, WhileStmt,
+    Block, DeferAction, DeferStmt, ElseIfBranch, ElseWhenBranch, Expr, ForKind, ForStmt, IfStmt,
+    ImportStmt, InternalExprStmt, LetStmt, MatchStmt, ModuleDecl, PackageStmt, Pattern,
+    PatternKind, ReturnStmt, Stmt, Type, UnsafeBlock, Visibility, WhenStmt, WhileStmt,
 };
 use ir::errors::error::{DiagnosticError, ParseErrorKind};
 use ir::hir::StrId;
@@ -146,6 +146,42 @@ where
         Ok(Stmt::Let(self.bump.alloc_value_immutable(let_stmt)))
     }
 
+    pub fn parse_when_stmt(&mut self) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
+        let token = self.cursor.expect(TokenKind::When)?;
+        self.cursor.expect(TokenKind::LParen)?;
+        let condition = self.parse_expr(0)?;
+        self.cursor.expect(TokenKind::RParen)?;
+
+        let then_branch = self.parse_block()?;
+
+        let else_branch = if self.cursor.consume(TokenKind::Else) {
+            if self.cursor.peek() == TokenKind::When {
+                let inner_when = self.parse_when_stmt()?;
+                match inner_when {
+                    Stmt::When(when_stmt) => Some(
+                        self.bump
+                            .alloc_value_immutable(ElseWhenBranch::When(when_stmt)),
+                    ),
+                    _ => unreachable!(),
+                }
+            } else {
+                let else_block = self.parse_block()?;
+                Some(self.bump.alloc_value_immutable(ElseWhenBranch::Else(
+                    self.bump.alloc_value_immutable(else_block),
+                )))
+            }
+        } else {
+            None
+        };
+
+        Ok(Stmt::When(self.bump.alloc_value_immutable(WhenStmt {
+            condition: self.bump.alloc_value_immutable(condition),
+            then_branch: self.bump.alloc_value_immutable(then_branch),
+            else_branch,
+            span: token.span,
+        })))
+    }
+
     pub fn parse_if_stmt(&mut self) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
         let token = self.cursor.expect(TokenKind::If)?;
         self.cursor.expect(TokenKind::LParen)?;
@@ -159,13 +195,13 @@ where
                 let inner_if = self.parse_if_stmt()?;
                 match inner_if {
                     Stmt::If(if_stmt) => {
-                        Some(self.bump.alloc_value_immutable(ElseBranch::If(if_stmt)))
+                        Some(self.bump.alloc_value_immutable(ElseIfBranch::If(if_stmt)))
                     }
                     _ => unreachable!(),
                 }
             } else {
                 let else_block = self.parse_block()?;
-                Some(self.bump.alloc_value_immutable(ElseBranch::Else(
+                Some(self.bump.alloc_value_immutable(ElseIfBranch::Else(
                     self.bump.alloc_value_immutable(else_block),
                 )))
             }
@@ -173,14 +209,12 @@ where
             None
         };
 
-        let if_stmt = IfStmt {
+        Ok(Stmt::If(self.bump.alloc_value_immutable(IfStmt {
             condition: self.bump.alloc_value_immutable(condition),
             then_branch: self.bump.alloc_value_immutable(then_branch),
             else_branch,
             span: token.span,
-        };
-
-        Ok(Stmt::If(self.bump.alloc_value_immutable(if_stmt)))
+        })))
     }
 
     pub fn parse_break_stmt(&mut self) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {

@@ -340,7 +340,7 @@ impl Ast {
         let if_stmt = leak(ir::ast::IfStmt {
             condition: leak(cond),
             then_branch,
-            else_branch: Some(leak(ir::ast::ElseBranch::Else(else_block))),
+            else_branch: Some(leak(ir::ast::ElseIfBranch::Else(else_block))),
             span: self.span(),
         });
         Expr::If {

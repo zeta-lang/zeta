@@ -6,7 +6,7 @@ use std::{
 
 use ir::{
     ast::{
-        self, AstExecutionMode, Block, ConstStmt, DeferAction, ElseBranch, EnumDecl,
+        self, AstExecutionMode, Block, ConstStmt, DeferAction, ElseIfBranch, EnumDecl,
         ErrorHandlerPattern, Expr, ExternModifier, ForKind, FuncDecl, IfStmt, ImplDecl,
         InterfaceDecl, LetStmt, MatchStmt, Pattern, PatternKind, Stmt, StructDecl, Type,
         TypeAliasDecl, TypeKind,
@@ -1345,8 +1345,8 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
         self.walk_expr(stmt.condition, edge_kind);
         self.walk_block(stmt.then_branch, edge_kind);
         match stmt.else_branch {
-            Some(ElseBranch::If(nested)) => self.walk_if(nested, edge_kind),
-            Some(ElseBranch::Else(block)) => self.walk_block(block, edge_kind),
+            Some(ElseIfBranch::If(nested)) => self.walk_if(nested, edge_kind),
+            Some(ElseIfBranch::Else(block)) => self.walk_block(block, edge_kind),
             None => {}
         }
     }

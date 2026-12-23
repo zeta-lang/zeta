@@ -208,8 +208,8 @@ impl<'a> Numberer<'a> {
         self.expr(s.condition);
         self.block(s.then_branch);
         match s.else_branch {
-            Some(ElseBranch::If(i)) => self.if_stmt(i),
-            Some(ElseBranch::Else(b)) => self.block(b),
+            Some(ElseIfBranch::If(i)) => self.if_stmt(i),
+            Some(ElseIfBranch::Else(b)) => self.block(b),
             None => {}
         }
     }

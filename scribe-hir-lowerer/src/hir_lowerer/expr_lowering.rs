@@ -1145,7 +1145,6 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 *span,
             ),
             Expr::Attributed { expr, .. } => self.lower_expr(expr),
-            Expr::ComptimeBlock(_block) => todo!(),
         }
     }
 
@@ -1333,9 +1332,9 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
         let has_lambda_arg = arguments.iter().any(Self::is_lambda_arg);
 
         let inferred_targs = match &inferred {
-            Some(Callee::Func {
-                generic_args, ..
-            }) if !has_lambda_arg && !closure_generic => self.hir_generic_args(generic_args, span),
+            Some(Callee::Func { generic_args, .. }) if !has_lambda_arg && !closure_generic => {
+                self.hir_generic_args(generic_args, span)
+            }
             _ => None,
         };
         let type_args = inferred_targs.or_else(|| {

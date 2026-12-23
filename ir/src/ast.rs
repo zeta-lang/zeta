@@ -19,6 +19,7 @@ where
     Const(&'bump ConstStmt<'a, 'bump>),
     Return(&'bump ReturnStmt<'a, 'bump>),
     If(&'bump IfStmt<'a, 'bump>),
+    When(&'bump WhenStmt<'a, 'bump>),
     While(&'bump WhileStmt<'a, 'bump>),
     For(&'bump ForStmt<'a, 'bump>),
     Match(&'bump MatchStmt<'a, 'bump>),
@@ -66,6 +67,7 @@ impl<'a, 'bump> Stmt<'a, 'bump> {
 
             // `AttributedStmt` has no span of its own, so use the wrapped statement's.
             Stmt::Attributed(a) => a.inner.get_span(),
+            Stmt::When(when_stmt) => when_stmt.span,
         }
     }
 
@@ -299,16 +301,36 @@ where
 {
     pub condition: &'bump Expr<'a, 'bump>,
     pub then_branch: &'bump Block<'a, 'bump>,
-    pub else_branch: Option<&'bump ElseBranch<'a, 'bump>>,
+    pub else_branch: Option<&'bump ElseIfBranch<'a, 'bump>>,
     pub span: SourceSpan<'a>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, StableHash, Eq, Hash)]
-pub enum ElseBranch<'a, 'bump>
+pub struct WhenStmt<'a, 'bump>
+where
+    'bump: 'a,
+{
+    pub condition: &'bump Expr<'a, 'bump>,
+    pub then_branch: &'bump Block<'a, 'bump>,
+    pub else_branch: Option<&'bump ElseWhenBranch<'a, 'bump>>,
+    pub span: SourceSpan<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, StableHash, Eq, Hash)]
+pub enum ElseIfBranch<'a, 'bump>
 where
     'bump: 'a,
 {
     If(&'bump IfStmt<'a, 'bump>),
+    Else(&'bump Block<'a, 'bump>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, StableHash, Eq, Hash)]
+pub enum ElseWhenBranch<'a, 'bump>
+where
+    'bump: 'a,
+{
+    When(&'bump WhenStmt<'a, 'bump>),
     Else(&'bump Block<'a, 'bump>),
 }
 
@@ -845,6 +867,10 @@ where
     UnsafeBlock(&'bump UnsafeBlock<'a, 'bump>),
     /// `NAME :: comptime { ... };`
     ComptimeBlock(&'bump Block<'a, 'bump>),
+    When {
+        when_stmt: &'bump WhenStmt<'a, 'bump>,
+        span: SourceSpan<'a>,
+    },
 }
 
 fn fmt_expr_list<T: std::fmt::Display>(
