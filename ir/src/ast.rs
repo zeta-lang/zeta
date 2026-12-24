@@ -120,6 +120,7 @@ impl<'a, 'bump> Expr<'a, 'bump> {
             | Expr::ArrayLiteral { span, .. }
             | Expr::Undefined { span }
             | Expr::Uninit { span } => *span,
+            Expr::When { span, .. } => *span,
 
             Expr::Block(b) => b.span,
             Expr::UnsafeBlock(b) => b.span,
@@ -994,8 +995,10 @@ where
                 f.write_str(")")
             }
 
-            Expr::If { .. } => f.write_str("if ... { ... }"),
-            Expr::Match { .. } => f.write_str("match ... { ... }"),
+            Expr::If { if_stmt, .. } => write!(f, "if ({}) {{ ... }}", if_stmt.condition),
+            Expr::Match { match_stmt, .. } => write!(f, "match ({}) {{ ... }}", match_stmt.expr),
+
+            Expr::When { when_stmt, .. } => write!(f, "when ({}) {{ ... }}", when_stmt.condition),
 
             Expr::Assignment { lhs, op, rhs, .. } => write!(f, "{lhs} {op} {rhs}"),
 

@@ -1145,6 +1145,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 *span,
             ),
             Expr::Attributed { expr, .. } => self.lower_expr(expr),
+            Expr::When { .. } => unreachable!(),
         }
     }
 

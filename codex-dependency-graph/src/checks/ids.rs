@@ -138,6 +138,7 @@ impl<'a> Numberer<'a> {
                 }
             }
             Stmt::If(s) => self.if_stmt(s),
+            Stmt::When(s) => self.when_stmt(s),
             Stmt::While(s) => {
                 self.expr(s.condition);
                 self.block(s.block);
@@ -210,6 +211,16 @@ impl<'a> Numberer<'a> {
         match s.else_branch {
             Some(ElseIfBranch::If(i)) => self.if_stmt(i),
             Some(ElseIfBranch::Else(b)) => self.block(b),
+            None => {}
+        }
+    }
+
+    fn when_stmt(&mut self, s: &'a WhenStmt<'a, 'a>) {
+        self.expr(s.condition);
+        self.block(s.then_branch);
+        match s.else_branch {
+            Some(ElseWhenBranch::When(i)) => self.when_stmt(i),
+            Some(ElseWhenBranch::Else(b)) => self.block(b),
             None => {}
         }
     }
@@ -293,6 +304,7 @@ impl<'a> Numberer<'a> {
                 self.exprs(arguments);
             }
             Expr::If { if_stmt, .. } => self.if_stmt(if_stmt),
+            Expr::When { when_stmt, .. } => self.when_stmt(when_stmt),
             Expr::Match { match_stmt, .. } => self.match_stmt(match_stmt),
             Expr::ExprList { expressions, .. } => self.exprs(expressions),
             Expr::Unary { operand, .. } => self.expr(operand),

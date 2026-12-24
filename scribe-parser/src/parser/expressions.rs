@@ -377,7 +377,7 @@ where
         })
     }
 
-    pub(crate) fn parse_when_expr(&self) -> Result<Expr<'a, 'bump>, DiagnosticError<'a>> {
+    pub(crate) fn parse_when_expr(&mut self) -> Result<Expr<'a, 'bump>, DiagnosticError<'a>> {
         let token = self.cursor.expect(TokenKind::When)?;
 
         self.cursor.expect(TokenKind::LParen)?;
@@ -393,7 +393,7 @@ where
                 match expr {
                     Expr::When { when_stmt, .. } => Some(
                         self.bump
-                            .alloc_value_immutable(ElseWhenBranch::When(if_stmt)),
+                            .alloc_value_immutable(ElseWhenBranch::When(when_stmt)),
                     ),
 
                     _ => unreachable!(),

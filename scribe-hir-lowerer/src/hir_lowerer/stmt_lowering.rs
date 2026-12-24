@@ -240,6 +240,7 @@ impl<'a, 'bump> HirLowerer<'a, 'bump> {
                 }
             }
             Stmt::Attributed(attributed_stmt) => self.lower_stmt(attributed_stmt.inner),
+            Stmt::When(..) => unreachable!(),
         }
     }
 
