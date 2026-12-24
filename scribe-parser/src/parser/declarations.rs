@@ -1,7 +1,8 @@
 use crate::parser::descent_parser::{DescentParser, set_decl_sep, token_to_visibility};
+use crate::when_eval::ConfigValue;
 use ir::ast::{
-    ConstStmt, EnumDecl, EnumVariant, Expr, Field, Generic, ImplDecl, InterfaceDecl, Param,
-    PermitsExpr, Stmt, StructDecl, Type, TypeAliasDecl, TypeKind, Visibility,
+    AttrArg, ConstStmt, EnumDecl, EnumVariant, Expr, Field, Generic, ImplDecl, InterfaceDecl,
+    Param, PermitsExpr, Stmt, StructDecl, Type, TypeAliasDecl, TypeKind, Visibility,
 };
 use ir::errors::error::{DiagnosticError, ParseErrorKind};
 use ir::hir::StrId;
@@ -179,8 +180,78 @@ where
         &mut self,
         visibility: Visibility,
     ) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
+        if self
+            .pending_attrs
+            .iter()
+            .any(|a| a.name.as_str() == "config")
+        {
+            return self.parse_config_const(visibility);
+        }
         let header = self.parse_decl_header()?;
         self.parse_decl_rhs(visibility, header)
+    }
+
+    fn parse_config_const(
+        &mut self,
+        visibility: Visibility,
+    ) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
+        let (name, name_span) = self.cursor.expect_ident()?;
+        let annotation = if self.cursor.consume(TokenKind::Colon) {
+            set_decl_sep(self.find_decl_sep());
+            let ty = self.parse_type();
+            set_decl_sep(None);
+            Some(ty?)
+        } else {
+            None
+        };
+        if self.cursor.consume(TokenKind::ColonColon) {
+            self.parse_expr(0)?;
+        }
+        self.cursor.consume(TokenKind::Semicolon);
+
+        let key = self
+            .pending_attrs
+            .iter()
+            .filter(|a| a.name.as_str() == "config")
+            .find_map(|a| match a.args.first() {
+                Some(&AttrArg::Ident(key)) => Some(key),
+                _ => None,
+            })
+            .unwrap_or(name);
+
+        let Some(value) = self.config.get(key) else {
+            return Err(DiagnosticError::new(
+                ParseErrorKind::InvalidExpression {
+                    found: TokenKind::Ident,
+                },
+                name_span,
+            )
+            .with_note(format!(
+                "`{key}` isn't in the config; `#[config]` is only allowed at the top level"
+            )));
+        };
+        let span = name_span;
+        let value = match value {
+            ConfigValue::Bool(value) => Expr::Boolean { value, span },
+            ConfigValue::Int(value) => Expr::Number { value, span },
+            ConfigValue::Str(value) => Expr::String { value, span },
+            ConfigValue::Enum { ty, variant } => Expr::FieldAccess {
+                object: self
+                    .bump
+                    .alloc_value_immutable(Expr::Ident { name: ty, span }),
+                field: variant,
+                span,
+            },
+        };
+
+        Ok(Stmt::Const(self.bump.alloc_value_immutable(ConstStmt {
+            ident: name,
+            generics: None,
+            type_annotation: annotation.unwrap_or(Type::infer(name_span)),
+            value: self.bump.alloc_value_immutable(value),
+            span: name_span,
+            visibility,
+        })))
     }
 
     fn parse_decl_rhs(

@@ -68,7 +68,7 @@ impl<'e, 'a, 'bump, E: ProgramBodyQueries<'a, 'bump>> BodyInfer<'e, 'a, 'bump, E
             Expr::Block(b) | Expr::ComptimeBlock(b) => self.check_block(b, pos, expect),
             Expr::UnsafeBlock(b) => self.check_block(b.block, pos, expect),
             Expr::If { if_stmt, .. } => self.check_if(if_stmt, pos, expect),
-            Expr::When { when_stmt, .. } => self.check_when(when_stmt, pos, expect),
+            Expr::When { .. } => unreachable!(),
             Expr::Match { match_stmt, .. } => self.check_match(match_stmt, pos, expect),
             Expr::ExprList { expressions, .. } => {
                 let mut ty = self.void();

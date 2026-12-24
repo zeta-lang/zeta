@@ -1,0 +1,41 @@
+package zeta::prelude;
+
+/// The operating system being compiled for.
+#[known]
+public Os :: enum {
+    Linux,
+    Windows,
+    MacOs,
+};
+
+/// The operating system and CPU architecture together.
+#[known]
+public OsArch :: enum {
+    LinuxX86_64,
+    LinuxAarch64,
+    WindowsX86_64,
+    WindowsAarch64,
+    MacOsX86_64,
+    MacOsAarch64,
+};
+
+/// The widest SIMD extension the target is compiled for.
+#[known]
+public SimdFeatures :: enum {
+    None,
+    Sse2,
+    Avx2,
+    Avx512,
+    Neon,
+};
+
+// The compiler will supply these values so they don't need to have an initializer
+
+#[config]
+public ZETA_OS: Os;
+
+#[config]
+public ZETA_OS_ARCH: OsArch;
+
+#[config]
+public ZETA_MAX_SIMD: SimdFeatures;

@@ -919,6 +919,7 @@ where
             pending_attrs: &[],
             pending_close_angle: 0,
             binder_ctx: None,
+            config: Arc::default(),
         };
         let length = sub.parse_expr_inner(0, false)?;
         cursor.reset(sub.cursor.pos());

@@ -8,11 +8,13 @@ use ir::{
     ast::Stmt,
     hir::StrId,
     ir_hasher::{FpHasher, HashMap, HashSet},
+    tokens::Tokens,
 };
 use rayon::prelude::*;
 use scribe_parser::{
     parser::{ParserDiagnostics, descent_parser::DescentParser},
     tokenizer::lexer::Lexer,
+    when_eval::{CompileConfig, ConfigDecl, ConfigError, prescan::prescan_config},
 };
 use zetaruntime::{arena::GrowableAtomicBump, string_pool::StringPool};
 
@@ -92,6 +94,8 @@ pub fn walk_imports<'a, 'bump, F: FileLoader>(
     sources: &SourceArena<'a>,
     pool: &Arc<StringPool>,
     bump: &'bump GrowableAtomicBump<'bump>,
+    lexed: &mut HashMap<CanonicalPath, LexedFile<'a, 'bump>>,
+    config: &Arc<CompileConfig>,
 ) -> Result<Vec<ParsedModule<'a, 'bump>>, LoadError>
 where
     'bump: 'a,
@@ -120,19 +124,35 @@ where
 
     let mut out = Vec::new();
     while !frontier.is_empty() {
-        let wave = frontier
-            .par_iter()
+        let batch: Vec<_> = std::mem::take(&mut frontier)
+            .into_iter()
             .map(|path| {
-                let file = file_loader
-                    .load_file(path)
-                    .map_err(|e| LoadError::io(path, e))?;
-                let source: &'a str = sources.add(file);
-                let (loaded, stmts) = load_module(path, source, &cache, pool, bump);
+                let file = lexed.remove(&CanonicalPath::new(path.clone()));
+                (path, file)
+            })
+            .collect();
 
-                let unit = unit_for_path_in(&entries, path);
+        let wave = batch
+            .into_par_iter()
+            .map(|(path, file)| {
+                let file = match file {
+                    Some(f) => f,
+                    None => lex_file(&path, &file_loader, sources, pool, bump)?,
+                };
+                if let Some(d) = file.decls.iter().find(|d| !config.declares(d.key)) {
+                    let e = ConfigError::Undeclared {
+                        key: d.key,
+                        span: d.span,
+                    };
+                    return Err(LoadError::config(&path, e));
+                }
+                let source = file.source;
+                let (loaded, stmts) = load_module(&path, file, &cache, pool, bump, config);
+
+                let unit = unit_for_path_in(&entries, &path);
                 let mut resolved = Vec::new();
                 for imp in &loaded.facts().imports {
-                    resolved.extend(resolve_import(&entries, unit, path, imp.path.path)?);
+                    resolved.extend(resolve_import(&entries, unit, &path, imp.path.path)?);
                 }
 
                 let module = ParsedModule {
@@ -145,7 +165,6 @@ where
             })
             .collect::<Result<Vec<_>, LoadError>>()?;
 
-        frontier = Vec::new();
         for (module, resolved) in wave {
             for p in resolved {
                 if seen.insert(p.clone()) {
@@ -184,24 +203,88 @@ pub fn token_fingerprint(src: &str, pool: &Arc<StringPool>) -> u64 {
     hasher.finish_u64()
 }
 
-pub(crate) fn load_module<'a, 'bump>(
+pub struct LexedFile<'a, 'bump> {
+    pub source: &'a str,
+    pub file_name: &'bump str,
+    pub tokens: Tokens<'a>,
+    pub hash: u128,
+    pub decls: Vec<ConfigDecl<'a>>,
+}
+
+pub fn lex_file<'a, 'bump, F: FileLoader>(
     path: &Path,
-    src: &'a str,
-    cache: &Cache,
+    loader: &F,
+    sources: &SourceArena<'a>,
     pool: &Arc<StringPool>,
     bump: &'bump GrowableAtomicBump<'bump>,
-) -> (Loaded<'a, 'bump>, Option<Vec<Stmt<'a, 'bump>>>)
+) -> Result<LexedFile<'a, 'bump>, LoadError>
 where
     'bump: 'a,
 {
+    let text = loader.load_file(path).map_err(|e| LoadError::io(path, e))?;
+    let source: &'a str = sources.add(text);
+
     let name = path_to_name(path);
     // SAFETY: `name` comes from `to_string_lossy`, so it is valid UTF-8.
     let file_name: &'bump str = unsafe { bump.alloc_bytes_to_str_copy_unchecked(name.as_bytes()) };
 
-    let tokens = Lexer::new(pool.clone()).tokenize(src, file_name);
-
+    let tokens = Lexer::new(pool.clone()).tokenize(source, file_name);
     let mut hasher = FpHasher::new();
     tokens.stable_hash(&mut hasher);
+    let hash = hasher.finish();
+
+    let decls = prescan_config(&tokens).map_err(|e| LoadError::config(path, e))?;
+
+    Ok(LexedFile {
+        source,
+        file_name,
+        tokens,
+        hash,
+        decls,
+    })
+}
+
+pub fn lex_all<'a, 'bump, F: FileLoader>(
+    paths: &[PathBuf],
+    loader: &F,
+    sources: &SourceArena<'a>,
+    pool: &Arc<StringPool>,
+    bump: &'bump GrowableAtomicBump<'bump>,
+) -> Result<HashMap<CanonicalPath, LexedFile<'a, 'bump>>, LoadError>
+where
+    'bump: 'a,
+{
+    let files = paths
+        .par_iter()
+        .map(|path| {
+            let file = lex_file(path, loader, sources, pool, bump)?;
+            Ok((CanonicalPath::new(path.clone()), file))
+        })
+        .collect::<Result<Vec<_>, LoadError>>()?;
+    Ok(files.into_iter().collect())
+}
+
+pub(crate) fn load_module<'a, 'bump>(
+    path: &Path,
+    file: LexedFile<'a, 'bump>,
+    cache: &Cache,
+    pool: &Arc<StringPool>,
+    bump: &'bump GrowableAtomicBump<'bump>,
+    config: &Arc<CompileConfig>,
+) -> (Loaded<'a, 'bump>, Option<Vec<Stmt<'a, 'bump>>>)
+where
+    'bump: 'a,
+{
+    let LexedFile {
+        file_name,
+        tokens,
+        hash,
+        ..
+    } = file;
+
+    let mut hasher = FpHasher::new();
+    hasher.u128(hash);
+    hasher.u128(config.fingerprint());
     let hash = hasher.finish();
 
     if let Some(entry) = cache.get(path)
@@ -217,7 +300,8 @@ where
     }
 
     let token_slice = bump.alloc_slice_copy(&tokens.tokens);
-    let (stmts, errors, warnings) = DescentParser::parse(pool.clone(), bump, tokens);
+    let (stmts, errors, warnings) =
+        DescentParser::parse(pool.clone(), bump, tokens, config.clone());
     let (stmts, facts) = ModuleFacts::scan(stmts, path.to_path_buf(), pool.clone());
 
     (

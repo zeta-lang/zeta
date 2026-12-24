@@ -334,6 +334,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             Stmt::Let(l) => self.scan_static_decl(l),
             Stmt::Import(s) => self.scan_import_stmt(s),
             Stmt::Package(s) => self.scan_package_stmt(s),
+            Stmt::When(..) => unreachable!(),
         }
     }
 
@@ -1292,6 +1293,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
 
             Expr::Block(block) | Expr::ComptimeBlock(block) => self.walk_block(block, edge_kind),
             Expr::UnsafeBlock(block) => self.walk_block(block.block, edge_kind),
+            Expr::When { .. } => unreachable!(),
         }
     }
 
@@ -1498,6 +1500,7 @@ impl<'p, 'a, 'bump> Scanner<'p, 'a, 'bump> {
             Stmt::ImplDecl(i) => self.scan_nested(|sc| sc.scan_impl_decl(i)),
             Stmt::Import(s) => self.scan_local_import(s),
             Stmt::Package(_) | Stmt::Module(_) => {}
+            Stmt::When(..) => unreachable!(),
         }
     }
 

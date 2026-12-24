@@ -15,11 +15,12 @@ pub struct Token<'a> {
 #[derive(Clone)]
 pub struct Tokens<'a> {
     pub tokens: Vec<Token<'a>>,
+    pub top_hashes: Vec<u32>,
 }
 
 impl<'a> Tokens<'a> {
-    pub fn new(tokens: Vec<Token<'a>>) -> Self {
-        Self { tokens }
+    pub fn new(tokens: Vec<Token<'a>>, top_hashes: Vec<u32>) -> Self {
+        Self { tokens, top_hashes }
     }
 
     #[inline]

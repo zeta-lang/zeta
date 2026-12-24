@@ -7,6 +7,7 @@ use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
 
 use crate::tokenizer::lexer::Lexer;
+use crate::when_eval::{self, CompileConfig};
 use ir::tokens::{Cursor, TokenKind, Tokens};
 
 pub(crate) struct BinderCtx<'a, 'bump> {
@@ -22,6 +23,7 @@ pub struct DescentParser<'a, 'bump> {
     pub(crate) pending_attrs: &'bump [Attribute<'a, 'bump>],
     pub(crate) pending_close_angle: u8, // To prevent mismatches when closing generics between `>`, `>>`, `>>>`, etc. So that they don't get confused with bitwise/comparison operators or fail entirely.
     pub(crate) binder_ctx: Option<BinderCtx<'a, 'bump>>,
+    pub(crate) config: Arc<CompileConfig>,
 }
 
 pub(crate) fn token_to_visibility(token_kind: TokenKind) -> Option<Visibility> {
@@ -60,6 +62,7 @@ where
         string_pool: Arc<StringPool>,
         bump: &'bump GrowableAtomicBump<'bump>,
         tokens: Tokens<'a>,
+        config: Arc<CompileConfig>,
     ) -> TopLevelParseResult<'a, 'bump> {
         let parser = DescentParser {
             cursor: Cursor::new(tokens, 0),
@@ -69,6 +72,7 @@ where
             pending_close_angle: 0,
             pending_attrs: &[],
             binder_ctx: None,
+            config,
         };
 
         parser.parse_toplevel()
@@ -78,8 +82,8 @@ where
         let mut stmts = Vec::new();
 
         while self.cursor.peek() != TokenKind::EOF {
-            match self.parse_stmt(Visibility::Private) {
-                Ok(s) => stmts.push(s),
+            match self.parse_stmt_into(Visibility::Private, &mut stmts) {
+                Ok(()) => {}
                 Err(e) => {
                     self.diag.record(e);
                     let stop = self.diag.synchronize(&mut self.cursor);
@@ -92,6 +96,34 @@ where
 
         let (errors, warnings) = self.diag.into_diagnostics();
         (stmts, errors, warnings)
+    }
+
+    pub(crate) fn parse_stmt_into(
+        &mut self,
+        visibility: Visibility,
+        out: &mut Vec<Stmt<'a, 'bump>>,
+    ) -> Result<(), DiagnosticError<'a>> {
+        match self.parse_stmt(visibility)? {
+            Stmt::When(when) => match when_eval::select_when(&self.config, when) {
+                Ok(Some(live)) => out.extend_from_slice(live.block),
+                Ok(None) => {}
+                Err(e) => self.diag.record(e),
+            },
+            Stmt::Attributed(a) if matches!(a.inner, Stmt::When(_)) => {
+                let span = self.cur_span();
+                self.diag.record(
+                    DiagnosticError::new(
+                        ParseErrorKind::InvalidExpression {
+                            found: TokenKind::When,
+                        },
+                        span,
+                    )
+                    .with_note("attributes can't be applied to `when`"),
+                );
+            }
+            stmt => out.push(stmt),
+        }
+        Ok(())
     }
 
     pub(crate) fn parse_stmt(
@@ -293,6 +325,7 @@ where
                 let tok = self.cursor.peek_token();
                 let text = tok.text.unwrap_or_default();
                 let value = text.as_str().parse::<i64>().unwrap_or(0);
+                self.cursor.advance();
                 Ok(AttrArg::Number(value))
             }
             TokenKind::Ident => {
@@ -358,6 +391,7 @@ pub fn parse_program<'a, 'bump>(
         pending_close_angle: 0,
         pending_attrs: &[],
         binder_ctx: None,
+        config: Arc::default(),
     };
 
     let (stmts, errors, warnings) = parser.parse_toplevel();

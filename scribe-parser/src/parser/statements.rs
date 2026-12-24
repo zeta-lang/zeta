@@ -146,7 +146,7 @@ where
         Ok(Stmt::Let(self.bump.alloc_value_immutable(let_stmt)))
     }
 
-    pub fn parse_when_stmt(&mut self) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
+    pub fn parse_when(&mut self) -> Result<WhenStmt<'a, 'bump>, DiagnosticError<'a>> {
         let token = self.cursor.expect(TokenKind::When)?;
         self.cursor.expect(TokenKind::LParen)?;
         let condition = self.parse_expr(0)?;
@@ -174,12 +174,18 @@ where
             None
         };
 
-        Ok(Stmt::When(self.bump.alloc_value_immutable(WhenStmt {
+        Ok(WhenStmt {
             condition: self.bump.alloc_value_immutable(condition),
             then_branch: self.bump.alloc_value_immutable(then_branch),
             else_branch,
             span: token.span,
-        })))
+        })
+    }
+
+    pub fn parse_when_stmt(&mut self) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
+        Ok(Stmt::When(
+            self.bump.alloc_value_immutable(self.parse_when()?),
+        ))
     }
 
     pub fn parse_if_stmt(&mut self) -> Result<Stmt<'a, 'bump>, DiagnosticError<'a>> {
@@ -639,7 +645,7 @@ where
 
         let mut body = Vec::new();
         while self.cursor.peek() != TokenKind::RBrace && self.cursor.peek() != TokenKind::EOF {
-            body.push(self.parse_stmt(Visibility::Public)?);
+            self.parse_stmt_into(Visibility::Public, &mut body)?;
         }
         self.cursor.expect(TokenKind::RBrace)?;
 
@@ -656,8 +662,8 @@ where
 
         let mut stmts = Vec::new();
         while self.cursor.peek() != TokenKind::RBrace && self.cursor.peek() != TokenKind::EOF {
-            match self.parse_stmt(Visibility::Public) {
-                Ok(s) => stmts.push(s),
+            match self.parse_stmt_into(Visibility::Public, &mut stmts) {
+                Ok(()) => {}
                 Err(e) => {
                     self.diag.record(e);
                     let stop = self.diag.synchronize(&mut self.cursor);

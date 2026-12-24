@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use zetaruntime::string_pool::StringPool;
 use zetaruntime::target::registry::TargetRegistry;
 use zetaruntime::target::spec::{Target, TargetError};
 
-const AUTO_IMPORTED: &[&str] = &["io", "env", "threads", "process"];
+const AUTO_IMPORTED: &[&str] = &["prelude", "io", "env", "threads", "process"];
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -38,8 +40,6 @@ struct Cli {
     #[arg(long, global = true)]
     lib: Option<PathBuf>,
 
-    /// Compile everything from scratch: ignore and do not update the
-    /// incremental state in `PROJECT_DIR/build`.
     #[arg(long, global = true)]
     no_incremental: bool,
 
@@ -50,6 +50,9 @@ struct Cli {
     /// Defaults to the host target.
     #[arg(long, global = true)]
     target: Option<String>,
+
+    #[arg(short = 'D', long = "define", global = true)]
+    define: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -112,6 +115,7 @@ fn run(cli: Cli, total_general: Instant) -> Result<ExitCode, String> {
     let verbose = cli.verbose;
     let lib_override = cli.lib;
     let incremental = !cli.no_incremental;
+    let define = cli.define;
 
     match cli.command {
         Commands::Build {
@@ -125,6 +129,7 @@ fn run(cli: Cli, total_general: Instant) -> Result<ExitCode, String> {
 
             let source_path = path.clone().unwrap_or_else(|| PathBuf::from("./src"));
             let out_dir = out_dir.unwrap_or_else(|| default_out_dir(&source_path));
+            let out_dir = config_dir(out_dir, &target, &define);
             if verbose {
                 println!("Building from: {}", source_path.display());
                 println!("Output directory: {}", out_dir.display());
@@ -138,6 +143,7 @@ fn run(cli: Cli, total_general: Instant) -> Result<ExitCode, String> {
                 emit_obj,
                 cli.link_libc,
                 &target,
+                &define,
                 lib_override,
                 total_general,
                 incremental,
@@ -162,7 +168,7 @@ fn run(cli: Cli, total_general: Instant) -> Result<ExitCode, String> {
             }
 
             let source_path = path.clone().unwrap_or_else(|| PathBuf::from("./src"));
-            let out_dir = default_out_dir(&source_path);
+            let out_dir = config_dir(default_out_dir(&source_path), &target, &define);
             if verbose {
                 println!("Running from: {}", source_path.display());
                 if !args.is_empty() {
@@ -178,6 +184,7 @@ fn run(cli: Cli, total_general: Instant) -> Result<ExitCode, String> {
                 false,
                 cli.link_libc,
                 &target,
+                &define,
                 lib_override,
                 total_general,
                 incremental,
@@ -206,12 +213,15 @@ fn run(cli: Cli, total_general: Instant) -> Result<ExitCode, String> {
         }
 
         Commands::Check { path, reachable } => {
+            let target = resolve_target(cli.target.as_deref())?;
             if verbose {
                 let source_path = path.clone().unwrap_or_else(|| PathBuf::from("./src"));
                 println!("Checking: {}", source_path.display());
             }
             check_compiler(
                 path,
+                &target,
+                &define,
                 lib_override,
                 verbose,
                 total_general,
@@ -233,6 +243,15 @@ fn resolve_stdlib_path(lib_override: Option<PathBuf>) -> Result<PathBuf, String>
 
 fn default_out_dir(source_path: &Path) -> PathBuf {
     project_dir(source_path).join("build")
+}
+
+/// One directory per target and define set, so no cache crosses configurations.
+fn config_dir(base: PathBuf, target: &Target, defines: &[String]) -> PathBuf {
+    let mut sorted = defines.to_vec();
+    sorted.sort();
+    let mut h = DefaultHasher::new();
+    sorted.hash(&mut h);
+    base.join(format!("{}-{:016x}", target.triple, h.finish()))
 }
 
 /// The directory whose `.zeta` files belong to the program.
@@ -264,6 +283,8 @@ fn load_and_check<'a, 'bump>(
     compiler: &mut Compiler<'a, 'bump>,
     source_path: &Path,
     stdlib_path: &Path,
+    target: &Target,
+    define: &[String],
 ) -> Result<(), String>
 where
     'bump: 'a,
@@ -271,6 +292,9 @@ where
 {
     let file_loader = choose_file_loader();
     let source_dir = source_dir_of(source_path);
+    compiler
+        .prescan(&file_loader, &[stdlib_path, &source_dir], target, define)
+        .map_err(|e| e.to_string())?;
 
     let only: ReachableStatus = match find_entry(source_path) {
         Some(entry) => {
@@ -317,12 +341,14 @@ fn load_and_save<'a, 'bump>(
     compiler: &mut Compiler<'a, 'bump>,
     source_path: &Path,
     stdlib_path: &Path,
+    target: &Target,
+    define: &[String],
 ) -> Result<(), String>
 where
     'bump: 'a,
     'a: 'bump,
 {
-    let result = load_and_check(compiler, source_path, stdlib_path);
+    let result = load_and_check(compiler, source_path, stdlib_path, target, define);
     // Saved after a failed run too, so what did pass is not redone.
     if let Some(mut functions) = compiler.take_function_cache() {
         if result.is_ok() {
@@ -344,6 +370,7 @@ fn run_compiler(
     emit_obj: bool,
     link_libc: bool,
     target: &Target,
+    define: &[String],
     lib_override: Option<PathBuf>,
     total_general: Instant,
     incremental: bool,
@@ -398,7 +425,7 @@ fn run_compiler(
         compiler.set_analysis_cache(FunctionCache::open(&out_dir.join("analysis")));
     }
     compiler.set_reachable_only(reachable);
-    load_and_save(&mut compiler, &source_path, &stdlib_path)?;
+    load_and_save(&mut compiler, &source_path, &stdlib_path, target, define)?;
     // Overlaps with codegen and linking -- it only touches files this compiler owns.
     if let Some(no_incremental_handle) = no_incremental_handle {
         let _ = no_incremental_handle.join();
@@ -443,6 +470,8 @@ fn scan_inputs(stdlib_path: &Path, source_path: &Path) -> Option<Inputs> {
 
 fn check_compiler(
     path: Option<PathBuf>,
+    target: &Target,
+    define: &[String],
     lib_override: Option<PathBuf>,
     verbose: bool,
     total_general: Instant,
@@ -451,7 +480,8 @@ fn check_compiler(
 ) -> Result<(), String> {
     let source_path = path.unwrap_or_else(|| PathBuf::from("./src"));
     let stdlib_path = resolve_stdlib_path(lib_override)?;
-    let mut cache = BuildCache::open(&default_out_dir(&source_path));
+    let cache_dir = config_dir(default_out_dir(&source_path), target, define);
+    let mut cache = BuildCache::open(&cache_dir);
     let inputs = incremental
         .then(|| scan_inputs(&stdlib_path, &source_path))
         .flatten();
@@ -472,10 +502,10 @@ fn check_compiler(
         .map_err(|e| format!("failed to start the compiler: {e}"))?;
 
     if incremental {
-        compiler.set_function_cache(FunctionCache::open(&default_out_dir(&source_path)));
+        compiler.set_function_cache(FunctionCache::open(&cache_dir));
     }
     compiler.set_reachable_only(reachable);
-    load_and_save(&mut compiler, &source_path, &stdlib_path)?;
+    load_and_save(&mut compiler, &source_path, &stdlib_path, target, define)?;
 
     if let Some(inputs) = &inputs {
         cache.record_check(inputs, &compiler.find_checked_modules());

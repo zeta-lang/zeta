@@ -17,7 +17,6 @@ impl FunctionLocalTable {
         self.id_to_str.iter().copied()
     }
 
-    /// Register a local parameter or declared variable.
     pub fn register(&mut self, name: StrId) -> LocalId {
         if let Some(&id) = self.str_to_id.get(&name) {
             return id;

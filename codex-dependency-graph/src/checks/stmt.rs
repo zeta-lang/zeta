@@ -1,6 +1,4 @@
-use ir::ast::{
-    self, DeferAction, ElseIfBranch, ElseWhenBranch, ErrorHandlerPattern, ForKind, Stmt,
-};
+use ir::ast::{self, DeferAction, ElseIfBranch, ErrorHandlerPattern, ForKind, Stmt};
 
 use crate::graph_type::GraphPrimitive;
 use crate::infer::{GraphTypeId, Head, View};
@@ -63,10 +61,7 @@ impl<'e, 'a, 'bump, E: ProgramBodyQueries<'a, 'bump>> BodyInfer<'e, 'a, 'bump, E
                 self.check_if(s, Position::Statement, None);
                 self.void()
             }
-            Stmt::When(s) => {
-                self.check_when(s, Position::Statement, None);
-                self.void()
-            }
+            Stmt::When(_) => unreachable!(),
             Stmt::While(w) => {
                 let bool_ty = self.bool_ty();
                 self.check_expr_coerce(w.condition, bool_ty);
@@ -246,67 +241,6 @@ impl<'e, 'a, 'bump, E: ProgramBodyQueries<'a, 'bump>> BodyInfer<'e, 'a, 'bump, E
         let (else_ty, else_span) = match else_branch {
             ElseIfBranch::Else(b) => (self.check_block(b, pos, result), b.span),
             ElseIfBranch::If(nested) => (self.check_if(nested, pos, result), nested.span),
-        };
-        let else_completes = self.merge_branch(else_span, pos, result, else_ty);
-        let else_state = std::mem::replace(&mut self.non_null_state, before);
-
-        self.non_null_state = match (then_completes, else_completes) {
-            (false, false) => self.non_null_state.clone(),
-            (false, true) => else_state,
-            (true, false) => then_state,
-            (true, true) => std::rc::Rc::new(Self::join_non_null_states(&then_state, &else_state)),
-        };
-
-        self.finish_branches(pos, result, then_completes | else_completes)
-    }
-
-    pub(super) fn check_when(
-        &mut self,
-        s: &'a ast::WhenStmt<'a, 'a>,
-        pos: Position,
-        expect: Expect,
-    ) -> GraphTypeId {
-        let bool_ty = self.bool_ty();
-        self.check_expr_coerce(s.condition, bool_ty);
-
-        let before = std::rc::Rc::clone(&self.non_null_state);
-        let fact = self.condition_to_non_null_fact(s.condition);
-
-        let Some(else_branch) = s.else_branch else {
-            if let Some((root, path, true)) = &fact {
-                self.mark_non_null(*root, path);
-            }
-            let then_ty = self.check_block(s.then_branch, Position::Statement, None);
-            let then_diverges =
-                self.infer_context.head(then_ty) == Head::Prim(GraphPrimitive::Never);
-            self.non_null_state = before;
-            if then_diverges {
-                if let Some((root, path, false)) = &fact {
-                    self.mark_non_null(*root, path);
-                }
-            }
-            return self.void();
-        };
-
-        let result = self.branch_result(pos, expect);
-
-        // Then branch
-        if let Some((root, path, true)) = &fact {
-            self.mark_non_null(*root, path);
-        }
-
-        let then_ty = self.check_block(s.then_branch, pos, result);
-        let then_completes = self.merge_branch(s.then_branch.span, pos, result, then_ty);
-        let then_state = std::mem::replace(&mut self.non_null_state, std::rc::Rc::clone(&before));
-
-        // Else branch
-        if let Some((root, path, false)) = &fact {
-            self.mark_non_null(*root, path);
-        }
-
-        let (else_ty, else_span) = match else_branch {
-            ElseWhenBranch::Else(b) => (self.check_block(b, pos, result), b.span),
-            ElseWhenBranch::When(nested) => (self.check_when(nested, pos, result), nested.span),
         };
         let else_completes = self.merge_branch(else_span, pos, result, else_ty);
         let else_state = std::mem::replace(&mut self.non_null_state, before);

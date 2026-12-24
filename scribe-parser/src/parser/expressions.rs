@@ -1,7 +1,8 @@
 use crate::parser::descent_parser::DescentParser;
+use crate::when_eval::select_when;
 use ir::ast::{
-    ElseIfBranch, ElseWhenBranch, ErrorHandlerBranch, ErrorHandlerPattern, F64Bits, FieldInit,
-    IfStmt, LambdaModifier, LambdaParam, MatchStmt, RefKind, Type, UnsafeBlock, WhenStmt,
+    Block, ElseIfBranch, ErrorHandlerBranch, ErrorHandlerPattern, F64Bits, FieldInit, IfStmt,
+    LambdaModifier, LambdaParam, MatchStmt, RefKind, Type, UnsafeBlock,
 };
 use ir::hir::StrId;
 use ir::tokens::TokenKind;
@@ -378,48 +379,15 @@ where
     }
 
     pub(crate) fn parse_when_expr(&mut self) -> Result<Expr<'a, 'bump>, DiagnosticError<'a>> {
-        let token = self.cursor.expect(TokenKind::When)?;
-
-        self.cursor.expect(TokenKind::LParen)?;
-        let condition = self.parse_expr(0)?;
-        self.cursor.expect(TokenKind::RParen)?;
-
-        let then_branch = self.parse_block()?;
-
-        let else_branch = if self.cursor.consume(TokenKind::Else) {
-            if self.cursor.peek() == TokenKind::When {
-                let expr = self.parse_when_expr()?;
-
-                match expr {
-                    Expr::When { when_stmt, .. } => Some(
-                        self.bump
-                            .alloc_value_immutable(ElseWhenBranch::When(when_stmt)),
-                    ),
-
-                    _ => unreachable!(),
-                }
-            } else {
-                let block = self.parse_block()?;
-
-                Some(self.bump.alloc_value_immutable(ElseWhenBranch::Else(
-                    self.bump.alloc_value_immutable(block),
-                )))
-            }
-        } else {
-            None
+        let when = self.parse_when()?;
+        let block = match select_when(&self.config, &when)? {
+            Some(block) => block,
+            None => self.bump.alloc_value_immutable(Block {
+                block: &[],
+                span: when.span,
+            }),
         };
-
-        let when_stmt = WhenStmt {
-            condition: self.bump.alloc_value_immutable(condition),
-            then_branch: self.bump.alloc_value_immutable(then_branch),
-            else_branch,
-            span: token.span,
-        };
-
-        Ok(Expr::When {
-            when_stmt: self.bump.alloc_value_immutable(when_stmt),
-            span: token.span,
-        })
+        Ok(Expr::Block(block))
     }
 
     fn parse_if_expr(&mut self) -> Result<Expr<'a, 'bump>, DiagnosticError<'a>> {

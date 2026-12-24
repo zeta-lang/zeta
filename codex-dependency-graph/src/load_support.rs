@@ -314,6 +314,8 @@ impl Cache {
     }
 }
 
+use scribe_parser::when_eval::ConfigError;
+
 #[derive(Debug)]
 pub enum LoadError {
     Io {
@@ -328,6 +330,10 @@ pub enum LoadError {
         from: PathBuf,
         segment: String,
     },
+    Config {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl LoadError {
@@ -335,6 +341,23 @@ impl LoadError {
         LoadError::Io {
             path: Some(path.into()),
             source,
+        }
+    }
+
+    pub fn config(path: impl Into<PathBuf>, error: ConfigError<'_>) -> Self {
+        let message = match error {
+            ConfigError::Malformed(span) => {
+                format!("{}:{}: malformed `#[config]`", span.line, span.column)
+            }
+            ConfigError::Undeclared { key, span } => format!(
+                "{}:{}: `{key}` was not seen when the config was built",
+                span.line, span.column
+            ),
+            other => format!("{other:?}"),
+        };
+        LoadError::Config {
+            path: path.into(),
+            message,
         }
     }
 }
@@ -357,6 +380,7 @@ impl fmt::Display for LoadError {
                 "{}: invalid import path segment `{segment}`",
                 from.display()
             ),
+            LoadError::Config { path, message } => write!(f, "{}: {message}", path.display()),
         }
     }
 }

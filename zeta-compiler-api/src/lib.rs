@@ -23,7 +23,7 @@ use codex_dependency_graph::nodes::{
     CanonicalPath, DepScope, EdgeKind, ModuleFacts, ReportedCall, TypeDeclKind, UnitDecl, UnitDep,
 };
 use codex_dependency_graph::program::{LangDiag, LangItems, Names};
-use codex_dependency_graph::project_scanner::{ParsedModule, walk_imports};
+use codex_dependency_graph::project_scanner::{LexedFile, ParsedModule, lex_all, walk_imports};
 use codex_dependency_graph::report::{Printer, RenderedDiag};
 use codex_dependency_graph::scope::FunctionScope;
 use codex_dependency_graph::stamps::FunctionStamp;
@@ -47,6 +47,7 @@ use scribe_hir_lowerer::hir_lowerer::dce::{DceConfig, DeadCodeEliminator};
 use scribe_hir_lowerer::hir_lowerer::lambda_hoisting::LambdaHoister;
 use scribe_hir_lowerer::hir_lowerer::monomorphization::Monomorphizer;
 use scribe_hir_lowerer::hir_lowerer::name_table::{AdtName, NameTable};
+use scribe_parser::when_eval::CompileConfig;
 use sentinel_typechecker::TypeChecker;
 use zetaruntime::arena::GrowableAtomicBump;
 use zetaruntime::string_pool::StringPool;
@@ -153,7 +154,6 @@ impl CompilerTimings {
         Self::display_report(&stages, total, self.total_general);
     }
 
-    /// The stages `check` and `build` both run.
     fn shared_total(&self) -> Duration {
         self.import_scan + self.frontend + self.analysis + self.typecheck_borrowck
     }
@@ -333,6 +333,9 @@ pub struct Compiler<'a, 'bump> {
 
     pub timings: CompilerTimings,
     reachable_only: bool,
+
+    lexed: HashMap<CanonicalPath, LexedFile<'a, 'bump>>,
+    config: Arc<CompileConfig>,
 }
 
 impl<'a, 'bump> Compiler<'a, 'bump>
@@ -414,6 +417,8 @@ where
             staged_facts: Vec::new(),
             staged_reporter: ErrorReporter::new(),
             reachable_only: false,
+            lexed: HashMap::default(),
+            config: Arc::default(),
         })
     }
 
@@ -535,7 +540,6 @@ where
         self.reused_functions
     }
 
-    /// Skip inferring functions `main` never reaches. Their type errors are not reported.
     pub fn set_reachable_only(&mut self, enabled: bool) {
         self.reachable_only = enabled;
     }
@@ -885,6 +889,43 @@ where
         self.configure_unit_root(user_dir, false);
     }
 
+    pub fn prescan<L: FileLoader>(
+        &mut self,
+        loader: &L,
+        dirs: &[&Path],
+        target: &Target,
+        defines: &[String],
+    ) -> Result<(), BuildError<'a>> {
+        let start = Instant::now();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for dir in dirs {
+            for file in crate::file_handling::collect_zeta_files(dir)? {
+                files.push(std::fs::canonicalize(&file).unwrap_or(file));
+            }
+        }
+        files.sort();
+        files.dedup();
+
+        self.lexed = lex_all(&files, loader, &self.sources, &self.pool, self.lowerer_bump)
+            .map_err(|e| BuildError::CompilationAborted {
+                reason: e.to_string(),
+            })?;
+
+        let decls = files
+            .iter()
+            .filter_map(|p| self.lexed.get(&CanonicalPath::new(p.clone())))
+            .flat_map(|f| f.decls.iter());
+        let config = CompileConfig::build(target, &self.pool, decls, defines).map_err(|e| {
+            BuildError::CompilationAborted {
+                reason: format!("invalid configuration: {e:?}"),
+            }
+        })?;
+        self.config = Arc::new(config);
+
+        self.timings.import_scan += start.elapsed();
+        Ok(())
+    }
+
     pub fn reachable_files<L: FileLoader>(
         &mut self,
         mk_loader: impl Fn() -> L,
@@ -925,6 +966,8 @@ where
             &self.sources,
             &self.pool,
             self.lowerer_bump,
+            &mut self.lexed,
+            &self.config,
         )?;
 
         for parsed_module in walked {
@@ -1000,6 +1043,8 @@ where
                     &self.sources,
                     &self.pool,
                     self.lowerer_bump,
+                    &mut self.lexed,
+                    &self.config,
                 )
                 .map_err(|e| BuildError::CompilationAborted {
                     reason: e.to_string(),
@@ -1999,6 +2044,9 @@ where
             fallback: loader,
         };
 
+        // The prescan's copy would win over the editor overlay
+        self.lexed.remove(&canon_path);
+
         let walked = match walk_imports(
             vec![canon_path.as_path().to_path_buf()],
             &units,
@@ -2006,6 +2054,8 @@ where
             &self.sources,
             &self.pool,
             self.lowerer_bump,
+            &mut self.lexed,
+            &self.config,
         ) {
             Ok(m) => m,
             Err(e) => {

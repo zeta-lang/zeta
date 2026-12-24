@@ -1371,6 +1371,57 @@ test_tuples :: func(): i64 {
     return 0;
 }
 
+#[config]
+LOGGING :: false;
+
+when (ZETA_OS == Os.Linux) {
+    when_os_name :: func(): str { return "linux"; }
+} else when (ZETA_OS == Os.Windows) {
+    when_os_name :: func(): str { return "windows"; }
+} else {
+    when_os_name :: func(): str { return "macos"; }
+}
+
+when (ZETA_OS == Os.Linux) {
+    test_func :: func() {
+        io.stdout().writeln("test_func exists");
+    }
+}
+
+test_when :: func(): i64 {
+    io.stdout().writeln("=== Running: test_when ===");
+    io.stdout().writeln(when_os_name());
+
+    when (ZETA_OS == Os.Linux && (ZETA_OS_ARCH == OsArch.LinuxX86_64 || ZETA_OS_ARCH == OsArch.LinuxAarch64)) {
+        let arch_matches_os: bool = true;
+    } else when (ZETA_OS != Os.Linux) {
+        let arch_matches_os: bool = true;
+    } else {
+        let arch_matches_os: bool = false;
+    }
+
+    if (!arch_matches_os) {
+        io.stdout().writeln("[FAIL] ZETA_OS and ZETA_OS_ARCH disagree");
+        return 1;
+    }
+
+    when (!(ZETA_MAX_SIMD == SimdFeatures.None)) {
+        io.stdout().writeln("[PASS] SIMD baseline present");
+    }
+
+    when (LOGGING) {
+        io.stdout().writeln("logging on");
+    } else {
+        io.stdout().writeln("logging off");
+    }
+
+    test_func();
+
+    io.stdout().writeln("[PASS] when");
+    return 0;
+}
+
+
 main :: func(): i64 {
     io.stdout().writeln("========================================");
     io.stdout().writeln("         Zeta Test Suite");
@@ -1570,6 +1621,12 @@ main :: func(): i64 {
     status = static_tests();
     if (status != 0) {
         io.stdout().writeln("[FAIL] static_tests");
+        return status;
+    }
+
+    status = test_when();
+    if (status != 0) {
+        io.stdout().writeln("[FAIL] test_when");
         return status;
     }
 

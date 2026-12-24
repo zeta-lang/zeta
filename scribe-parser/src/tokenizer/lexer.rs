@@ -151,6 +151,9 @@ impl Lexer {
         let mut line = 1usize;
         let mut column = 1usize;
 
+        let mut depth = 0usize;
+        let mut top_hashes: Vec<u32> = Vec::new();
+
         macro_rules! span {
             ($sl:expr, $sc:expr) => {
                 SourceSpan {
@@ -208,6 +211,9 @@ impl Lexer {
                 }
 
                 ByteClass::Hashtag => {
+                    if depth == 0 {
+                        top_hashes.push(tokens.len() as u32);
+                    }
                     pos += 1;
                     column += 1;
                     push!(TokenKind::Hashtag, start_line, start_col);
@@ -488,11 +494,13 @@ impl Lexer {
                 ByteClass::LBrace => {
                     pos += 1;
                     column += 1;
+                    depth += 1;
                     push!(TokenKind::LBrace, start_line, start_col);
                 }
                 ByteClass::RBrace => {
                     pos += 1;
                     column += 1;
+                    depth = depth.saturating_sub(1);
                     push!(TokenKind::RBrace, start_line, start_col);
                 }
                 ByteClass::Comma => {
@@ -610,7 +618,7 @@ impl Lexer {
 
         push!(TokenKind::EOF, line, column);
 
-        Tokens::new(tokens)
+        Tokens::new(tokens, top_hashes)
     }
 }
 
